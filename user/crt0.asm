@@ -13,6 +13,7 @@ section .text.start
 
 _start:
     xor ebp, ebp            ; end of frame chain for debuggers
+    fninit                  ; x87 defaults: exceptions masked, round to nearest
 
     push dword [esp + 4]    ; argv
     push dword [esp + 4]    ; argc (esp moved by the push above)

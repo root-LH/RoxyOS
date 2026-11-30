@@ -26,10 +26,10 @@ typedef struct pipe
 /* A new pipe with one read and one write end open. */
 pipe_t *pipe_create(void);
 
-/* Blocks until data (or EOF). Returns bytes read, 0 at EOF, -1 if killed. */
+/* Blocks until data (or EOF). Returns bytes read, 0 at EOF, -EINTR if killed. */
 int pipe_read(pipe_t *pipe, void *buf, uint32_t len);
 
-/* Blocks until all of buf fits. Returns len, or a short count / -1 when the readers go away or the writer is killed. */
+/* Blocks until all of buf fits. Returns len, or a short count / -EPIPE when the readers go away / -EINTR when the writer is killed. */
 int pipe_write(pipe_t *pipe, const void *buf, uint32_t len);
 
 /* Closes one end; the pipe is freed with its last end. Never sleeps. */

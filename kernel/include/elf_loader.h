@@ -14,8 +14,9 @@ process_t *elf_spawn(const char *path, int argc, char *const argv[]);
 /*
  * exec(): replaces the calling user process's image with path. On success
  * frame (the caller's int 0x80 frame) is rewritten to enter the new
- * program and 0 is returned; on failure the old image is untouched and -1
- * is returned. Descriptors stay open.
+ * program and 0 is returned; on failure the old image is untouched and
+ * -errno is returned (ENOENT, ENOEXEC, ENOMEM, E2BIG, ...). Descriptors
+ * stay open.
  */
 int elf_exec(registers_t *frame, const char *path, int argc, char *const argv[]);
 

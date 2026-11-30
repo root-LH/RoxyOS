@@ -36,7 +36,7 @@ static int tty_read(char *buf, uint32_t len)
         int c = keyboard_read(1);
 
         if (c < 0)
-            return n ? (int)n : -1;     /* killed while waiting */
+            return n ? (int)n : -EINTR;     /* killed while waiting */
 
         if (c == '\b')
         {
@@ -83,28 +83,29 @@ static int dev_lookup(inode_t *dir, const char *name, inode_t **out)
         }
     }
 
-    return -1;
+    return -ENOENT;
 }
 
+/* The device list is fixed. */
 static int dev_create(inode_t *dir, const char *name, int type, inode_t **out)
 {
     (void)dir; (void)name; (void)type; (void)out;
 
-    return -1;
+    return -EROFS;
 }
 
 static int dev_remove(inode_t *dir, const char *name, int dir_only)
 {
     (void)dir; (void)name; (void)dir_only;
 
-    return -1;
+    return -EROFS;
 }
 
 static int dev_rename(inode_t *a, const char *an, inode_t *b, const char *bn)
 {
     (void)a; (void)an; (void)b; (void)bn;
 
-    return -1;
+    return -EROFS;
 }
 
 static int dev_readdir(inode_t *dir, uint32_t *pos, struct dirent *out)
@@ -146,7 +147,7 @@ static int dev_read(inode_t *inode, uint32_t offset, void *buf, uint32_t len)
         case DEV_TTY:  return tty_read(buf, len);
         case DEV_NULL: return 0;
         case DEV_ZERO: memset(buf, 0, len); return (int)len;
-        default:       return -1;
+        default:       return -EISDIR;
     }
 }
 
@@ -165,7 +166,7 @@ static int dev_write(inode_t *inode, uint32_t offset, const void *buf, uint32_t 
             return (int)len;
 
         default:
-            return -1;
+            return -EISDIR;
     }
 }
 

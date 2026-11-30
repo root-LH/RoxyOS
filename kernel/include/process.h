@@ -106,15 +106,15 @@ process_t *process_find(uint32_t pid);
 /*
  * fork(): copies the calling user process (address space, heap break,
  * descriptors). The child resumes from frame with eax = 0. Returns the
- * child's pid, or -1.
+ * child's pid, or -ENOMEM / -EAGAIN (process table full).
  */
 int process_fork(registers_t *frame);
 
 /*
  * Waits for a child of the caller to exit (pid -1 = any child), reaps it
  * and stores its exit code in *status (if not 0). Returns the child's pid,
- * 0 if WNOHANG is set and no child has exited yet, or -1 if there is no
- * such child (or the caller is killed while waiting).
+ * 0 if WNOHANG is set and no child has exited yet, -ECHILD if there is no
+ * such child, or -EINTR if the caller is killed while waiting.
  */
 int process_waitpid(int pid, int *status, int options);
 
@@ -124,7 +124,8 @@ int process_wait(process_t *child);
 /*
  * kill(): ends user process pid with EXIT_KILLED. A process inside a
  * system call finishes or abandons it first (interruptible sleeps are
- * woken). Returns 0, or -1 if there is no such user process.
+ * woken). Returns 0, -ESRCH if there is no such process, or -EPERM for a
+ * kernel thread.
  */
 int process_signal_kill(uint32_t pid);
 
@@ -140,13 +141,13 @@ int process_interrupt_foreground(void);
 
 /*
  * setpgid(): moves pid (0 = the caller) into group pgid (0 = its own pid).
- * Only the caller itself or one of its children. Returns 0 or -1.
+ * Only the caller itself or one of its children. Returns 0 or -ESRCH.
  */
 int process_setpgid(uint32_t pid, uint32_t pgid);
 
 /*
  * Moves proc's heap break by increment bytes, mapping zeroed pages or
- * freeing them. Returns the old break, or -1.
+ * freeing them. Returns the old break, or -ENOMEM (-EINVAL below the start).
  */
 int32_t process_sbrk(process_t *proc, int32_t increment);
 

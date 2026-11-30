@@ -224,7 +224,7 @@ int vfs_abspath(const char *cwd, const char *path, char *out)
             }
 
             if (n > NAME_MAX || len + 1 + n >= PATH_MAX)
-                return -1;
+                return -ENAMETOOLONG;
 
             starts[depth++] = len;
             out[len++] = '/';
@@ -243,19 +243,19 @@ int vfs_abspath(const char *cwd, const char *path, char *out)
 static int make_abs(const char *path, char *out)
 {
     if (!path || path[0] == '\0')
-        return -1;
+        return -ENOENT;
 
     return vfs_abspath(vfs_getcwd(), path, out);
 }
 
-/* Looks up a normalized absolute path. */
+/* Looks up a normalized absolute path. Returns 0 or -errno. */
 static int walk(const char *abs, inode_t **out)
 {
     const char *rest;
     mount_t *m = find_mount(abs, &rest);
 
     if (!m)
-        return -1;
+        return -ENOENT;
 
     inode_t *cur = inode_dup(m->fs->root);
     char name[NAME_MAX + 1];
@@ -280,11 +280,12 @@ static int walk(const char *abs, inode_t **out)
         rest += n;
 
         inode_t *next;
+        int r = cur->type != INODE_DIR ? -ENOTDIR : cur->fs->ops->lookup(cur, name, &next);
 
-        if (cur->type != INODE_DIR || cur->fs->ops->lookup(cur, name, &next) != 0)
+        if (r != 0)
         {
             inode_put(cur);
-            return -1;
+            return r < 0 ? r : -ENOENT;
         }
 
         inode_put(cur);
@@ -303,9 +304,13 @@ static int walk(const char *abs, inode_t **out)
 static int walk_parent(const char *path, inode_t **dir, char *name)
 {
     char abs[PATH_MAX];
+    int r = make_abs(path, abs);
 
-    if (make_abs(path, abs) != 0 || strcmp(abs, "/") == 0 || is_mount_point(abs))
-        return -1;
+    if (r != 0)
+        return r;
+
+    if (strcmp(abs, "/") == 0 || is_mount_point(abs))
+        return -EBUSY;
 
     char *slash = abs;
 
@@ -322,13 +327,13 @@ static int walk_parent(const char *path, inode_t **dir, char *name)
     else
         *slash = '\0';
 
-    if (walk(abs, dir) != 0)
-        return -1;
+    if ((r = walk(abs, dir)) != 0)
+        return r;
 
     if ((*dir)->type != INODE_DIR)
     {
         inode_put(*dir);
-        return -1;
+        return -ENOTDIR;
     }
 
     return 0;
@@ -337,51 +342,51 @@ static int walk_parent(const char *path, inode_t **dir, char *name)
 int vfs_lookup(const char *path, inode_t **out)
 {
     char abs[PATH_MAX];
+    int r = make_abs(path, abs);
 
-    if (make_abs(path, abs) != 0)
-        return -1;
-
-    return walk(abs, out);
+    return r != 0 ? r : walk(abs, out);
 }
 
 int vfs_open(const char *path, int flags, inode_t **out)
 {
     int writing = (flags & O_ACCMODE) != O_RDONLY;
     inode_t *inode;
+    int r = vfs_lookup(path, &inode);
 
-    if (vfs_lookup(path, &inode) != 0)
+    if (r != 0)
     {
-        if (!(flags & O_CREAT))
-            return -1;
+        /* Only a missing last name is created, not a missing directory. */
+        if (!(flags & O_CREAT) || r != -ENOENT)
+            return r;
 
         inode_t *dir;
         char name[NAME_MAX + 1];
 
-        if (walk_parent(path, &dir, name) != 0)
-            return -1;
+        if ((r = walk_parent(path, &dir, name)) != 0)
+            return r;
 
-        int r = dir->fs->ops->create(dir, name, INODE_FILE, &inode);
+        r = dir->fs->ops->create(dir, name, INODE_FILE, &inode);
 
         /* Someone else may have created it in between. */
-        if (r != 0)
+        if (r == -EEXIST)
             r = dir->fs->ops->lookup(dir, name, &inode);
 
         inode_put(dir);
 
         if (r != 0)
-            return -1;
+            return r;
     }
     else if (inode->type == INODE_DIR && writing)
     {
         inode_put(inode);
-        return -1;
+        return -EISDIR;
     }
     else if ((flags & O_TRUNC) && writing && inode->type == INODE_FILE)
     {
-        if (inode->fs->ops->truncate(inode) != 0)
+        if ((r = inode->fs->ops->truncate(inode)) != 0)
         {
             inode_put(inode);
-            return -1;
+            return r;
         }
     }
 
@@ -394,11 +399,12 @@ int vfs_mkdir(const char *path)
 {
     inode_t *dir, *child;
     char name[NAME_MAX + 1];
+    int r = walk_parent(path, &dir, name);
 
-    if (walk_parent(path, &dir, name) != 0)
-        return -1;
+    if (r != 0)
+        return r;
 
-    int r = dir->fs->ops->create(dir, name, INODE_DIR, &child);
+    r = dir->fs->ops->create(dir, name, INODE_DIR, &child);
 
     inode_put(dir);
 
@@ -412,11 +418,12 @@ static int vfs_remove(const char *path, int dir_only)
 {
     inode_t *dir;
     char name[NAME_MAX + 1];
+    int r = walk_parent(path, &dir, name);
 
-    if (walk_parent(path, &dir, name) != 0)
-        return -1;
+    if (r != 0)
+        return r;
 
-    int r = dir->fs->ops->remove(dir, name, dir_only);
+    r = dir->fs->ops->remove(dir, name, dir_only);
 
     inode_put(dir);
 
@@ -436,29 +443,30 @@ int vfs_rmdir(const char *path)
 int vfs_rename(const char *old_path, const char *new_path)
 {
     char old_abs[PATH_MAX], new_abs[PATH_MAX];
+    int r;
 
-    if (make_abs(old_path, old_abs) != 0 || make_abs(new_path, new_abs) != 0)
-        return -1;
+    if ((r = make_abs(old_path, old_abs)) != 0 || (r = make_abs(new_path, new_abs)) != 0)
+        return r;
 
     /* A directory cannot move inside itself. */
     uint32_t len = strlen(old_abs);
 
     if (memcmp(new_abs, old_abs, len) == 0 && new_abs[len] == '/')
-        return -1;
+        return -EINVAL;
 
     inode_t *old_dir, *new_dir;
     char old_name[NAME_MAX + 1], new_name[NAME_MAX + 1];
 
-    if (walk_parent(old_abs, &old_dir, old_name) != 0)
-        return -1;
+    if ((r = walk_parent(old_abs, &old_dir, old_name)) != 0)
+        return r;
 
-    if (walk_parent(new_abs, &new_dir, new_name) != 0)
+    if ((r = walk_parent(new_abs, &new_dir, new_name)) != 0)
     {
         inode_put(old_dir);
-        return -1;
+        return r;
     }
 
-    int r = -1;
+    r = -EXDEV;
 
     if (old_dir->fs == new_dir->fs)
         r = old_dir->fs->ops->rename(old_dir, old_name, new_dir, new_name);
@@ -480,9 +488,10 @@ void vfs_inode_stat(inode_t *inode, struct stat *st)
 int vfs_stat(const char *path, struct stat *st)
 {
     inode_t *inode;
+    int r = vfs_lookup(path, &inode);
 
-    if (vfs_lookup(path, &inode) != 0)
-        return -1;
+    if (r != 0)
+        return r;
 
     vfs_inode_stat(inode, st);
     inode_put(inode);
@@ -495,16 +504,20 @@ int vfs_chdir(const char *path)
     process_t *proc = process_current();
     char abs[PATH_MAX];
     inode_t *inode;
+    int r;
 
-    if (!proc || make_abs(path, abs) != 0 || walk(abs, &inode) != 0)
-        return -1;
+    if (!proc)
+        return -ESRCH;
+
+    if ((r = make_abs(path, abs)) != 0 || (r = walk(abs, &inode)) != 0)
+        return r;
 
     int is_dir = inode->type == INODE_DIR;
 
     inode_put(inode);
 
     if (!is_dir)
-        return -1;
+        return -ENOTDIR;
 
     strcpy(proc->cwd, abs);
 
@@ -514,21 +527,26 @@ int vfs_chdir(const char *path)
 int vfs_read_all(const char *path, uint8_t **data, uint32_t *size)
 {
     inode_t *inode;
+    int result = vfs_lookup(path, &inode);
 
-    if (vfs_lookup(path, &inode) != 0)
-        return -1;
+    if (result != 0)
+        return result;
 
-    int result = -1;
     uint8_t *buf = 0;
+
+    result = inode->type == INODE_DIR ? -EISDIR : -EACCES;
 
     if (inode->type != INODE_FILE)
         goto out;
 
     /* +1 so an empty file still gets a valid buffer */
+    result = -ENOMEM;
     buf = kmalloc(inode->size + 1);
 
     if (!buf)
         goto out;
+
+    result = -EIO;
 
     if (inode->size > 0 &&
         inode->fs->ops->read(inode, 0, buf, inode->size) != (int)inode->size)
@@ -549,11 +567,12 @@ out:
 int vfs_statfs(const char *path, statfs_t *out)
 {
     inode_t *inode;
+    int r = vfs_lookup(path, &inode);
 
-    if (vfs_lookup(path, &inode) != 0)
-        return -1;
+    if (r != 0)
+        return r;
 
-    int r = inode->fs->ops->statfs(inode->fs, out);
+    r = inode->fs->ops->statfs(inode->fs, out);
 
     inode_put(inode);
 

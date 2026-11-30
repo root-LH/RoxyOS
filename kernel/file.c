@@ -35,24 +35,33 @@ static file_t *file_alloc(file_type_t type, int flags)
     return 0;
 }
 
-file_t *file_open(const char *path, int flags)
+int file_open_err(const char *path, int flags, file_t **out)
 {
     inode_t *inode;
+    int r = vfs_open(path, flags, &inode);
 
-    if (vfs_open(path, flags, &inode) != 0)
-        return 0;
+    if (r != 0)
+        return r;
 
     file_t *file = file_alloc(FILE_INODE, flags);
 
     if (!file)
     {
         inode_put(inode);
-        return 0;
+        return -ENFILE;
     }
 
     file->inode = inode;
+    *out = file;
 
-    return file;
+    return 0;
+}
+
+file_t *file_open(const char *path, int flags)
+{
+    file_t *file;
+
+    return file_open_err(path, flags, &file) == 0 ? file : 0;
 }
 
 int file_pipe(file_t **read_end, file_t **write_end)
@@ -60,7 +69,7 @@ int file_pipe(file_t **read_end, file_t **write_end)
     pipe_t *pipe = pipe_create();
 
     if (!pipe)
-        return -1;
+        return -ENOMEM;
 
     file_t *r = file_alloc(FILE_PIPE, O_RDONLY);
     file_t *w = file_alloc(FILE_PIPE, O_WRONLY);
@@ -75,7 +84,7 @@ int file_pipe(file_t **read_end, file_t **write_end)
 
         pipe_close(pipe, 0);
         pipe_close(pipe, 1);
-        return -1;
+        return -ENFILE;
     }
 
     r->pipe = w->pipe = pipe;
@@ -133,7 +142,7 @@ static int writable(file_t *file)
 int file_read(file_t *file, void *buf, uint32_t len)
 {
     if (!readable(file))
-        return -1;
+        return -EBADF;
 
     if (len == 0)
         return 0;
@@ -144,7 +153,7 @@ int file_read(file_t *file, void *buf, uint32_t len)
     inode_t *inode = file->inode;
 
     if (inode->type == INODE_DIR)
-        return -1;
+        return -EISDIR;
 
     int n = inode->fs->ops->read(inode, file->offset, buf, len);
 
@@ -157,7 +166,7 @@ int file_read(file_t *file, void *buf, uint32_t len)
 int file_write(file_t *file, const void *buf, uint32_t len)
 {
     if (!writable(file))
-        return -1;
+        return -EBADF;
 
     if (len == 0)
         return 0;
@@ -184,7 +193,7 @@ int file_seek(file_t *file, int32_t offset, int whence)
 
     if (file->type != FILE_INODE ||
         (inode->type != INODE_FILE && inode->type != INODE_DIR))
-        return -1;
+        return -ESPIPE;
 
     int32_t base;
 
@@ -193,14 +202,17 @@ int file_seek(file_t *file, int32_t offset, int whence)
         case SEEK_SET: base = 0; break;
         case SEEK_CUR: base = (int32_t)file->offset; break;
         case SEEK_END: base = (int32_t)inode->size; break;
-        default:       return -1;
+        default:       return -EINVAL;
     }
 
     int32_t pos = base + offset;
 
-    /* Seeking past the end is allowed; the gap reads as zeros. */
+    /*
+     * Seeking past the end is allowed; the gap reads as zeros. Offsets
+     * stay below 2 GB so the result can never look like -errno.
+     */
     if (pos < 0 || (offset > 0 && pos < base))
-        return -1;
+        return -EINVAL;
 
     file->offset = (uint32_t)pos;
 
@@ -212,7 +224,7 @@ int file_readdir(file_t *file, struct dirent *out)
     inode_t *inode = file->inode;
 
     if (file->type != FILE_INODE || inode->type != INODE_DIR)
-        return -1;
+        return -ENOTDIR;
 
     return inode->fs->ops->readdir(inode, &file->offset, out);
 }
@@ -244,7 +256,7 @@ int fd_install(process_t *proc, file_t *file)
         }
     }
 
-    return -1;
+    return -EMFILE;
 }
 
 file_t *fd_get(process_t *proc, int fd)
@@ -260,7 +272,7 @@ int fd_close(process_t *proc, int fd)
     file_t *file = fd_get(proc, fd);
 
     if (!file)
-        return -1;
+        return -EBADF;
 
     proc->files[fd] = 0;
     file_close(file);

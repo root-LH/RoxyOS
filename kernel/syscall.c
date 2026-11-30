@@ -28,6 +28,8 @@ static int is_user(process_t *proc)
 }
 
 /*
+ * Every handler returns its result, or -errno (uapi/abi.h) on failure.
+ *
  * User processes may pass any pointer, so their memory is only touched
  * through copy_from_user/copy_to_user (checked against their page tables).
  * Kernel threads are trusted and pass kernel pointers.
@@ -42,7 +44,7 @@ static int from_caller(void *dst, uint32_t src, uint32_t len)
         return 0;
     }
 
-    return copy_from_user(proc->page_directory, dst, src, len);
+    return copy_from_user(proc->page_directory, dst, src, len) == 0 ? 0 : -EFAULT;
 }
 
 static int to_caller(uint32_t dst, const void *src, uint32_t len)
@@ -55,10 +57,10 @@ static int to_caller(uint32_t dst, const void *src, uint32_t len)
         return 0;
     }
 
-    return copy_to_user(proc->page_directory, dst, src, len);
+    return copy_to_user(proc->page_directory, dst, src, len) == 0 ? 0 : -EFAULT;
 }
 
-/* Copies a path argument into buf[PATH_MAX]. Returns 0 or -1. */
+/* Copies a path argument into buf[PATH_MAX]. Returns 0 or -errno. */
 static int path_from_caller(char *buf, uint32_t src)
 {
     process_t *proc = process_current();
@@ -66,13 +68,17 @@ static int path_from_caller(char *buf, uint32_t src)
     if (!is_user(proc))
     {
         if (strlen((const char *)src) >= PATH_MAX)
-            return -1;
+            return -ENAMETOOLONG;
 
         strcpy(buf, (const char *)src);
         return 0;
     }
 
-    return strncpy_from_user(proc->page_directory, buf, src, PATH_MAX) < 0 ? -1 : 0;
+    if (!vmm_user_range_ok(proc->page_directory, src, 1, 0))
+        return -EFAULT;
+
+    /* Fails on a bad pointer or a string that does not fit. */
+    return strncpy_from_user(proc->page_directory, buf, src, PATH_MAX) < 0 ? -ENAMETOOLONG : 0;
 }
 
 static int32_t sys_write(registers_t *r)
@@ -81,7 +87,7 @@ static int32_t sys_write(registers_t *r)
     uint32_t len = r->edx;
 
     if (!file)
-        return -1;
+        return -EBADF;
 
     if (len > IO_CHUNK)
         len = IO_CHUNK;
@@ -92,11 +98,11 @@ static int32_t sys_write(registers_t *r)
     char *buf = kmalloc(len);
 
     if (!buf)
-        return -1;
+        return -ENOMEM;
 
-    int32_t n = -1;
+    int32_t n = from_caller(buf, r->ecx, len);
 
-    if (from_caller(buf, r->ecx, len) == 0)
+    if (n == 0)
         n = file_write(file, buf, len);
 
     kfree(buf);
@@ -111,7 +117,7 @@ static int32_t sys_read(registers_t *r)
     uint32_t len = r->edx;
 
     if (!file)
-        return -1;
+        return -EBADF;
 
     if (len > IO_CHUNK)
         len = IO_CHUNK;
@@ -122,17 +128,17 @@ static int32_t sys_read(registers_t *r)
     /* Fail before consuming any input if the result could not be stored. */
     if (is_user(proc) &&
         !vmm_user_range_ok(proc->page_directory, r->ecx, len, 1))
-        return -1;
+        return -EFAULT;
 
     char *buf = kmalloc(len);
 
     if (!buf)
-        return -1;
+        return -ENOMEM;
 
     int32_t n = file_read(file, buf, len);
 
     if (n > 0 && to_caller(r->ecx, buf, (uint32_t)n) != 0)
-        n = -1;
+        n = -EFAULT;
 
     kfree(buf);
 
@@ -143,20 +149,20 @@ static int32_t sys_getchar(registers_t *r)
 {
     (void)r;
 
-    return keyboard_read(1);
+    int c = keyboard_read(1);
+
+    return c < 0 ? -EINTR : c;
 }
 
 static int32_t sys_open(registers_t *r)
 {
     char path[PATH_MAX];
+    file_t *file;
+    int err;
 
-    if (path_from_caller(path, r->ebx) != 0)
-        return -1;
-
-    file_t *file = file_open(path, (int)r->ecx);
-
-    if (!file)
-        return -1;
+    if ((err = path_from_caller(path, r->ebx)) != 0 ||
+        (err = file_open_err(path, (int)r->ecx, &file)) != 0)
+        return err;
 
     int fd = fd_install(process_current(), file);
 
@@ -176,7 +182,7 @@ static int32_t sys_lseek(registers_t *r)
     file_t *file = fd_get(process_current(), (int)r->ebx);
 
     if (!file)
-        return -1;
+        return -EBADF;
 
     return file_seek(file, (int32_t)r->ecx, (int)r->edx);
 }
@@ -184,14 +190,11 @@ static int32_t sys_lseek(registers_t *r)
 static int32_t sys_stat(registers_t *r)
 {
     char path[PATH_MAX];
-
-    if (path_from_caller(path, r->ebx) != 0)
-        return -1;
-
     struct stat st;
+    int err;
 
-    if (vfs_stat(path, &st) != 0)
-        return -1;
+    if ((err = path_from_caller(path, r->ebx)) != 0 || (err = vfs_stat(path, &st)) != 0)
+        return err;
 
     return to_caller(r->ecx, &st, sizeof(st));
 }
@@ -201,21 +204,21 @@ static int32_t sys_fstat(registers_t *r)
     file_t *file = fd_get(process_current(), (int)r->ebx);
     struct stat st;
 
-    if (!file || file_stat(file, &st) != 0)
-        return -1;
+    if (!file)
+        return -EBADF;
 
-    return to_caller(r->ecx, &st, sizeof(st));
+    int err = file_stat(file, &st);
+
+    return err != 0 ? err : to_caller(r->ecx, &st, sizeof(st));
 }
 
 /* Calls op on the path in ebx. */
 static int32_t path_call(registers_t *r, int (*op)(const char *))
 {
     char path[PATH_MAX];
+    int err = path_from_caller(path, r->ebx);
 
-    if (path_from_caller(path, r->ebx) != 0)
-        return -1;
-
-    return op(path);
+    return err != 0 ? err : op(path);
 }
 
 static int32_t sys_mkdir(registers_t *r)
@@ -241,9 +244,11 @@ static int32_t sys_chdir(registers_t *r)
 static int32_t sys_rename(registers_t *r)
 {
     char old_path[PATH_MAX], new_path[PATH_MAX];
+    int err;
 
-    if (path_from_caller(old_path, r->ebx) != 0 || path_from_caller(new_path, r->ecx) != 0)
-        return -1;
+    if ((err = path_from_caller(old_path, r->ebx)) != 0 ||
+        (err = path_from_caller(new_path, r->ecx)) != 0)
+        return err;
 
     return vfs_rename(old_path, new_path);
 }
@@ -254,10 +259,12 @@ static int32_t sys_getcwd(registers_t *r)
     const char *cwd = vfs_getcwd();
     uint32_t len = strlen(cwd);
 
-    if (r->ecx < len + 1 || to_caller(r->ebx, cwd, len + 1) != 0)
-        return -1;
+    if (r->ecx < len + 1)
+        return -ERANGE;
 
-    return (int32_t)len;
+    int err = to_caller(r->ebx, cwd, len + 1);
+
+    return err != 0 ? err : (int32_t)len;
 }
 
 static int32_t sys_readdir(registers_t *r)
@@ -266,14 +273,14 @@ static int32_t sys_readdir(registers_t *r)
     struct dirent entry;
 
     if (!file)
-        return -1;
+        return -EBADF;
 
     memset(&entry, 0, sizeof(entry));
 
     int n = file_readdir(file, &entry);
 
     if (n == 1 && to_caller(r->ecx, &entry, sizeof(entry)) != 0)
-        return -1;
+        return -EFAULT;
 
     return n;
 }
@@ -339,34 +346,46 @@ static int32_t sys_exec(registers_t *r)
 {
     process_t *proc = process_current();
     char path[PATH_MAX];
+    int32_t result;
 
-    if (!is_user(proc) || path_from_caller(path, r->ebx) != 0)
-        return -1;
+    if (!is_user(proc))
+        return -EPERM;
+
+    if ((result = path_from_caller(path, r->ebx)) != 0)
+        return result;
 
     char *argv[EXEC_MAX_ARGS];
     char *strings = kmalloc(EXEC_MAX_ARGLEN);
     int argc = 0;
     uint32_t used = 0;
-    int32_t result = -1;
 
     if (!strings)
-        return -1;
+        return -ENOMEM;
 
     for (uint32_t uargv = r->ecx; uargv; argc++)
     {
         uint32_t arg;
 
-        if (from_caller(&arg, uargv + argc * sizeof(uint32_t), sizeof(arg)) != 0)
+        if ((result = from_caller(&arg, uargv + argc * sizeof(uint32_t), sizeof(arg))) != 0)
             goto out;
 
         if (!arg)
             break;
 
+        result = -E2BIG;
+
         if (argc == EXEC_MAX_ARGS)
+            goto out;
+
+        result = -EFAULT;
+
+        if (!vmm_user_range_ok(proc->page_directory, arg, 1, 0))
             goto out;
 
         int len = strncpy_from_user(proc->page_directory, strings + used, arg,
                                     EXEC_MAX_ARGLEN - used);
+
+        result = -E2BIG;    /* the strings did not fit (or a bad pointer inside one) */
 
         if (len < 0)
             goto out;
@@ -392,7 +411,7 @@ static int32_t sys_waitpid(registers_t *r)
     int pid = process_waitpid((int)r->ebx, &status, (int)r->edx);
 
     if (pid > 0 && r->ecx && to_caller(r->ecx, &status, sizeof(status)) != 0)
-        return -1;
+        return -EFAULT;
 
     return pid;
 }
@@ -402,7 +421,7 @@ static int32_t sys_sbrk(registers_t *r)
     process_t *proc = process_current();
 
     if (!is_user(proc))
-        return -1;
+        return -EPERM;
 
     return process_sbrk(proc, (int32_t)r->ebx);
 }
@@ -418,7 +437,7 @@ static int32_t sys_dup(registers_t *r)
     file_t *file = fd_get(proc, (int)r->ebx);
 
     if (!file)
-        return -1;
+        return -EBADF;
 
     int fd = fd_install(proc, file_dup(file));
 
@@ -436,7 +455,7 @@ static int32_t sys_dup2(registers_t *r)
     int newfd = (int)r->ecx;
 
     if (!file || newfd < 0 || newfd >= PROCESS_MAX_FD)
-        return -1;
+        return -EBADF;
 
     if (newfd == (int)r->ebx)
         return newfd;
@@ -452,16 +471,19 @@ static int32_t sys_pipe(registers_t *r)
 {
     process_t *proc = process_current();
     file_t *read_end, *write_end;
+    int err = file_pipe(&read_end, &write_end);
 
-    if (file_pipe(&read_end, &write_end) != 0)
-        return -1;
+    if (err != 0)
+        return err;
 
     int fds[2] = { fd_install(proc, read_end), -1 };
 
     if (fds[0] >= 0)
         fds[1] = fd_install(proc, write_end);
 
-    if (fds[1] < 0 || to_caller(r->ebx, fds, sizeof(fds)) != 0)
+    err = fds[1] < 0 ? -EMFILE : to_caller(r->ebx, fds, sizeof(fds));
+
+    if (err != 0)
     {
         if (fds[0] >= 0)
             fd_close(proc, fds[0]);
@@ -473,7 +495,7 @@ static int32_t sys_pipe(registers_t *r)
         else
             file_close(write_end);
 
-        return -1;
+        return err;
     }
 
     return 0;
@@ -489,7 +511,7 @@ static int32_t sys_getpgid(registers_t *r)
     process_t *proc = r->ebx ? process_find(r->ebx) : process_current();
 
     if (!proc || proc->type != PROCESS_USER)
-        return -1;
+        return -ESRCH;
 
     return (int32_t)proc->pgid;
 }
@@ -524,7 +546,7 @@ static int32_t sys_procinfo(registers_t *r)
     int slot = (int)r->ebx;
 
     if (slot < 0 || slot >= MAX_PROCESS)
-        return -1;
+        return -EINVAL;
 
     struct procinfo info;
     uint32_t flags = irq_save();
@@ -547,7 +569,7 @@ static int32_t sys_procinfo(registers_t *r)
     irq_restore(flags);
 
     if (used && to_caller(r->ecx, &info, sizeof(info)) != 0)
-        return -1;
+        return -EFAULT;
 
     return used;
 }
@@ -581,21 +603,22 @@ static int32_t sys_statfs(registers_t *r)
     char path[PATH_MAX];
     inode_t *inode;
     statfs_t fs;
+    int err;
 
-    if (path_from_caller(path, r->ebx) != 0 || vfs_lookup(path, &inode) != 0)
-        return -1;
+    if ((err = path_from_caller(path, r->ebx)) != 0 || (err = vfs_lookup(path, &inode)) != 0)
+        return err;
 
     struct statfs info;
 
     memset(&info, 0, sizeof(info));
     copy_name(info.f_type, inode->fs->type, sizeof(info.f_type));
 
-    int ok = inode->fs->ops->statfs(inode->fs, &fs) == 0;
+    err = inode->fs->ops->statfs(inode->fs, &fs);
 
     inode_put(inode);
 
-    if (!ok)
-        return -1;
+    if (err != 0)
+        return err;
 
     info.f_bsize = fs.block_size;
     info.f_blocks = fs.total_blocks;
@@ -611,7 +634,7 @@ static int32_t sys_pciinfo(registers_t *r)
     const pci_device_t *d = pci_get_device((int)r->ebx);
 
     if ((int)r->ebx < 0 || !d)
-        return -1;
+        return -ENODEV;
 
     struct pciinfo info;
 
@@ -648,10 +671,10 @@ static int32_t sys_reboot(registers_t *r)
             kprintf("Powering off...\n");
             acpi_poweroff();
             kprintf("shutdown: the machine did not power off\n");
-            return -1;
+            return -EIO;
 
         default:
-            return -1;
+            return -EINVAL;
     }
 }
 
@@ -708,7 +731,7 @@ void syscall_handler(registers_t *r)
     {
         klog("[syscall] pid %u: unknown syscall %u\n",
              proc ? proc->pid : 0, r->eax);
-        r->eax = (uint32_t)-1;
+        r->eax = (uint32_t)-ENOSYS;
         return;
     }
 

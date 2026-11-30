@@ -20,6 +20,10 @@
  * Every file system does its own locking; the VFS core itself never holds
  * a lock while calling an operation, so a device read can block freely.
  * Paths are relative to the calling process's working directory.
+ *
+ * Errors: the vfs_* functions and the fs_ops return 0 (or a count) on
+ * success and -errno (ENOENT, ENOTDIR, ...; uapi/abi.h) on failure, which
+ * system calls pass straight back to user space.
  */
 
 #define INODE_FILE  S_IFREG
@@ -124,12 +128,12 @@ int vfs_statfs(const char *path, statfs_t *out);
 
 /*
  * Turns path (absolute, or relative to cwd) into a normalized absolute
- * path in out[PATH_MAX]. Returns 0, or -1 if it is too long or a
- * component is longer than NAME_MAX.
+ * path in out[PATH_MAX]. Returns 0, or -ENAMETOOLONG if it is too long or
+ * a component is longer than NAME_MAX.
  */
 int vfs_abspath(const char *cwd, const char *path, char *out);
 
-/* Finds path. *out is referenced (inode_put it). Returns 0 or -1. */
+/* Finds path. *out is referenced (inode_put it). Returns 0 or -errno. */
 int vfs_lookup(const char *path, inode_t **out);
 
 /*
@@ -149,7 +153,7 @@ void vfs_inode_stat(inode_t *inode, struct stat *st);
 int vfs_chdir(const char *path);
 const char *vfs_getcwd(void);
 
-/* Reads a whole file into a kmalloc'ed buffer (*size bytes). Returns 0 or -1. */
+/* Reads a whole file into a kmalloc'ed buffer (*size bytes). Returns 0 or -errno. */
 int vfs_read_all(const char *path, uint8_t **data, uint32_t *size);
 
 #endif

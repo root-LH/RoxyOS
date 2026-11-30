@@ -190,19 +190,19 @@ int process_fork(registers_t *frame)
     process_t *parent = current_process;
 
     if (!parent || parent->type != PROCESS_USER)
-        return -1;
+        return -EPERM;
 
     uint32_t *pd = vmm_clone_address_space(parent->page_directory);
 
     if (!pd)
-        return -1;
+        return -ENOMEM;
 
     process_t *child = process_alloc(PROCESS_USER);
 
     if (!child)
     {
         vmm_destroy_address_space(pd);
-        return -1;
+        return -EAGAIN;     /* process table full */
     }
 
     child->page_directory = pd;
@@ -231,7 +231,7 @@ int process_waitpid(int pid, int *status, int options)
     process_t *self = current_process;
 
     if (!self)
-        return -1;
+        return -ECHILD;
 
     uint32_t flags = irq_save();
 
@@ -272,14 +272,14 @@ int process_waitpid(int pid, int *status, int options)
         if (!found || (options & WNOHANG))
         {
             irq_restore(flags);
-            return found ? 0 : -1;
+            return found ? 0 : -ECHILD;
         }
 
         /* process_kill() wakes us when one of our children exits. */
         if (wait_queue_sleep(&self->child_wq, 1) < 0)
         {
             irq_restore(flags);
-            return -1;
+            return -EINTR;
         }
     }
 }
@@ -292,7 +292,7 @@ int process_signal_kill(uint32_t pid)
     if (!proc || proc->state == PROCESS_EXITED || proc->type != PROCESS_USER)
     {
         irq_restore(flags);
-        return -1;
+        return !proc || proc->state == PROCESS_EXITED ? -ESRCH : -EPERM;
     }
 
     proc->killed = 1;
@@ -372,11 +372,11 @@ int process_setpgid(uint32_t pid, uint32_t pgid)
     process_t *self = current_process;
 
     if (!self || self->type != PROCESS_USER)
-        return -1;
+        return -EPERM;
 
     uint32_t flags = irq_save();
     process_t *proc = pid ? process_find(pid) : self;
-    int result = -1;
+    int result = -ESRCH;
 
     if (proc && proc->type == PROCESS_USER && proc->state != PROCESS_EXITED &&
         (proc == self || proc->parent == self))
@@ -403,7 +403,7 @@ int32_t process_sbrk(process_t *proc, int32_t increment)
     if (increment > 0)
     {
         if (new_brk < old_brk || new_brk > USER_HEAP_LIMIT)
-            return -1;
+            return -ENOMEM;
 
         uint32_t last = PAGE_ALIGN_UP(new_brk);
 
@@ -412,7 +412,7 @@ int32_t process_sbrk(process_t *proc, int32_t increment)
          * frame (with interrupts off) only to give them all back.
          */
         if ((last - first) / PAGE_SIZE > pmm_free_frame_count())
-            return -1;
+            return -ENOMEM;
 
         for (uint32_t va = first; va < last; va += PAGE_SIZE)
         {
@@ -433,13 +433,13 @@ int32_t process_sbrk(process_t *proc, int32_t increment)
             for (uint32_t undo = first; undo < va; undo += PAGE_SIZE)
                 pmm_free_frame((void *)vmm_unmap(proc->page_directory, undo));
 
-            return -1;
+            return -ENOMEM;
         }
     }
     else
     {
         if (new_brk < proc->heap_start || new_brk > old_brk)
-            return -1;
+            return -EINVAL;
 
         for (uint32_t va = PAGE_ALIGN_UP(new_brk); va < first; va += PAGE_SIZE)
         {

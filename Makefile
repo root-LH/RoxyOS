@@ -38,12 +38,12 @@ KERNEL_ENTRY := $(BUILD)/kernel/entry.asm.o
 KERNEL_OBJS  := $(KERNEL_ENTRY) $(patsubst %,$(BUILD)/%.o,$(KERNEL_C) $(KERNEL_ASM))
 
 # ---- User programs (installed into SimpleFS inside os.img) ----
-# user/*.c 파일 하나가 프로그램 하나. user/lib/(*.c, syscall.asm)은 libc.a로 묶어서 링크
+# user/*.c 파일 하나가 프로그램 하나. user/lib/(*.c, *.asm)은 libc.a로 묶어서 링크
 USER_BUILD      = $(BUILD)/user
 USER_PROGS     := $(basename $(notdir $(wildcard user/*.c)))
 USER_ELFS       = $(addprefix $(USER_BUILD)/,$(addsuffix .elf,$(USER_PROGS)))
 USER_LIBC_OBJS := $(patsubst user/lib/%.c,$(USER_BUILD)/lib/%.o,$(wildcard user/lib/*.c)) \
-                  $(USER_BUILD)/lib/syscall.o
+                  $(patsubst user/lib/%.asm,$(USER_BUILD)/lib/%.o,$(wildcard user/lib/*.asm))
 USER_LIBC       = $(USER_BUILD)/libc.a
 # -nostdinc: 호스트 glibc 헤더 대신 user/include만 사용 (stddef/stdarg/stdint는 gcc 내장 헤더)
 # -fno-tree-loop-distribute-patterns: -O2가 memset/memcpy 루프를 자기 자신 호출로 바꾸지 않도록
@@ -83,7 +83,7 @@ $(USER_BUILD)/crt0.o: user/crt0.asm
 	@mkdir -p $(@D)
 	$(ASM) -f elf32 $< -o $@
 
-$(USER_BUILD)/lib/syscall.o: user/lib/syscall.asm
+$(USER_BUILD)/lib/%.o: user/lib/%.asm
 	@mkdir -p $(@D)
 	$(ASM) -f elf32 $< -o $@
 

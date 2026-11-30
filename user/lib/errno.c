@@ -1,0 +1,58 @@
+#include <errno.h>
+#include <string.h>
+#include <stdio.h>
+
+/* Set by the system call wrappers in syscall.asm. */
+int errno;
+
+static const char *const messages[] =
+{
+    [0]            = "Success",
+    [EPERM]        = "Operation not permitted",
+    [ENOENT]       = "No such file or directory",
+    [ESRCH]        = "No such process",
+    [EINTR]        = "Interrupted system call",
+    [EIO]          = "I/O error",
+    [ENXIO]        = "No such device or address",
+    [E2BIG]        = "Argument list too long",
+    [ENOEXEC]      = "Exec format error",
+    [EBADF]        = "Bad file descriptor",
+    [ECHILD]       = "No child processes",
+    [EAGAIN]       = "Resource temporarily unavailable",
+    [ENOMEM]       = "Out of memory",
+    [EACCES]       = "Permission denied",
+    [EFAULT]       = "Bad address",
+    [EBUSY]        = "Device or resource busy",
+    [EEXIST]       = "File exists",
+    [EXDEV]        = "Cross-device link",
+    [ENODEV]       = "No such device",
+    [ENOTDIR]      = "Not a directory",
+    [EISDIR]       = "Is a directory",
+    [EINVAL]       = "Invalid argument",
+    [ENFILE]       = "Too many open files in system",
+    [EMFILE]       = "Too many open files",
+    [ENOTTY]       = "Not a terminal",
+    [EFBIG]        = "File too large",
+    [ENOSPC]       = "No space left on device",
+    [ESPIPE]       = "Illegal seek",
+    [EROFS]        = "Read-only file system",
+    [EMLINK]       = "Too many links",
+    [EPIPE]        = "Broken pipe",
+    [EDOM]         = "Numerical argument out of domain",
+    [ERANGE]       = "Result out of range",
+    [ENAMETOOLONG] = "File name too long",
+    [ENOSYS]       = "Function not implemented",
+    [ENOTEMPTY]    = "Directory not empty",
+};
+
+char *strerror(int code)
+{
+    static char unknown[32];
+
+    if (code >= 0 && code < (int)(sizeof(messages) / sizeof(messages[0])) && messages[code])
+        return (char *)messages[code];
+
+    snprintf(unknown, sizeof(unknown), "Unknown error %d", code);
+
+    return unknown;
+}

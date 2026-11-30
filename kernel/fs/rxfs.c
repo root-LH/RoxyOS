@@ -444,7 +444,7 @@ static int data_write(rxfs_t *rx, inode_t *inode, uint32_t offset,
                       const void *buf, uint32_t len)
 {
     if (offset + len < offset || offset + len > RXFS_MAX_FILE_SIZE)
-        return -1;
+        return -EFBIG;
 
     uint8_t block[RXFS_BLOCK_SIZE];
     uint32_t done = 0;
@@ -495,10 +495,11 @@ static int data_write(rxfs_t *rx, inode_t *inode, uint32_t offset,
         inode->size = offset + done;
 
         if (inode_store(inode) != 0)
-            return -1;
+            return -EIO;
     }
 
-    return done > 0 ? (int)done : (len > 0 ? -1 : 0);
+    /* Nothing written: almost always because no block was free. */
+    return done > 0 ? (int)done : (len > 0 ? -ENOSPC : 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -589,17 +590,18 @@ static int dir_empty(rxfs_t *rx, inode_t *dir)
     return 1;
 }
 
-static int valid_name(const char *name)
+/* 0 if name can be a directory entry, else -errno. */
+static int check_name(const char *name)
 {
     uint32_t len = strlen(name);
 
-    if (len == 0 || len > NAME_MAX)
-        return 0;
+    if (len > NAME_MAX)
+        return -ENAMETOOLONG;
 
-    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
-        return 0;
+    if (len == 0 || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return -EINVAL;
 
-    return 1;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -613,10 +615,8 @@ static int rx_lookup(inode_t *dir, const char *name, inode_t **out)
 
     kmutex_lock(&rx->lock);
 
-    int r = dir_find(rx, dir, name, &ino, 0);
-
-    if (r == 0)
-        r = iget(rx, ino, out);
+    int r = dir_find(rx, dir, name, &ino, 0) != 0 ? -ENOENT :
+            iget(rx, ino, out) != 0 ? -ENFILE : 0;
 
     kmutex_unlock(&rx->lock);
 
@@ -628,15 +628,22 @@ static int rx_create(inode_t *dir, const char *name, int type, inode_t **out)
     rxfs_t *rx = RX(dir->fs);
     uint32_t existing;
     inode_t *inode = 0;
-    int r = -1;
+    int r = check_name(name);
 
-    if (!valid_name(name) || (type != INODE_FILE && type != INODE_DIR))
-        return -1;
+    if (r != 0)
+        return r;
+
+    if (type != INODE_FILE && type != INODE_DIR)
+        return -EINVAL;
 
     kmutex_lock(&rx->lock);
 
+    r = -EEXIST;
+
     if (dir_find(rx, dir, name, &existing, 0) == 0)
         goto out;
+
+    r = -ENOSPC;    /* no free inode or block */
 
     uint32_t ino = ialloc(rx, type);
 
@@ -646,6 +653,7 @@ static int rx_create(inode_t *dir, const char *name, int type, inode_t **out)
     if (iget(rx, ino, &inode) != 0)
     {
         ifree(rx, ino);
+        r = -ENFILE;
         goto out;
     }
 
@@ -686,12 +694,14 @@ static int rx_remove(inode_t *dir, const char *name, int dir_only)
     rxfs_t *rx = RX(dir->fs);
     uint32_t ino, offset;
     inode_t *inode;
-    int r = -1;
+    int r = check_name(name);
 
-    if (!valid_name(name))
-        return -1;
+    if (r != 0)
+        return r;
 
     kmutex_lock(&rx->lock);
+
+    r = -ENOENT;
 
     if (dir_find(rx, dir, name, &ino, &offset) != 0 || iget(rx, ino, &inode) != 0)
         goto out;
@@ -702,13 +712,20 @@ static int rx_remove(inode_t *dir, const char *name, int dir_only)
      * Open files (and directories being walked) cannot be removed: the
      * inode cache never does I/O, so there is nobody to free them later.
      */
-    if (is_dir != !!dir_only || inode->refcount > 1 || (is_dir && !dir_empty(rx, inode)))
-    {
-        inode_put(inode);
-        goto out;
-    }
+    if (is_dir && !dir_only)
+        r = -EISDIR;
+    else if (!is_dir && dir_only)
+        r = -ENOTDIR;
+    else if (inode->refcount > 1)
+        r = -EBUSY;
+    else if (is_dir && !dir_empty(rx, inode))
+        r = -ENOTEMPTY;
+    else if (dir_set(rx, dir, offset, 0, 0) != 0)
+        r = -EIO;
+    else
+        r = 0;
 
-    if (dir_set(rx, dir, offset, 0, 0) != 0)
+    if (r != 0)
     {
         inode_put(inode);
         goto out;
@@ -739,12 +756,14 @@ static int rx_rename(inode_t *old_dir, const char *old_name,
     uint32_t ino, offset, target;
     uint32_t target_offset;
     inode_t *inode = 0;
-    int r = -1;
+    int r;
 
-    if (!valid_name(old_name) || !valid_name(new_name))
-        return -1;
+    if ((r = check_name(old_name)) != 0 || (r = check_name(new_name)) != 0)
+        return r;
 
     kmutex_lock(&rx->lock);
+
+    r = -ENOENT;
 
     if (dir_find(rx, old_dir, old_name, &ino, &offset) != 0 || iget(rx, ino, &inode) != 0)
         goto out;
@@ -760,19 +779,29 @@ static int rx_rename(inode_t *old_dir, const char *old_name,
         /* Replace an existing file that nobody has open; never a directory. */
         inode_t *victim;
 
+        r = -ENFILE;
+
         if (iget(rx, target, &victim) != 0)
             goto out;
 
-        int ok = victim->type == INODE_FILE && victim->refcount == 1 &&
-                 inode->type == INODE_FILE;
+        if (victim->type == INODE_DIR)
+            r = inode->type == INODE_DIR ? -ENOTEMPTY : -EISDIR;
+        else if (inode->type == INODE_DIR)
+            r = -ENOTDIR;
+        else if (victim->refcount > 1)
+            r = -EBUSY;
+        else if (dir_set(rx, new_dir, target_offset, ino, new_name) != 0)
+            r = -EIO;
+        else
+            r = 0;
 
-        if (ok && dir_set(rx, new_dir, target_offset, ino, new_name) == 0)
+        if (r == 0)
         {
             free_blocks(rx, victim);
             ifree(rx, target);
             inode_put(victim);
 
-            r = dir_set(rx, old_dir, offset, 0, 0);
+            r = dir_set(rx, old_dir, offset, 0, 0) == 0 ? 0 : -EIO;
         }
         else
         {
@@ -782,8 +811,12 @@ static int rx_rename(inode_t *old_dir, const char *old_name,
         goto out;
     }
 
+    r = -ENOSPC;
+
     if (dir_add(rx, new_dir, new_name, ino) != 0)
         goto out;
+
+    r = -EIO;
 
     if (dir_set(rx, old_dir, offset, 0, 0) != 0)
         goto out;
@@ -823,7 +856,7 @@ static int rx_readdir(inode_t *dir, uint32_t *pos, struct dirent *out)
     {
         if (data_read(rx, dir, *pos, &entry, DIRENT_SIZE) != DIRENT_SIZE)
         {
-            r = -1;
+            r = -EIO;
             break;
         }
 
@@ -855,7 +888,7 @@ static int rx_read(inode_t *inode, uint32_t offset, void *buf, uint32_t len)
     int r = data_read(rx, inode, offset, buf, len);
     kmutex_unlock(&rx->lock);
 
-    return r;
+    return r < 0 ? -EIO : r;
 }
 
 static int rx_write(inode_t *inode, uint32_t offset, const void *buf, uint32_t len)
@@ -863,7 +896,7 @@ static int rx_write(inode_t *inode, uint32_t offset, const void *buf, uint32_t l
     rxfs_t *rx = RX(inode->fs);
 
     if (inode->type != INODE_FILE)
-        return -1;
+        return -EISDIR;
 
     kmutex_lock(&rx->lock);
     int r = data_write(rx, inode, offset, buf, len);
@@ -880,7 +913,7 @@ static int rx_truncate(inode_t *inode)
     int r = free_blocks(rx, inode);
     kmutex_unlock(&rx->lock);
 
-    return r;
+    return r < 0 ? -EIO : r;
 }
 
 static int rx_statfs(fs_t *fs, statfs_t *out)

@@ -33,7 +33,7 @@ int pipe_read(pipe_t *pipe, void *buf, uint32_t len)
         if (wait_queue_sleep(&pipe->readable, 1) < 0)
         {
             irq_restore(flags);
-            return -1;
+            return -EINTR;
         }
     }
 
@@ -98,7 +98,10 @@ int pipe_write(pipe_t *pipe, const void *buf, uint32_t len)
 
     irq_restore(flags);
 
-    return done > 0 ? (int)done : -1;
+    if (done > 0)
+        return (int)done;
+
+    return pipe->readers == 0 ? -EPIPE : -EINTR;
 }
 
 void pipe_close(pipe_t *pipe, int write_end)

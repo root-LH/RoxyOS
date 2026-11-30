@@ -276,19 +276,24 @@ static int resolve_program(const char *path, char *out)
     return 0;
 }
 
-/* Builds a complete new address space for path. Returns 0, or -1. */
+/* Builds a complete new address space for path. Returns 0, or -errno. */
 static int elf_load(const char *name, int argc, char *const argv[], elf_image_t *out)
 {
     char path[PATH_MAX];
     uint8_t *image;
     uint32_t size;
+    int result;
 
-    if (resolve_program(name, path) != 0 || vfs_read_all(path, &image, &size) != 0)
-        return -1;
+    if (resolve_program(name, path) != 0)
+        return -ENAMETOOLONG;
 
-    int result = -1;
+    if ((result = vfs_read_all(path, &image, &size)) != 0)
+        return result;
+
     uint32_t *pd = 0;
     uint32_t image_end;
+
+    result = -ENOEXEC;
 
     if (elf_check_header((const Elf32_Ehdr *)image, size) != 0)
     {
@@ -304,13 +309,17 @@ static int elf_load(const char *name, int argc, char *const argv[], elf_image_t 
         goto out;
     }
 
+    result = -ENOMEM;
     pd = vmm_create_address_space();
 
     if (!pd)
         goto out;
 
+    /* Bad segments, or no memory for them. */
     if (load_segments(pd, image, size, &image_end) != 0 || map_user_stack(pd) != 0)
         goto out;
+
+    result = -E2BIG;
 
     if (push_args(pd, argc, argv, &out->esp) != 0)
         goto out;
@@ -370,13 +379,14 @@ int elf_exec(registers_t *frame, const char *path, int argc, char *const argv[])
 {
     process_t *proc = process_current();
     elf_image_t img;
+    int r;
 
     if (!proc || proc->type != PROCESS_USER)
-        return -1;
+        return -EPERM;
 
     /* The old image stays untouched until the new one is fully built. */
-    if (elf_load(path, argc, argv, &img) != 0)
-        return -1;
+    if ((r = elf_load(path, argc, argv, &img)) != 0)
+        return r;
 
     uint32_t *old_pd = proc->page_directory;
 

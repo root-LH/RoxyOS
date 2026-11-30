@@ -37,7 +37,10 @@ void file_init(void);
 /* Opens path relative to the caller's working directory. 0 on failure. */
 file_t *file_open(const char *path, int flags);
 
-/* A new pipe: *read_end and *write_end. Returns 0, or -1 if out of memory/files. */
+/* Same, but returns 0 with *out set, or -errno. */
+int file_open_err(const char *path, int flags, file_t **out);
+
+/* A new pipe: *read_end and *write_end. Returns 0, or -ENOMEM / -ENFILE. */
 int file_pipe(file_t **read_end, file_t **write_end);
 
 file_t *file_dup(file_t *file);
@@ -48,15 +51,15 @@ void file_close(file_t *file);
 /*
  * Kernel-buffer I/O at the file offset, which advances. read returns 0 at
  * end of file; /dev/tty reads return one line (or len bytes), echoing it.
- * Both return -1 on error (or when the reader is killed while waiting).
+ * Both return -errno on error (-EINTR when the reader is killed while waiting).
  */
 int file_read(file_t *file, void *buf, uint32_t len);
 int file_write(file_t *file, const void *buf, uint32_t len);
 
-/* Returns the new offset, or -1 (devices and pipes cannot seek). */
+/* Returns the new offset, or -ESPIPE (devices and pipes) / -EINVAL. */
 int file_seek(file_t *file, int32_t offset, int whence);
 
-/* Next directory entry: 1, or 0 at the end, -1 if file is not a directory. */
+/* Next directory entry: 1, or 0 at the end, -ENOTDIR if file is not a directory. */
 int file_readdir(file_t *file, struct dirent *out);
 
 int file_stat(file_t *file, struct stat *st);
@@ -65,7 +68,7 @@ int file_stat(file_t *file, struct stat *st);
  * Per-process descriptor table (process_t::files). Kernel threads have
  * one too, but normally leave it empty.
  */
-int fd_install(struct process *proc, file_t *file);  /* lowest free fd, or -1 */
+int fd_install(struct process *proc, file_t *file);  /* lowest free fd, or -EMFILE */
 file_t *fd_get(struct process *proc, int fd);
 int fd_close(struct process *proc, int fd);
 void fd_close_all(struct process *proc);

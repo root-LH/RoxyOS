@@ -177,7 +177,9 @@ static int load_segments(uint32_t *pd, const uint8_t *image, uint32_t size,
 
 static int map_user_stack(uint32_t *pd)
 {
-    for (uint32_t va = USER_STACK_BOTTOM; va < USER_STACK_TOP; va += PAGE_SIZE)
+    /* The rest of the stack area is mapped when it is first touched. */
+    for (uint32_t va = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+         va < USER_STACK_TOP; va += PAGE_SIZE)
     {
         if (!ensure_user_page(pd, va, PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER))
             return -1;
@@ -187,52 +189,71 @@ static int map_user_stack(uint32_t *pd)
 }
 
 /*
- * Lays out argc/argv at the top of the new stack:
- *
- *   USER_STACK_TOP -> argument strings
- *                     argv[0..argc-1], NULL
- *   esp + 4        -> argv (pointer to the array above)
- *   esp            -> argc
- *
- * crt0 passes the two words at esp to main(argc, argv).
+ * Copies the strings of vec[0..count) below *sp and stores a
+ * NULL-terminated array of their user addresses at array (user address).
  */
-static int push_args(uint32_t *pd, int argc, char *const argv[], uint32_t *esp)
+static int push_vector(uint32_t *pd, int count, char *const vec[], uint32_t *sp,
+                       uint32_t array)
 {
-    uint32_t sp = USER_STACK_TOP;
-    uint32_t uargv[EXEC_MAX_ARGS + 1];
-    uint32_t total = 0;
-
-    if (argc < 0 || argc > EXEC_MAX_ARGS)
-        return -1;
-
-    for (int i = argc - 1; i >= 0; i--)
+    for (int i = 0; i < count; i++)
     {
-        uint32_t len = strlen(argv[i]) + 1;
+        uint32_t len = strlen(vec[i]) + 1;
 
-        total += len;
+        *sp -= len;
 
-        if (total > EXEC_MAX_ARGLEN)
+        if (copy_to_user(pd, *sp, vec[i], len) != 0 ||
+            copy_to_user(pd, array + i * 4, sp, 4) != 0)
             return -1;
-
-        sp -= len;
-
-        if (copy_to_user(pd, sp, argv[i], len) != 0)
-            return -1;
-
-        uargv[i] = sp;
     }
 
-    uargv[argc] = 0;
+    uint32_t null = 0;
 
-    sp &= ~3u;
-    sp -= (argc + 1) * sizeof(uint32_t);
+    return copy_to_user(pd, array + count * 4, &null, 4);
+}
 
-    if (copy_to_user(pd, sp, uargv, (argc + 1) * sizeof(uint32_t)) != 0)
+/*
+ * Lays out the arguments and environment at the top of the new stack:
+ *
+ *   USER_STACK_TOP -> argument and environment strings
+ *                     envp[0..envc-1], NULL
+ *                     argv[0..argc-1], NULL
+ *   esp + 8        -> envp (pointer to the array above)
+ *   esp + 4        -> argv
+ *   esp            -> argc
+ *
+ * crt0 calls main(argc, argv, envp) and sets environ = envp. Pages below
+ * the mapped top of the stack are grown by copy_to_user as needed.
+ */
+static int push_args(uint32_t *pd, const exec_args_t *args, uint32_t *esp)
+{
+    uint32_t total = 0;
+
+    if (args->argc < 0 || args->argc > EXEC_MAX_ARGS ||
+        args->envc < 0 || args->envc > EXEC_MAX_ARGS)
         return -1;
 
-    uint32_t frame[2] = { (uint32_t)argc, sp };
+    for (int i = 0; i < args->argc; i++)
+        total += strlen(args->argv[i]) + 1;
 
-    sp -= sizeof(frame);
+    for (int i = 0; i < args->envc; i++)
+        total += strlen(args->envp[i]) + 1;
+
+    if (total > EXEC_MAX_ARGLEN)
+        return -1;
+
+    /* Arrays below the strings, then the three words crt0 reads. */
+    uint32_t arrays = (USER_STACK_TOP - total) & ~3u;
+    uint32_t uenvp = arrays - (args->envc + 1) * 4;
+    uint32_t uargv = uenvp - (args->argc + 1) * 4;
+    uint32_t sp = USER_STACK_TOP;
+
+    if (push_vector(pd, args->argc, args->argv, &sp, uargv) != 0 ||
+        push_vector(pd, args->envc, args->envp, &sp, uenvp) != 0)
+        return -1;
+
+    uint32_t frame[3] = { (uint32_t)args->argc, uargv, uenvp };
+
+    sp = (uargv - sizeof(frame)) & ~15u;
 
     if (copy_to_user(pd, sp, frame, sizeof(frame)) != 0)
         return -1;
@@ -277,7 +298,7 @@ static int resolve_program(const char *path, char *out)
 }
 
 /* Builds a complete new address space for path. Returns 0, or -errno. */
-static int elf_load(const char *name, int argc, char *const argv[], elf_image_t *out)
+static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
 {
     char path[PATH_MAX];
     uint8_t *image;
@@ -321,7 +342,7 @@ static int elf_load(const char *name, int argc, char *const argv[], elf_image_t 
 
     result = -E2BIG;
 
-    if (push_args(pd, argc, argv, &out->esp) != 0)
+    if (push_args(pd, args, &out->esp) != 0)
         goto out;
 
     out->pd = pd;
@@ -343,8 +364,9 @@ out:
 process_t *elf_spawn(const char *path, int argc, char *const argv[])
 {
     elf_image_t img;
+    exec_args_t args = { argc, argv, 0, 0 };
 
-    if (elf_load(path, argc, argv, &img) != 0)
+    if (elf_load(path, &args, &img) != 0)
         return 0;
 
     process_t *proc = process_create_user(img.pd, img.entry, img.esp);
@@ -375,7 +397,7 @@ process_t *elf_spawn(const char *path, int argc, char *const argv[])
     return proc;
 }
 
-int elf_exec(registers_t *frame, const char *path, int argc, char *const argv[])
+int elf_exec(registers_t *frame, const char *path, const exec_args_t *args)
 {
     process_t *proc = process_current();
     elf_image_t img;
@@ -385,7 +407,7 @@ int elf_exec(registers_t *frame, const char *path, int argc, char *const argv[])
         return -EPERM;
 
     /* The old image stays untouched until the new one is fully built. */
-    if ((r = elf_load(path, argc, argv, &img)) != 0)
+    if ((r = elf_load(path, args, &img)) != 0)
         return r;
 
     uint32_t *old_pd = proc->page_directory;
@@ -396,6 +418,9 @@ int elf_exec(registers_t *frame, const char *path, int argc, char *const argv[])
 
     proc->heap_start = proc->brk = img.brk;
     process_set_name(proc, path);
+
+    /* The new program starts with a clean FPU on its first use. */
+    fpu_release(proc);
 
     /* Return from this int 0x80 into the new program, registers cleared. */
     frame->edi = frame->esi = frame->ebp = frame->esp = 0;

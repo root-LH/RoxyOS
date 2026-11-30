@@ -3,7 +3,9 @@
 #include "../../include/printk.h"
 #include "../../include/process.h"
 #include "../../include/scheduler.h"
+#include "../../include/paging.h"
 
+#define EXC_DEVICE_NOT_AVAILABLE 7
 #define EXC_PAGE_FAULT 14
 
 /* Page fault error code bits */
@@ -95,6 +97,11 @@ static registers_t *page_fault_handler(registers_t *r)
 
     process_t *proc = process_current();
 
+    /* First touch of a stack page below the mapped part: map it and retry. */
+    if (from_user_mode(r) && proc && proc->type == PROCESS_USER &&
+        !(err & PF_PRESENT) && vmm_grow_stack(proc->page_directory, addr) > 0)
+        return r;
+
     if (from_user_mode(r) && proc && proc->type == PROCESS_USER)
     {
         kprintf("\n[page fault] pid %u: %s %s at %p (%s%s), eip=%p\n",
@@ -115,6 +122,13 @@ registers_t *isr_handler(registers_t *r)
 {
     if (r->int_no == EXC_PAGE_FAULT)
         return page_fault_handler(r);
+
+    /* First FPU/SSE instruction since a switch (CR0.TS): load its registers. */
+    if (r->int_no == EXC_DEVICE_NOT_AVAILABLE)
+    {
+        fpu_handle_nm();
+        return r;
+    }
 
     const char *name = r->int_no < 32 ? exception_messages[r->int_no] : "Unknown";
     process_t *proc = process_current();

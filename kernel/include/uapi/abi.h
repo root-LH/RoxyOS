@@ -19,7 +19,7 @@
 #define SYS_EXIT      5   /* exit(code), does not return                    */
 #define SYS_SLEEP     6   /* sleep(ticks), 100 ticks per second             */
 #define SYS_FORK      7   /* fork() -> child pid in parent, 0 in child      */
-#define SYS_EXEC      8   /* exec(path, argv), returns only on failure      */
+#define SYS_EXEC      8   /* execve(path, argv, envp), returns only on failure */
 #define SYS_WAITPID   9   /* waitpid(pid, &status, options) -> pid          */
 #define SYS_GETPID    10  /* getpid()                                       */
 #define SYS_SBRK      11  /* sbrk(increment) -> old break                   */
@@ -49,8 +49,9 @@
 #define SYS_STATFS    35  /* statfs(path, &info)                            */
 #define SYS_PCIINFO   36  /* pciinfo(index, &info) -> 0, -1 past the end    */
 #define SYS_REBOOT    37  /* reboot(REBOOT_*), returns only on failure      */
+#define SYS_ISATTY    38  /* isatty(fd) -> 1, or -ENOTTY / -EBADF           */
 
-#define SYSCALL_COUNT 38
+#define SYSCALL_COUNT 39
 
 /*
  * Error codes (errno). Numbered as on Linux so ported code that prints
@@ -123,12 +124,16 @@
 #define S_IFDIR 3   /* directory */
 #define S_IFIFO 4   /* pipe */
 
+/* Times are seconds since 1970-01-01 of the RTC's (local) clock. */
 struct stat
 {
     unsigned int st_size;
     unsigned int st_mode;
     unsigned int st_ino;
     unsigned int st_nlink;
+    long st_atime;          /* = st_mtime: access times are not kept */
+    long st_mtime;          /* contents last changed */
+    long st_ctime;          /* contents or inode last changed */
 };
 
 /* Longest file name (one path component), without the NUL */
@@ -148,9 +153,12 @@ struct dirent
 /* Exit code of a process that wrote to a pipe nobody reads (128 + SIGPIPE) */
 #define EXIT_PIPE 141
 
-/* exec() limits: argument count and total bytes of argument strings */
-#define EXEC_MAX_ARGS  16
-#define EXEC_MAX_ARGLEN 1024
+/*
+ * exec() limits: entries in argv and in envp (each), and total bytes of
+ * all argument and environment strings with their NULs (E2BIG beyond).
+ */
+#define EXEC_MAX_ARGS   1024
+#define EXEC_MAX_ARGLEN (128 * 1024)
 
 /* Longest path accepted by open/stat/exec/..., including the NUL */
 #define PATH_MAX 128

@@ -364,12 +364,12 @@ static void on_exit_a(void) { exit_order[exit_count++] = 1; }
 
 static void test_env_misc(void)
 {
-    check("getenv unset", getenv("HOME") == NULL);
-    check("setenv", setenv("HOME", "/root", 1) == 0 && strcmp(getenv("HOME"), "/root") == 0);
-    check("setenv no overwrite", setenv("HOME", "/x", 0) == 0 && strcmp(getenv("HOME"), "/root") == 0);
-    check("setenv overwrite", setenv("HOME", "/x", 1) == 0 && strcmp(getenv("HOME"), "/x") == 0);
-    check("getenv prefix", setenv("HOMEDIR", "y", 1) == 0 && strcmp(getenv("HOME"), "/x") == 0);
-    check("unsetenv", unsetenv("HOME") == 0 && getenv("HOME") == NULL && getenv("HOMEDIR"));
+    check("getenv unset", getenv("LT_VAR") == NULL);
+    check("setenv", setenv("LT_VAR", "/root", 1) == 0 && strcmp(getenv("LT_VAR"), "/root") == 0);
+    check("setenv no overwrite", setenv("LT_VAR", "/x", 0) == 0 && strcmp(getenv("LT_VAR"), "/root") == 0);
+    check("setenv overwrite", setenv("LT_VAR", "/x", 1) == 0 && strcmp(getenv("LT_VAR"), "/x") == 0);
+    check("getenv prefix", setenv("LT_VARDIR", "y", 1) == 0 && strcmp(getenv("LT_VAR"), "/x") == 0);
+    check("unsetenv", unsetenv("LT_VAR") == 0 && getenv("LT_VAR") == NULL && getenv("LT_VARDIR"));
     check("setenv bad name", setenv("A=B", "c", 1) == -1 && errno == EINVAL);
 
     char path[PATH_MAX];

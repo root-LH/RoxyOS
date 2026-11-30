@@ -1,9 +1,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <dirent.h>
+#include <time.h>
 #include <sys/stat.h>
 
-/* ls [-a] [path...]: type, size and name of each entry (dirs end in '/'). */
+/* ls [-a] [path...]: type, size, modification time and name of each entry (dirs end in '/'). */
 static char type_char(unsigned int mode)
 {
     switch (mode)
@@ -13,6 +14,18 @@ static char type_char(unsigned int mode)
         case S_IFIFO: return 'p';
         default:      return '-';
     }
+}
+
+/* "2026-11-30 14:05", or blanks if the time is unknown. */
+static const char *when(long mtime)
+{
+    static char buf[20];
+    time_t t = mtime;
+
+    if (!mtime || !strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", gmtime(&t)))
+        return "                ";
+
+    return buf;
 }
 
 static int list(const char *path, int all, int header)
@@ -27,7 +40,7 @@ static int list(const char *path, int all, int header)
 
     if (st.st_mode != S_IFDIR)
     {
-        printf("%c %8u  %s\n", type_char(st.st_mode), st.st_size, path);
+        printf("%c %8u  %s  %s\n", type_char(st.st_mode), st.st_size, when(st.st_mtime), path);
         return 0;
     }
 
@@ -52,13 +65,17 @@ static int list(const char *path, int all, int header)
             continue;
 
         unsigned int size = 0;
+        long mtime = 0;
 
         snprintf(full, sizeof(full), "%s%s%s", path, slash ? "" : "/", e->d_name);
 
         if (stat(full, &st) == 0)
+        {
             size = st.st_size;
+            mtime = st.st_mtime;
+        }
 
-        printf("%c %8u  %s%s\n", type_char(e->d_type), size, e->d_name,
+        printf("%c %8u  %s  %s%s\n", type_char(e->d_type), size, when(mtime), e->d_name,
                e->d_type == S_IFDIR ? "/" : "");
     }
 

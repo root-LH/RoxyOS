@@ -1,7 +1,10 @@
 #include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#include <time.h>
 #include <sys/stat.h>
 
-/* stat path...: type, size, inode and link count. */
+/* stat path...: type, size, inode, link count and modification time. */
 int main(int argc, char **argv)
 {
     static const char *const types[] = { "?", "file", "device", "directory", "pipe" };
@@ -19,14 +22,20 @@ int main(int argc, char **argv)
 
         if (stat(argv[i], &st) != 0)
         {
-            fprintf(stderr, "stat: %s: not found\n", argv[i]);
+            fprintf(stderr, "stat: %s: %s\n", argv[i], strerror(errno));
             status = 1;
             continue;
         }
 
-        printf("%s: %s, %u bytes, inode %u, %u link(s)\n", argv[i],
+        char when[32] = "-";
+        time_t mtime = st.st_mtime;
+
+        if (mtime)
+            strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", gmtime(&mtime));
+
+        printf("%s: %s, %u bytes, inode %u, %u link(s), modified %s\n", argv[i],
                st.st_mode < 5 ? types[st.st_mode] : "?", st.st_size, st.st_ino,
-               st.st_nlink);
+               st.st_nlink, when);
     }
 
     return status;

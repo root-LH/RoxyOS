@@ -27,10 +27,37 @@ off_t lseek(int fd, off_t offset, int whence);
 pid_t fork(void);
 
 /*
- * Replaces this program with path. argv is NULL-terminated (NULL means
- * { path, NULL }). Returns only on failure. Open descriptors stay open.
+ * Replaces this program with path. argv and envp ("NAME=value") are
+ * NULL-terminated; argv NULL means { path, NULL }, envp NULL an empty
+ * environment. Returns only on failure. Open descriptors stay open.
+ * A bare name ("ls") not in the working directory is taken from /bin.
  */
+int execve(const char *path, char *const argv[], char *const envp[]);
+
+/* execve with the current environment. */
 int exec(const char *path, char *const argv[]);
+int execv(const char *path, char *const argv[]);
+
+/* Like execv, but a name without '/' is searched in $PATH (DEFAULT_PATH if unset). */
+int execvp(const char *file, char *const argv[]);
+
+#define DEFAULT_PATH "/bin"
+
+/* "NAME=value" strings, NULL-terminated (stdlib.h) */
+extern char **environ;
+
+/* 1 if fd is the console (/dev/tty), else 0 with errno ENOTTY or EBADF. */
+int isatty(int fd);
+
+/*
+ * Whether path exists (F_OK). There are no permissions, so R_OK and W_OK
+ * always pass; X_OK needs a regular file (or a directory).
+ */
+#define F_OK 0
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
+int access(const char *path, int mode);
 
 pid_t getpid(void);
 

@@ -16,6 +16,7 @@
 #include "include/pci.h"
 #include "include/acpi.h"
 #include "include/cpu.h"
+#include "include/devfs.h"
 
 /* Largest transfer of one read/write call; callers loop for more. */
 #define IO_CHUNK 4096
@@ -341,7 +342,51 @@ static int32_t sys_fork(registers_t *r)
     return process_fork(r);
 }
 
-/* exec(path, argv): argv is a NULL-terminated array, or NULL for { path }. */
+/*
+ * Copies the NULL-terminated user array of strings at uvec into vec[]
+ * (at most EXEC_MAX_ARGS), the strings into strings[*used..EXEC_MAX_ARGLEN).
+ * Returns the count, or -errno. uvec == 0 is an empty array.
+ */
+static int copy_string_vector(process_t *proc, uint32_t uvec, char **vec,
+                              char *strings, uint32_t *used)
+{
+    int count = 0;
+
+    for (; uvec; count++)
+    {
+        uint32_t arg;
+        int err = from_caller(&arg, uvec + count * sizeof(uint32_t), sizeof(arg));
+
+        if (err != 0)
+            return err;
+
+        if (!arg)
+            break;
+
+        if (count == EXEC_MAX_ARGS)
+            return -E2BIG;
+
+        if (!vmm_user_range_ok(proc->page_directory, arg, 1, 0))
+            return -EFAULT;
+
+        int len = strncpy_from_user(proc->page_directory, strings + *used, arg,
+                                    EXEC_MAX_ARGLEN - *used);
+
+        /* The strings did not fit (or a bad pointer inside one). */
+        if (len < 0)
+            return -E2BIG;
+
+        vec[count] = strings + *used;
+        *used += len + 1;
+    }
+
+    return count;
+}
+
+/*
+ * execve(path, argv, envp): both arrays NULL-terminated; argv NULL means
+ * { path }, envp NULL an empty environment.
+ */
 static int32_t sys_exec(registers_t *r)
 {
     process_t *proc = process_current();
@@ -354,53 +399,40 @@ static int32_t sys_exec(registers_t *r)
     if ((result = path_from_caller(path, r->ebx)) != 0)
         return result;
 
-    char *argv[EXEC_MAX_ARGS];
+    /* Too big for the kernel stack: argv[], envp[] and the strings. */
+    char **vecs = kmalloc(2 * EXEC_MAX_ARGS * sizeof(char *));
     char *strings = kmalloc(EXEC_MAX_ARGLEN);
-    int argc = 0;
     uint32_t used = 0;
+    exec_args_t args;
 
-    if (!strings)
-        return -ENOMEM;
+    result = -ENOMEM;
 
-    for (uint32_t uargv = r->ecx; uargv; argc++)
-    {
-        uint32_t arg;
+    if (!vecs || !strings)
+        goto out;
 
-        if ((result = from_caller(&arg, uargv + argc * sizeof(uint32_t), sizeof(arg))) != 0)
-            goto out;
+    char **argv = vecs, **envp = vecs + EXEC_MAX_ARGS;
 
-        if (!arg)
-            break;
+    if ((result = copy_string_vector(proc, r->ecx, argv, strings, &used)) < 0)
+        goto out;
 
-        result = -E2BIG;
+    args.argc = result;
 
-        if (argc == EXEC_MAX_ARGS)
-            goto out;
+    if ((result = copy_string_vector(proc, r->edx, envp, strings, &used)) < 0)
+        goto out;
 
-        result = -EFAULT;
+    args.envc = result;
 
-        if (!vmm_user_range_ok(proc->page_directory, arg, 1, 0))
-            goto out;
+    if (args.argc == 0)
+        argv[args.argc++] = path;
 
-        int len = strncpy_from_user(proc->page_directory, strings + used, arg,
-                                    EXEC_MAX_ARGLEN - used);
+    args.argv = argv;
+    args.envp = envp;
 
-        result = -E2BIG;    /* the strings did not fit (or a bad pointer inside one) */
-
-        if (len < 0)
-            goto out;
-
-        argv[argc] = strings + used;
-        used += len + 1;
-    }
-
-    if (argc == 0)
-        argv[argc++] = path;
-
-    result = elf_exec(r, path, argc, argv);
+    result = elf_exec(r, path, &args);
 
 out:
     kfree(strings);
+    kfree(vecs);
 
     return result;
 }
@@ -678,6 +710,16 @@ static int32_t sys_reboot(registers_t *r)
     }
 }
 
+static int32_t sys_isatty(registers_t *r)
+{
+    file_t *file = fd_get(process_current(), (int)r->ebx);
+
+    if (!file)
+        return -EBADF;
+
+    return file->type == FILE_INODE && devfs_is_tty(file->inode) ? 1 : -ENOTTY;
+}
+
 static const syscall_fn syscall_table[SYSCALL_COUNT] =
 {
     [SYS_WRITE]   = sys_write,
@@ -718,6 +760,7 @@ static const syscall_fn syscall_table[SYSCALL_COUNT] =
     [SYS_STATFS]    = sys_statfs,
     [SYS_PCIINFO]   = sys_pciinfo,
     [SYS_REBOOT]    = sys_reboot,
+    [SYS_ISATTY]    = sys_isatty,
 };
 
 void syscall_handler(registers_t *r)

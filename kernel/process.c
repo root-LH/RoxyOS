@@ -214,6 +214,7 @@ int process_fork(registers_t *frame)
     strcpy(child->cwd, parent->cwd);
 
     fd_copy(child, parent);
+    fpu_copy(child, parent);
 
     /* The child resumes from the same int 0x80, with fork() returning 0. */
     *child->trapframe = *frame;
@@ -478,6 +479,7 @@ void process_kill(process_t *proc, int code)
 
     wait_queue_cancel(proc);
     fd_close_all(proc);
+    fpu_release(proc);
 
     proc->state = PROCESS_EXITED;
     proc->exit_code = code;
@@ -574,6 +576,7 @@ void process_start(process_t *first)
 {
     current_process = first;
     first->state = PROCESS_RUNNING;
+    fpu_switch_to(first);
 
     tss_set_kernel_stack(
         (uint32_t)(first->kernel_stack + PROCESS_STACK_SIZE)
@@ -614,6 +617,7 @@ registers_t *process_reschedule_from_trap(registers_t *frame)
 
     /* Kernel threads run on the kernel directory (page_directory == 0). */
     vmm_switch(next->page_directory);
+    fpu_switch_to(next);
 
     tss_set_kernel_stack(
         (uint32_t)(next->kernel_stack +

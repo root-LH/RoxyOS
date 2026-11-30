@@ -57,7 +57,7 @@ SYSCALL close,      4, 1    ; fd
 SYSCALL_RAW _exit,      5, 1    ; code (does not return)
 SYSCALL sys_sleep,  6, 1    ; ticks
 SYSCALL fork,       7, 0
-SYSCALL exec,       8, 2    ; path, argv
+SYSCALL execve,     8, 3    ; path, argv, envp
 SYSCALL waitpid,    9, 3    ; pid, &status, options
 SYSCALL_RAW getpid,    10, 0
 SYSCALL sbrk,      11, 1    ; increment
@@ -87,3 +87,4 @@ SYSCALL meminfo,   34, 1    ; &info
 SYSCALL statfs,    35, 2    ; path, &info
 SYSCALL pciinfo,   36, 2    ; index, &info
 SYSCALL reboot,    37, 1    ; REBOOT_RESTART / REBOOT_POWEROFF
+SYSCALL sys_isatty, 38, 1   ; fd -> 1, or -1 (ENOTTY, EBADF)

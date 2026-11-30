@@ -3,6 +3,7 @@
 #include "../include/wait.h"
 #include "../include/string.h"
 #include "../include/printk.h"
+#include "../include/rtc.h"
 
 typedef struct
 {
@@ -21,7 +22,7 @@ static const fs_ops_t rxfs_ops;
 
 #define RX(fs) ((rxfs_t *)(fs)->priv)
 
-_Static_assert(sizeof(rxfs_dinode_t) == 64, "rxfs inode must be 64 bytes");
+_Static_assert(sizeof(rxfs_dinode_t) == 128, "rxfs inode must be 128 bytes");
 _Static_assert(sizeof(rxfs_dirent_t) == 32, "rxfs dirent must be 32 bytes");
 
 /* ------------------------------------------------------------------ */
@@ -143,9 +144,12 @@ static int inode_store(inode_t *inode)
 {
     rxfs_dinode_t d;
 
+    memset(&d, 0, sizeof(d));
     d.type = (uint16_t)inode->type;
     d.nlink = inode->nlink;
     d.size = inode->size;
+    d.mtime = inode->mtime;
+    d.ctime = inode->ctime;
     memcpy(d.blocks, inode->data, sizeof(d.blocks));
 
     return dinode_io(RX(inode->fs), inode->ino, &d, 1);
@@ -173,6 +177,8 @@ static int iget(rxfs_t *rx, uint32_t ino, inode_t **out)
         inode->type = d.type;
         inode->nlink = d.nlink;
         inode->size = d.size;
+        inode->mtime = d.mtime;
+        inode->ctime = d.ctime;
         memcpy(inode->data, d.blocks, sizeof(d.blocks));
     }
 
@@ -203,6 +209,7 @@ static uint32_t ialloc(rxfs_t *rx, int type)
             memset(&table[i], 0, sizeof(rxfs_dinode_t));
             table[i].type = (uint16_t)type;
             table[i].nlink = 1;
+            table[i].mtime = table[i].ctime = rtc_now();
 
             return blk_write(rx, rx->sb.inode_start + b, buf) == 0 ? ino : 0;
         }
@@ -332,6 +339,7 @@ static int free_blocks(rxfs_t *rx, inode_t *inode)
 
     memset(inode->data, 0, sizeof(inode->data));
     inode->size = 0;
+    inode->mtime = inode->ctime = rtc_now();
 
     return inode_store(inode);
 }
@@ -490,9 +498,19 @@ static int data_write(rxfs_t *rx, inode_t *inode, uint32_t offset,
         done += chunk;
     }
 
-    if (offset + done > inode->size)
-    {
+    /*
+     * New size and modification time. The inode is written only when one
+     * of them changed (the time has whole seconds), not on every write.
+     */
+    uint32_t now = rtc_now();
+    int grown = offset + done > inode->size;
+
+    if (grown)
         inode->size = offset + done;
+
+    if (done > 0 && (grown || inode->mtime != now))
+    {
+        inode->mtime = inode->ctime = now;
 
         if (inode_store(inode) != 0)
             return -EIO;
@@ -1059,6 +1077,7 @@ int rxfs_format(uint32_t start_lba, uint32_t sectors)
             table[RXFS_ROOT_INO].nlink = 2;
             table[RXFS_ROOT_INO].size = 2 * DIRENT_SIZE;
             table[RXFS_ROOT_INO].blocks[0] = sb.data_start;
+            table[RXFS_ROOT_INO].mtime = table[RXFS_ROOT_INO].ctime = rtc_now();
         }
 
         if (blk_write(rx, sb.inode_start + b, buf) != 0)

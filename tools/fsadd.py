@@ -8,18 +8,23 @@ file system starts at sector 2048 and fills the rest of the image. If the
 image holds no valid RXFS (a new image, or the old SimpleFS), it is
 formatted first, with /bin, /dev and /tmp. Missing parent directories are
 created and an existing file with the same path is replaced.
+
+An image in the older version 1 layout (64-byte inodes without times) is
+converted: its files and directories are read out, the file system is
+formatted as version 2 and everything is written back.
 """
 
+import calendar
+import os
 import struct
 import sys
+import time
 
 BLOCK = 512
 START_SECTOR = 2048                 # keep in sync with kernel/fs/vfs.c
 MAGIC = 0x32465852                  # "RXF2"
-VERSION = 1
+VERSION = 2
 INODE_COUNT = 512
-INODE_SIZE = 64
-INODES_PER_BLOCK = BLOCK // INODE_SIZE
 BITS_PER_BLOCK = BLOCK * 8
 ROOT_INO = 1
 DIRECT = 12
@@ -31,37 +36,60 @@ T_FILE = 1                          # S_IFREG
 T_DIR = 3                           # S_IFDIR
 
 SUPER_FMT = "<10I"
-INODE_FMT = "<HHI14I"               # type, nlink, size, blocks[14]
 DIRENT_FMT = "<I28s"
-assert struct.calcsize(INODE_FMT) == INODE_SIZE
 assert struct.calcsize(DIRENT_FMT) == DIRENT_SIZE
 
+# Inode per version: type, nlink, size, blocks[14] (v2: + mtime, ctime, reserved[14])
+INODE_FMTS = {1: "<HHI14I", 2: "<HHI14I2I56x"}
+INODE_SIZES = {1: 64, 2: 128}
+for _v, _fmt in INODE_FMTS.items():
+    assert struct.calcsize(_fmt) == INODE_SIZES[_v]
 
-def layout(block_count):
+
+def now():
+    """The kernel's clock: local time counted as if it were UTC (RTC, no zone)."""
+    return calendar.timegm(time.localtime())
+
+
+def layout(block_count, version=VERSION):
     bitmap_blocks = (block_count + BITS_PER_BLOCK - 1) // BITS_PER_BLOCK
     inode_start = 1 + bitmap_blocks
-    inode_blocks = INODE_COUNT // INODES_PER_BLOCK
-    return (MAGIC, VERSION, block_count, INODE_COUNT, 1, bitmap_blocks,
+    inode_blocks = INODE_COUNT // (BLOCK // INODE_SIZES[version])
+    return (MAGIC, version, block_count, INODE_COUNT, 1, bitmap_blocks,
             inode_start, inode_blocks, inode_start + inode_blocks, ROOT_INO)
 
 
+def valid_super(sb, sectors, version):
+    return sb[2] <= sectors and sb == layout(sb[2], version) and sb[8] < sb[2]
+
+
 class Inode:
-    def __init__(self, ino, raw):
-        fields = struct.unpack(INODE_FMT, raw)
+    def __init__(self, ino, fields):
         self.ino = ino
         self.type, self.nlink, self.size = fields[:3]
-        self.blocks = list(fields[3:])
+        self.blocks = list(fields[3:17])
+        self.mtime = fields[17] if len(fields) > 17 else 0
+        self.ctime = fields[18] if len(fields) > 18 else 0
 
 
 class RxFS:
-    def __init__(self, img, sectors):
+    def __init__(self, img, sectors, version=VERSION, check=True):
         self.img = img
         self.sectors = sectors
+        self.version = version
+        self.inode_fmt = INODE_FMTS[version]
+        self.inode_size = INODE_SIZES[version]
+        self.inodes_per_block = BLOCK // self.inode_size
+        if not check:
+            return
         sb = struct.unpack(SUPER_FMT, self.read(0)[:40])
-        if not (sb[2] <= sectors and sb == layout(sb[2]) and sb[8] < sb[2]):
+        if not valid_super(sb, sectors, version):
             print(f"fsadd: formatting RXFS ({sectors // 2} KB)")
             self.format()
             sb = struct.unpack(SUPER_FMT, self.read(0)[:40])
+        self.load(sb)
+
+    def load(self, sb):
         (_, _, self.block_count, _, self.bitmap_start, self.bitmap_blocks,
          self.inode_start, _, self.data_start, _) = sb
 
@@ -77,7 +105,7 @@ class RxFS:
         self.img.write(data)
 
     def format(self):
-        sb = layout(self.sectors)
+        sb = layout(self.sectors, self.version)
         block_count, bitmap_blocks, inode_start, inode_blocks, data_start = \
             sb[2], sb[5], sb[6], sb[7], sb[8]
         used = data_start + 1                   # metadata + root directory block
@@ -88,13 +116,14 @@ class RxFS:
                 if block < used or block >= block_count:
                     bits[bit // 8] |= 1 << (bit % 8)
             self.write(1 + b, bytes(bits))
+        size = self.inode_size
         for b in range(inode_blocks):
             table = bytearray(BLOCK)
             if b == 0:
-                table[0:INODE_SIZE] = struct.pack(INODE_FMT, 0xFFFF, 0, 0, *[0] * 14)
+                table[0:size] = self.pack_inode(0xFFFF, 0, 0, [0] * 14, 0, 0)
                 root = [data_start] + [0] * 13
-                table[INODE_SIZE:2 * INODE_SIZE] = struct.pack(
-                    INODE_FMT, T_DIR, 2, 2 * DIRENT_SIZE, *root)
+                t = now()
+                table[size:2 * size] = self.pack_inode(T_DIR, 2, 2 * DIRENT_SIZE, root, t, t)
             self.write(inode_start + b, bytes(table))
         entries = (struct.pack(DIRENT_FMT, ROOT_INO, b".") +
                    struct.pack(DIRENT_FMT, ROOT_INO, b".."))
@@ -135,17 +164,21 @@ class RxFS:
 
     # -- inodes ---------------------------------------------------------
 
+    def pack_inode(self, type_, nlink, size, blocks, mtime, ctime):
+        times = (mtime, ctime) if self.version >= 2 else ()
+        return struct.pack(self.inode_fmt, type_, nlink, size, *blocks, *times)
+
     def iget(self, ino):
-        raw = self.read(self.inode_start + ino // INODES_PER_BLOCK)
-        off = (ino % INODES_PER_BLOCK) * INODE_SIZE
-        return Inode(ino, raw[off:off + INODE_SIZE])
+        raw = self.read(self.inode_start + ino // self.inodes_per_block)
+        off = (ino % self.inodes_per_block) * self.inode_size
+        return Inode(ino, struct.unpack(self.inode_fmt, raw[off:off + self.inode_size]))
 
     def iput(self, inode):
-        block = self.inode_start + inode.ino // INODES_PER_BLOCK
+        block = self.inode_start + inode.ino // self.inodes_per_block
         raw = bytearray(self.read(block))
-        off = (inode.ino % INODES_PER_BLOCK) * INODE_SIZE
-        raw[off:off + INODE_SIZE] = struct.pack(
-            INODE_FMT, inode.type, inode.nlink, inode.size, *inode.blocks)
+        off = (inode.ino % self.inodes_per_block) * self.inode_size
+        raw[off:off + self.inode_size] = self.pack_inode(
+            inode.type, inode.nlink, inode.size, inode.blocks, inode.mtime, inode.ctime)
         self.write(block, bytes(raw))
 
     def ialloc(self, type_):
@@ -154,6 +187,7 @@ class RxFS:
             if inode.type == 0:
                 inode.type, inode.nlink, inode.size = type_, 1, 0
                 inode.blocks = [0] * 14
+                inode.mtime = inode.ctime = now()
                 self.iput(inode)
                 return inode
         sys.exit("fsadd: out of inodes")
@@ -218,7 +252,8 @@ class RxFS:
             pos += chunk
         if offset + len(data) > inode.size:
             inode.size = offset + len(data)
-            self.iput(inode)
+        inode.mtime = inode.ctime = now()
+        self.iput(inode)
 
     def read_all(self, inode):
         out = bytearray()
@@ -257,21 +292,26 @@ class RxFS:
         self.dir_add(parent, name, inode.ino)
         return inode
 
-    def install(self, path, payload):
-        parts = [p.encode() for p in path.split("/") if p]
-        if not parts:
-            sys.exit("fsadd: empty path")
-        for p in parts:
-            if len(p) > NAME_MAX or p in (b".", b".."):
-                sys.exit(f"fsadd: bad name '{p.decode()}' (1..{NAME_MAX} bytes)")
+    def mkdirs(self, parts):
+        """The directory named by parts (created as needed), from the root."""
         cur = self.iget(ROOT_INO)
-        for p in parts[:-1]:
+        for p in parts:
             nxt = self.lookup(cur, p)
             if nxt is None:
                 nxt = self.create(cur, p, T_DIR)
             elif nxt.type != T_DIR:
                 sys.exit(f"fsadd: {p.decode()} is not a directory")
             cur = nxt
+        return cur
+
+    def install(self, path, payload, mtime=None):
+        parts = [p.encode() for p in path.split("/") if p]
+        if not parts:
+            sys.exit("fsadd: empty path")
+        for p in parts:
+            if len(p) > NAME_MAX or p in (b".", b".."):
+                sys.exit(f"fsadd: bad name '{p.decode()}' (1..{NAME_MAX} bytes)")
+        cur = self.mkdirs(parts[:-1])
         inode = self.lookup(cur, parts[-1])
         if inode is None:
             inode = self.create(cur, parts[-1], T_FILE)
@@ -280,7 +320,49 @@ class RxFS:
         else:
             self.truncate(inode)
         self.write_at(inode, 0, payload)
+        if mtime is not None:
+            inode.mtime = inode.ctime = mtime
+            self.iput(inode)
         return inode
+
+    def tree(self):
+        """Every (path parts, type, data) below the root, parents first."""
+        out = []
+
+        def walk(dir_inode, prefix):
+            for _, ino, name in self.entries(dir_inode):
+                if not ino or name in (b".", b".."):
+                    continue
+                child = self.iget(ino)
+                parts = prefix + [name]
+                if child.type == T_DIR:
+                    out.append((parts, T_DIR, None))
+                    walk(child, parts)
+                elif child.type == T_FILE:
+                    out.append((parts, T_FILE, self.read_all(child)))
+
+        walk(self.iget(ROOT_INO), [])
+        return out
+
+
+def upgrade(img, sectors):
+    """Rewrites a version 1 file system in the current layout, keeping its files."""
+    old = RxFS(img, sectors, version=1, check=False)
+    sb = struct.unpack(SUPER_FMT, old.read(0)[:40])
+    if not valid_super(sb, sectors, 1):
+        return
+    old.load(sb)
+    files = old.tree()
+
+    print(f"fsadd: converting RXFS version 1 -> {VERSION} ({len(files)} files and directories)")
+
+    new = RxFS(img, sectors, check=False)
+    new.format()
+    for parts, type_, data in files:
+        if type_ == T_DIR:
+            new.mkdirs(parts)
+        else:
+            new.install("/".join(p.decode() for p in parts), data)
 
 
 def main():
@@ -297,8 +379,10 @@ def main():
         sectors = img.tell() // BLOCK - START_SECTOR
         if sectors < 256:
             sys.exit("fsadd: image too small for RXFS")
+        upgrade(img, sectors)
         fs = RxFS(img, sectors)
-        inode = fs.install(fs_path, payload)
+        mtime = calendar.timegm(time.localtime(os.path.getmtime(host_path)))
+        inode = fs.install(fs_path, payload, mtime)
 
     print(f"fsadd: {fs_path} ({len(payload)} bytes) -> inode {inode.ino}")
 

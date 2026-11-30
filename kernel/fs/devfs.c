@@ -4,6 +4,7 @@
 #include "../include/vga.h"
 #include "../include/printk.h"
 #include "../include/string.h"
+#include "../include/rtc.h"
 
 enum
 {
@@ -68,6 +69,11 @@ static int tty_read(char *buf, uint32_t len)
     }
 
     return (int)n;
+}
+
+int devfs_is_tty(const inode_t *inode)
+{
+    return inode == &dev_inodes[DEV_TTY];
 }
 
 static int dev_lookup(inode_t *dir, const char *name, inode_t **out)
@@ -213,6 +219,7 @@ fs_t *devfs_create(void)
         inode->refcount = 1;        /* permanent */
         inode->type = i == DEV_ROOT ? INODE_DIR : INODE_CHAR;
         inode->nlink = 1;
+        inode->mtime = inode->ctime = rtc_boot_time();
     }
 
     devfs.root = &dev_inodes[DEV_ROOT];

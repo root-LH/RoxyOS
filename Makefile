@@ -26,7 +26,8 @@ BASE_CFLAGS = -m32 \
               -MMD -MP
 
 # -g: kernel.elf에 디버그 정보 (kernel.bin은 objcopy로 빠지므로 크기 영향 없음)
-CFLAGS  = $(BASE_CFLAGS) -g
+# -mgeneral-regs-only: 커널은 FPU/SSE를 쓰지 않음 (유저 FPU 레지스터는 지연 전환, kernel/include/fpu.h)
+CFLAGS  = $(BASE_CFLAGS) -g -mgeneral-regs-only
 LDFLAGS = -m elf_i386 -T kernel/linker.ld
 
 # ---- Kernel ----

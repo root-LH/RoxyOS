@@ -3,6 +3,7 @@
 #include "include/vfs.h"
 #include "include/string.h"
 #include "include/cpu.h"
+#include "include/rtc.h"
 
 static file_t file_table[MAX_OPEN_FILES];
 
@@ -237,6 +238,7 @@ int file_stat(file_t *file, struct stat *st)
         st->st_mode = S_IFIFO;
         st->st_size = file->pipe->count;    /* bytes waiting to be read */
         st->st_nlink = 1;
+        st->st_atime = st->st_mtime = st->st_ctime = (long)rtc_now();
         return 0;
     }
 

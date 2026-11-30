@@ -19,15 +19,20 @@
 /*
  * User address space layout (per process):
  *   [USER_SPACE_START, ...)                ELF segments, then the sbrk heap
- *   [USER_STACK_BOTTOM, USER_SPACE_END)    user stack
+ *   [USER_STACK_BOTTOM, USER_SPACE_END)    user stack area (USER_STACK_MAX)
  * 0~4MB is left unmapped so NULL pointer accesses fault.
  * Kernel half: 0xC0000000~ physical map, KERNEL_HEAP_START (memory.h) heap.
+ *
+ * Only the top USER_STACK_PAGES of the stack are mapped by exec. The rest
+ * of the area is mapped a zeroed page at a time when first touched: by a
+ * page fault in user mode, or by the kernel copying to/from it.
  */
 #define USER_SPACE_START   0x00400000
 #define USER_SPACE_END     KERNEL_VIRTUAL_BASE
+#define USER_STACK_MAX     (8 * 1024 * 1024)
 #define USER_STACK_PAGES   4
 #define USER_STACK_TOP     USER_SPACE_END
-#define USER_STACK_BOTTOM  (USER_STACK_TOP - USER_STACK_PAGES * 4096)
+#define USER_STACK_BOTTOM  (USER_STACK_TOP - USER_STACK_MAX)
 
 /* The heap (sbrk) starts after the ELF image and stops a guard page below the stack. */
 #define USER_HEAP_LIMIT    (USER_STACK_BOTTOM - 4096)
@@ -83,13 +88,21 @@ void vmm_switch(uint32_t *pd);
  */
 int vmm_user_range_ok(uint32_t *pd, uint32_t addr, uint32_t len, int write);
 
+/*
+ * Grows the user stack of pd to cover addr: maps a zeroed, writable page
+ * there if addr is in the stack area and not mapped yet. Returns 1 if a
+ * page was mapped, 0 if addr is not a missing stack page, -1 if out of memory.
+ */
+int vmm_grow_stack(uint32_t *pd, uint32_t addr);
+
 /* Returns the length of a NUL-terminated user string (< max), or -1 if invalid. */
 int vmm_user_strlen(uint32_t *pd, const char *str, uint32_t max);
 
 /*
  * Copy between the kernel and the user half of pd (which need not be the
  * active directory). Every user page must be mapped user-accessible, and
- * writable for copy_to_user. Return 0, or -1 if any page is not.
+ * writable for copy_to_user (missing stack pages are grown on the way).
+ * Return 0, or -1 if any page is not.
  */
 int copy_from_user(uint32_t *pd, void *dst, uint32_t src, uint32_t len);
 int copy_to_user(uint32_t *pd, uint32_t dst, const void *src, uint32_t len);

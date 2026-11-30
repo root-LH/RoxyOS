@@ -352,6 +352,42 @@ void vmm_switch(uint32_t *pd)
     load_cr3(pd);
 }
 
+int vmm_grow_stack(uint32_t *pd, uint32_t addr)
+{
+    if (addr < USER_STACK_BOTTOM || addr >= USER_STACK_TOP)
+        return 0;
+
+    uint32_t page = addr & ~0xFFFu;
+
+    if (vmm_get_pte(pd, page) & PAGE_PRESENT)
+        return 0;
+
+    uint32_t frame;
+    uint32_t *kva = alloc_zeroed_frame(&frame);
+
+    if (!kva)
+        return -1;
+
+    if (vmm_map(pd, page, frame, PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER) != 0)
+    {
+        pmm_free_frame((void *)frame);
+        return -1;
+    }
+
+    return 1;
+}
+
+/* PTE of a user page, growing the stack first if the page is a missing stack page. */
+static uint32_t user_pte(uint32_t *pd, uint32_t addr)
+{
+    uint32_t pte = vmm_get_pte(pd, addr);
+
+    if (!(pte & PAGE_PRESENT) && vmm_grow_stack(pd, addr) > 0)
+        pte = vmm_get_pte(pd, addr);
+
+    return pte;
+}
+
 int vmm_user_range_ok(uint32_t *pd, uint32_t addr, uint32_t len, int write)
 {
     if (len == 0)
@@ -366,7 +402,7 @@ int vmm_user_range_ok(uint32_t *pd, uint32_t addr, uint32_t len, int write)
 
     for (uint32_t page = addr & ~0xFFFu; page < end; page += PAGE_SIZE)
     {
-        if ((vmm_get_pte(pd, page) & need) != need)
+        if ((user_pte(pd, page) & need) != need)
             return 0;
     }
 
@@ -408,7 +444,7 @@ static uint8_t *user_byte(uint32_t *pd, uint32_t addr, int write)
         return 0;
 
     uint32_t need = PAGE_PRESENT | PAGE_USER | (write ? PAGE_WRITABLE : 0);
-    uint32_t pte = vmm_get_pte(pd, addr);
+    uint32_t pte = user_pte(pd, addr);
 
     if ((pte & need) != need)
         return 0;

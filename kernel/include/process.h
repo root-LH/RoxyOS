@@ -5,6 +5,7 @@
 #include "isr.h"
 #include "wait.h"
 #include "uapi/abi.h"
+#include "fpu.h"
 
 #define MAX_PROCESS        16
 #define PROCESS_STACK_SIZE 16384
@@ -85,6 +86,13 @@ typedef struct process
 
     /* Working directory: a normalized absolute path (see vfs_abspath). */
     char cwd[PATH_MAX];
+
+    /*
+     * x87/SSE registers while another process owns the FPU (fpu.h).
+     * fpu_used = 0 until the first FPU instruction: it then starts clean.
+     */
+    uint8_t fpu_state[FPU_STATE_SIZE] __attribute__((aligned(16)));
+    int fpu_used;
 
 } process_t;
 

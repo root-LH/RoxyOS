@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/wait.h>
+#include <errno.h>
 
 /*
  * sh: the RoxyOS user shell.
@@ -14,25 +15,29 @@
  *
  * Syntax:
  *   'single quotes'    literal text
- *   "double quotes"    text with \" \\ \$ escapes and $? expanded
+ *   "double quotes"    text with \" \\ \$ escapes and $ variables expanded
  *   \c                 c taken literally (outside quotes)
  *   $?  $$             last exit code, the shell's pid
+ *   $NAME  ${NAME}     environment variable ("" if unset; no word splitting)
+ *   NAME=value         sets (and exports) a variable; "NAME=value cmd" sets
+ *                      it for cmd only
  *   a | b | c          pipeline
  *   < f   > f   >> f   redirect stdin / stdout (truncate, append)
  *   2> f  2>> f  2>&1  redirect stderr
  *   a ; b   a && b   a || b   a &      sequence, and, or, background
  *
- * Builtins: cd pwd exit help history jobs wait
- * Everything else is a program; names without '/' are found in /bin.
+ * Builtins: cd pwd exit help history jobs wait export unset env
+ * Everything else is a program; names without '/' are searched in $PATH
+ * (set to /bin at startup if it is not in the environment).
  */
 
 #define LINE_MAX      256
 #define HISTORY_SIZE  32
 #define MAX_TOKENS    64
-#define MAX_ARGS      (EXEC_MAX_ARGS - 1)
+#define MAX_ARGS      MAX_TOKENS
 #define MAX_PIPE      8
 #define MAX_JOBS      8
-#define WORDS_SIZE    1024
+#define WORDS_SIZE    4096
 
 static int interactive = 0;
 static int last_status = 0;
@@ -394,24 +399,69 @@ static int word_puts(const char *s)
 }
 
 /*
- * $? is only known once the commands before it have run ("a; echo $?"),
- * so the tokenizer leaves this marker and expand() fills it in later.
+ * $? and variables are only known once the commands before them have run
+ * ("a; echo $?", "export A=1; echo $A"), so the tokenizer leaves markers
+ * and expand() fills them in just before each pipeline runs:
+ *   STATUS_MARK                      $?
+ *   VAR_MARK name VAR_END            $NAME, ${NAME}
  */
 #define STATUS_MARK '\001'
+#define VAR_MARK    '\002'
+#define VAR_END     '\003'
 
-/* $? or $$ at *p: appends it and returns the characters used, or 0. */
+static int is_name_start(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int is_name_char(char c)
+{
+    return is_name_start(c) || (c >= '0' && c <= '9');
+}
+
+/*
+ * $?, $$, $NAME or ${NAME} at *p: appends it (or its marker) and returns
+ * the characters used, 0 if this '$' is plain text, -1 if out of room.
+ */
 static int expand_dollar(const char *p)
 {
     char num[16];
 
     if (p[1] == '?')
         return word_putc(STATUS_MARK) == 0 ? 2 : -1;
-    else if (p[1] == '$')
+
+    if (p[1] == '$')
+    {
         snprintf(num, sizeof(num), "%d", getpid());
-    else
+        return word_puts(num) == 0 ? 2 : -1;
+    }
+
+    int braced = p[1] == '{';
+    const char *name = p + 1 + braced;
+    int len = 0;
+
+    if (!is_name_start(name[0]))
         return 0;
 
-    return word_puts(num) == 0 ? 2 : -1;
+    while (is_name_char(name[len]))
+        len++;
+
+    if (braced && name[len] != '}')
+        return 0;
+
+    if (word_putc(VAR_MARK) != 0)
+        return -1;
+
+    for (int i = 0; i < len; i++)
+    {
+        if (word_putc(name[i]) != 0)
+            return -1;
+    }
+
+    if (word_putc(VAR_END) != 0)
+        return -1;
+
+    return 1 + braced + len + braced;
 }
 
 /* Splits line into tokens. Returns 0, or -1 (message printed). */
@@ -656,13 +706,13 @@ static int parse_pipeline(int *pos, pipeline_t *p)
     return 0;
 }
 
-/* Words with $? filled in, for the pipeline about to run. */
+/* Words with $? and $NAME filled in, for the pipeline about to run. */
 static char expanded[WORDS_SIZE];
 static int expanded_used;
 
 static char *expand(char *word)
 {
-    if (!word || !strchr(word, STATUS_MARK))
+    if (!word || (!strchr(word, STATUS_MARK) && !strchr(word, VAR_MARK)))
         return word;
 
     char num[16];
@@ -673,13 +723,42 @@ static char *expand(char *word)
 
     for (const char *p = word; *p; p++)
     {
-        const char *add = *p == STATUS_MARK ? num : 0;
-        int len = add ? (int)strlen(num) : 1;
+        const char *add = p;
+        int len = 1;
+
+        if (*p == STATUS_MARK)
+        {
+            add = num;
+            len = (int)strlen(num);
+        }
+        else if (*p == VAR_MARK)
+        {
+            char name[64];
+            const char *end = strchr(p, VAR_END);
+            int name_len = (int)(end - p - 1);
+
+            if (name_len >= (int)sizeof(name))
+                name_len = sizeof(name) - 1;
+
+            memcpy(name, p + 1, (size_t)name_len);
+            name[name_len] = '\0';
+
+            add = getenv(name);
+
+            if (!add)
+                add = "";
+
+            len = (int)strlen(add);
+            p = end;
+        }
 
         if (n + len >= room)
+        {
+            fprintf(stderr, "sh: expanded line too long\n");
             break;
+        }
 
-        memcpy(out + n, add ? add : p, (size_t)len);
+        memcpy(out + n, add, (size_t)len);
         n += len;
     }
 
@@ -841,11 +920,14 @@ static void reap_jobs(void)
 
 static int builtin_cd(int argc, char **argv)
 {
-    const char *dir = argc > 1 ? argv[1] : "/";
+    const char *dir = argc > 1 ? argv[1] : getenv("HOME");
+
+    if (!dir || !*dir)
+        dir = "/";
 
     if (chdir(dir) != 0)
     {
-        fprintf(stderr, "cd: %s: no such directory\n", dir);
+        fprintf(stderr, "cd: %s: %s\n", dir, strerror(errno));
         return 1;
     }
 
@@ -912,17 +994,115 @@ static int builtin_wait(int argc, char **argv)
     return 0;
 }
 
+/* NAME=value: a word that sets a variable (NAME is a valid name). */
+static int is_assignment(const char *word)
+{
+    if (!is_name_start(word[0]))
+        return 0;
+
+    while (is_name_char(*word))
+        word++;
+
+    return *word == '=';
+}
+
+/* Sets NAME=value in the environment (inherited by every later command). */
+static int assign(const char *word)
+{
+    const char *eq = strchr(word, '=');
+    char name[64];
+    size_t len = (size_t)(eq - word);
+
+    if (len >= sizeof(name))
+    {
+        fprintf(stderr, "sh: variable name too long\n");
+        return 1;
+    }
+
+    memcpy(name, word, len);
+    name[len] = '\0';
+
+    if (setenv(name, eq + 1, 1) != 0)
+    {
+        fprintf(stderr, "sh: %s: %s\n", name, strerror(errno));
+        return 1;
+    }
+
+    return 0;
+}
+
+/* Leading NAME=value words of cmd. */
+static int count_assignments(const command_t *cmd)
+{
+    int n = 0;
+
+    while (n < cmd->argc && is_assignment(cmd->argv[n]))
+        n++;
+
+    return n;
+}
+
+static int builtin_env(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    for (char **e = environ; *e; e++)
+        printf("%s\n", *e);
+
+    return 0;
+}
+
+/* export NAME=value... sets; export NAME is accepted (everything is exported); no args lists. */
+static int builtin_export(int argc, char **argv)
+{
+    int status = 0;
+
+    if (argc == 1)
+    {
+        for (char **e = environ; *e; e++)
+            printf("export %s\n", *e);
+
+        return 0;
+    }
+
+    for (int i = 1; i < argc; i++)
+    {
+        if (is_assignment(argv[i]))
+        {
+            status |= assign(argv[i]);
+        }
+        else if (!is_name_start(argv[i][0]))
+        {
+            fprintf(stderr, "export: %s: not a valid name\n", argv[i]);
+            status = 1;
+        }
+    }
+
+    return status;
+}
+
+static int builtin_unset(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++)
+        unsetenv(argv[i]);
+
+    return 0;
+}
+
 static int builtin_help(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
 
     printf("RoxyOS shell. Builtins: cd [dir]  pwd  exit [code]  history  jobs  wait  help\n"
+           "  export NAME=value  unset NAME  env\n"
            "Programs (ls /bin): ls cat echo cp mv rm mkdir rmdir touch stat hexdump\n"
            "  wc grep head edit ps kill free df uptime date lspci clear sleep\n"
            "  reboot shutdown sh ...\n"
            "Syntax: 'quoted' \"quoted $?\" \\c   a | b   < in  > out  >> out  2> err  2>&1\n"
            "        a ; b   a && b   a || b   a &   $? (last exit code)\n"
+           "        $NAME ${NAME}  NAME=value  NAME=value cmd   (commands from $PATH)\n"
            "Keys:   Left/Right Home/End Del, Up/Down history, Ctrl+A/E/U/L,\n"
            "        Ctrl+C cancels the line or stops the running job, Ctrl+D exits\n");
 
@@ -944,6 +1124,9 @@ static const builtin_t builtins[] =
     { "jobs",    builtin_jobs    },
     { "wait",    builtin_wait    },
     { "help",    builtin_help    },
+    { "export",  builtin_export  },
+    { "unset",   builtin_unset   },
+    { "env",     builtin_env     },
 };
 
 static const builtin_t *find_builtin(const char *name)
@@ -1011,19 +1194,35 @@ static void child_run(command_t *cmd, int in_fd, int out_fd, int close_fd)
     if (apply_redirections(cmd) != 0)
         _exit(1);
 
-    const builtin_t *b = find_builtin(cmd->argv[0]);
+    /* "A=1 B=2 cmd": the variables are for this command only (we are its child). */
+    int skip = count_assignments(cmd);
+
+    for (int i = 0; i < skip; i++)
+        assign(cmd->argv[i]);
+
+    char **argv = cmd->argv + skip;
+    int argc = cmd->argc - skip;
+
+    if (argc == 0)
+        exit(0);
+
+    const builtin_t *b = find_builtin(argv[0]);
 
     if (b)
     {
-        int status = b->fn(cmd->argc, cmd->argv);
+        int status = b->fn(argc, argv);
         exit(status);
     }
 
-    cmd->argv[cmd->argc] = 0;
-    exec(cmd->argv[0], cmd->argv);
+    argv[argc] = 0;
+    execvp(argv[0], argv);
 
-    fprintf(stderr, "sh: %s: command not found\n", cmd->argv[0]);
-    _exit(127);
+    if (errno == ENOENT)
+        fprintf(stderr, "sh: %s: command not found\n", argv[0]);
+    else
+        fprintf(stderr, "sh: %s: %s\n", argv[0], strerror(errno));
+
+    _exit(errno == ENOENT ? 127 : 126);
 }
 
 static int run_pipeline(pipeline_t *p, int background)
@@ -1031,11 +1230,25 @@ static int run_pipeline(pipeline_t *p, int background)
     if (p->count == 0)
         return last_status;
 
+    command_t *first = &p->cmds[0];
+    int assignments = count_assignments(first);
+
+    /* "NAME=value ..." alone in the foreground sets the shell's own variables. */
+    if (p->count == 1 && !background && assignments == first->argc)
+    {
+        int status = 0;
+
+        for (int i = 0; i < assignments; i++)
+            status |= assign(first->argv[i]);
+
+        return status;
+    }
+
     /* A lone builtin in the foreground changes the shell itself (cd, exit). */
-    const builtin_t *b = find_builtin(p->cmds[0].argv[0]);
+    const builtin_t *b = assignments ? 0 : find_builtin(first->argv[0]);
 
     if (p->count == 1 && b && !background)
-        return run_builtin_here(b, &p->cmds[0]);
+        return run_builtin_here(b, first);
 
     int pids[MAX_PIPE];
     int started = 0;
@@ -1257,6 +1470,11 @@ static int run_script(const char *path)
 
 int main(int argc, char **argv)
 {
+    /* The kernel starts the first shell with an empty environment. */
+    setenv("PATH", DEFAULT_PATH, 0);
+    setenv("HOME", "/", 0);
+    setenv("SHELL", "/bin/sh", 0);
+
     if (argc > 2 && strcmp(argv[1], "-c") == 0)
         return run_line(argv[2]);
 

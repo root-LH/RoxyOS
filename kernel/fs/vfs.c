@@ -483,6 +483,9 @@ void vfs_inode_stat(inode_t *inode, struct stat *st)
     st->st_mode = (unsigned int)inode->type;
     st->st_ino = inode->ino;
     st->st_nlink = inode->nlink;
+    st->st_atime = inode->mtime;    /* access times are not kept */
+    st->st_mtime = inode->mtime;
+    st->st_ctime = inode->ctime;
 }
 
 int vfs_stat(const char *path, struct stat *st)

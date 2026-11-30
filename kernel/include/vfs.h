@@ -41,6 +41,8 @@ typedef struct inode
     int type;               /* INODE_* */
     uint16_t nlink;
     uint32_t size;
+    uint32_t mtime;         /* seconds since 1970 (rtc_now), 0 = unknown */
+    uint32_t ctime;
 
     /* File-system specific: rxfs block pointers, devfs device number. */
     uint32_t data[14];

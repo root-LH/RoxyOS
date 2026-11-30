@@ -11,4 +11,7 @@
  */
 fs_t *devfs_create(void);
 
+/* 1 if inode is /dev/tty (the console). */
+int devfs_is_tty(const inode_t *inode);
+
 #endif

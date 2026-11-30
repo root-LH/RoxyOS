@@ -38,6 +38,7 @@ void kernel_main(void)
     gdt_init();
     idt_init();
     irq_install();
+    fpu_init();
 
     /* Memory Manager */
     pmm_init();

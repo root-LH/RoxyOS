@@ -4,10 +4,19 @@
 #include "types.h"
 #include "process.h"
 
+/* Arguments and environment for a new program (kernel copies). */
+typedef struct
+{
+    int argc;
+    char *const *argv;
+    int envc;
+    char *const *envp;
+} exec_args_t;
+
 /*
  * Loads an ELF executable into a new address space and starts it as a
- * ring 3 child of the caller, with argv on its stack and stdin/stdout/
- * stderr on the console. Returns the process, or 0 on failure.
+ * ring 3 child of the caller, with argv (and an empty environment) on its
+ * stack and stdin/stdout/stderr on the console. Returns the process, or 0.
  */
 process_t *elf_spawn(const char *path, int argc, char *const argv[]);
 
@@ -18,6 +27,6 @@ process_t *elf_spawn(const char *path, int argc, char *const argv[]);
  * -errno is returned (ENOENT, ENOEXEC, ENOMEM, E2BIG, ...). Descriptors
  * stay open.
  */
-int elf_exec(registers_t *frame, const char *path, int argc, char *const argv[]);
+int elf_exec(registers_t *frame, const char *path, const exec_args_t *args);
 
 #endif

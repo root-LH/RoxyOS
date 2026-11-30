@@ -12,7 +12,7 @@
  *
  *   0                          superblock
  *   1 .. bitmap_blocks         block bitmap (1 bit per block, 1 = used)
- *   inode_start ..             inode table (8 x 64-byte inodes per block)
+ *   inode_start ..             inode table (4 x 128-byte inodes per block)
  *   data_start ..              file and directory data, index blocks
  *
  * Inode 0 is reserved, inode 1 is the root directory. A file has 12
@@ -20,10 +20,14 @@
  * block (128 x 128 more): up to about 8 MB. Unallocated blocks inside a
  * file read as zeros. A directory is a file of 32-byte entries
  * { inode, name[28] }, inode 0 marking a free slot; "." and ".." come first.
+ *
+ * Version 2 added the times (seconds since 1970 of the RTC's local time)
+ * and grew the inode from 64 to 128 bytes. A version 1 disk is not
+ * mounted (and gets formatted); tools/fsadd.py converts one in place.
  */
 
 #define RXFS_MAGIC          0x32465852      /* "RXF2" */
-#define RXFS_VERSION        1
+#define RXFS_VERSION        2
 #define RXFS_BLOCK_SIZE     512
 #define RXFS_INODE_COUNT    512
 #define RXFS_INODES_PER_BLOCK (RXFS_BLOCK_SIZE / sizeof(rxfs_dinode_t))
@@ -57,6 +61,9 @@ typedef struct
     uint16_t nlink;
     uint32_t size;
     uint32_t blocks[RXFS_DIRECT + 2];   /* direct, indirect, double indirect */
+    uint32_t mtime;         /* last change of the contents */
+    uint32_t ctime;         /* last change of the contents or the inode */
+    uint32_t reserved[14];
 } rxfs_dinode_t;
 
 typedef struct

@@ -121,6 +121,17 @@ int vfprintf(FILE *f, const char *fmt, va_list ap);
 int vsprintf(char *buf, const char *fmt, va_list ap);
 int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap);
 
+/* ---- Formatted input (strings only) ------------------------------ */
+
+/*
+ * Conversions: %d %i %u %o %x %X %p %c %s %[...] %n %%, %f %e %g %a.
+ * '*' skips the store, a width limits the characters read.
+ * Sizes: hh h l ll j z t L. Returns the number of stored values, or
+ * EOF if the input ended before the first conversion.
+ */
+int sscanf(const char *str, const char *fmt, ...);
+int vsscanf(const char *str, const char *fmt, va_list ap);
+
 /* ---- Files and errors -------------------------------------------- */
 
 int remove(const char *path);

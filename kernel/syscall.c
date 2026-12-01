@@ -82,33 +82,69 @@ static int path_from_caller(char *buf, uint32_t src)
     return strncpy_from_user(proc->page_directory, buf, src, PATH_MAX) < 0 ? -ENAMETOOLONG : 0;
 }
 
+/*
+ * read/write move IO_CHUNK bytes at a time through a kernel buffer.
+ *
+ * A regular file is transferred in full (up to the end of the file, or
+ * until the disk is full), like other systems do: programs such as tcc
+ * read a whole section with one read() and do not check for less. A tty
+ * or a pipe returns what one transfer gives, so a reader gets a line or
+ * whatever the pipe holds and is not kept waiting for more.
+ */
+static int transfers_in_full(const file_t *file)
+{
+    return file->type == FILE_INODE && file->inode && file->inode->type == INODE_FILE;
+}
+
+static uint32_t chunk_size(uint32_t left)
+{
+    return left < IO_CHUNK ? left : IO_CHUNK;
+}
+
 static int32_t sys_write(registers_t *r)
 {
     file_t *file = fd_get(process_current(), (int)r->ebx);
     uint32_t len = r->edx;
+    uint32_t done = 0;
+    int32_t error = 0;
 
     if (!file)
         return -EBADF;
 
-    if (len > IO_CHUNK)
-        len = IO_CHUNK;
-
     if (len == 0)
         return 0;
 
-    char *buf = kmalloc(len);
+    char *buf = kmalloc(chunk_size(len));
 
     if (!buf)
         return -ENOMEM;
 
-    int32_t n = from_caller(buf, r->ecx, len);
+    int whole = transfers_in_full(file);
 
-    if (n == 0)
-        n = file_write(file, buf, len);
+    while (done < len)
+    {
+        uint32_t chunk = chunk_size(len - done);
+        int32_t n = from_caller(buf, r->ecx + done, chunk);
+
+        if (n == 0)
+            n = file_write(file, buf, chunk);
+
+        if (n < 0)
+        {
+            error = n;
+            break;
+        }
+
+        done += (uint32_t)n;
+
+        if (!whole || (uint32_t)n < chunk)
+            break;
+    }
 
     kfree(buf);
 
-    return n;
+    /* What was written counts, even if a later chunk failed. */
+    return done > 0 ? (int32_t)done : error;
 }
 
 static int32_t sys_read(registers_t *r)
@@ -116,34 +152,55 @@ static int32_t sys_read(registers_t *r)
     process_t *proc = process_current();
     file_t *file = fd_get(proc, (int)r->ebx);
     uint32_t len = r->edx;
+    uint32_t done = 0;
+    int32_t error = 0;
 
     if (!file)
         return -EBADF;
 
-    if (len > IO_CHUNK)
-        len = IO_CHUNK;
-
     if (len == 0)
         return 0;
 
-    /* Fail before consuming any input if the result could not be stored. */
-    if (is_user(proc) &&
-        !vmm_user_range_ok(proc->page_directory, r->ecx, len, 1))
-        return -EFAULT;
-
-    char *buf = kmalloc(len);
+    char *buf = kmalloc(chunk_size(len));
 
     if (!buf)
         return -ENOMEM;
 
-    int32_t n = file_read(file, buf, len);
+    int whole = transfers_in_full(file);
 
-    if (n > 0 && to_caller(r->ecx, buf, (uint32_t)n) != 0)
-        n = -EFAULT;
+    while (done < len)
+    {
+        uint32_t chunk = chunk_size(len - done);
+        uint32_t dst = r->ecx + done;
+
+        /* Fail before consuming any input if the result could not be stored. */
+        if (is_user(proc) &&
+            !vmm_user_range_ok(proc->page_directory, dst, chunk, 1))
+        {
+            error = -EFAULT;
+            break;
+        }
+
+        int32_t n = file_read(file, buf, chunk);
+
+        if (n > 0 && to_caller(dst, buf, (uint32_t)n) != 0)
+            n = -EFAULT;
+
+        if (n < 0)
+        {
+            error = n;
+            break;
+        }
+
+        done += (uint32_t)n;
+
+        if (!whole || (uint32_t)n < chunk)
+            break;
+    }
 
     kfree(buf);
 
-    return n;
+    return done > 0 ? (int32_t)done : error;
 }
 
 static int32_t sys_getchar(registers_t *r)

@@ -1,0 +1,90 @@
+RoxyOS changes to tcc-0.9.27 (applied by the Makefile with patch -p1).
+Every change is under TCC_ROXYOS, which ports/tcc/config.h defines.
+
+- tcc.h:    never a native compiler. tcc is built with gcc -m32, so it
+            would see __i386__ and turn on -run, bound checking and
+            backtraces, which need mmap/mprotect/signals RoxyOS lacks.
+- libtcc.c: static linking by default (the ELF loader runs static
+            executables only); start-up code is our crt0.o alone (no
+            crt1.o/crti.o); predefine __roxyos__ instead of __linux__.
+- tccelf.c: no crtn.o.
+- tcc.c:    tcc -v says RoxyOS.
+
+diff -ru a/libtcc.c b/libtcc.c
+--- a/libtcc.c	2026-12-01 18:17:39.648912566 +0900
++++ b/libtcc.c	2026-12-01 18:17:39.735533362 +0900
+@@ -735,6 +735,9 @@
+ 
+     s->alacarte_link = 1;
+     s->nocommon = 1;
++#ifdef TCC_ROXYOS
++    s->static_link = 1;
++#endif
+     s->warn_implicit_function_declaration = 1;
+     s->ms_extensions = 1;
+ 
+@@ -817,7 +820,9 @@
+     tcc_define_symbol(s, "__unix__", NULL);
+     tcc_define_symbol(s, "__unix", NULL);
+     tcc_define_symbol(s, "unix", NULL);
+-# if defined(__linux__)
++# if defined(TCC_ROXYOS)
++    tcc_define_symbol(s, "__roxyos__", NULL);
++# elif defined(__linux__)
+     tcc_define_symbol(s, "__linux__", NULL);
+     tcc_define_symbol(s, "__linux", NULL);
+ # endif
+@@ -974,9 +979,13 @@
+     /* add libc crt1/crti objects */
+     if ((output_type == TCC_OUTPUT_EXE || output_type == TCC_OUTPUT_DLL) &&
+         !s->nostdlib) {
++#ifdef TCC_ROXYOS
++        tcc_add_crt(s, "crt0.o");
++#else
+         if (output_type != TCC_OUTPUT_DLL)
+             tcc_add_crt(s, "crt1.o");
+         tcc_add_crt(s, "crti.o");
++#endif
+     }
+ #endif
+     return 0;
+diff -ru a/tcc.c b/tcc.c
+--- a/tcc.c	2026-12-01 18:17:39.649212175 +0900
++++ b/tcc.c	2026-12-01 18:17:39.735414046 +0900
+@@ -162,6 +162,8 @@
+         " Darwin"
+ #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__)
+         " FreeBSD"
++#elif defined(TCC_ROXYOS)
++        " RoxyOS"
+ #else
+         " Linux"
+ #endif
+diff -ru a/tcc.h b/tcc.h
+--- a/tcc.h	2026-12-01 18:17:39.649231912 +0900
++++ b/tcc.h	2026-12-01 18:17:39.734779962 +0900
+@@ -150,7 +150,8 @@
+ #endif
+ 
+ /* only native compiler supports -run */
+-#if defined _WIN32 == defined TCC_TARGET_PE
++/* TCC_ROXYOS: tcc runs on RoxyOS (no mmap, no dlopen): never native */
++#if defined _WIN32 == defined TCC_TARGET_PE && !defined TCC_ROXYOS
+ # if (defined __i386__ || defined _X86_) && defined TCC_TARGET_I386
+ #  define TCC_IS_NATIVE
+ # elif (defined __x86_64__ || defined _AMD64_) && defined TCC_TARGET_X86_64
+diff -ru a/tccelf.c b/tccelf.c
+--- a/tccelf.c	2026-12-01 18:17:39.649354765 +0900
++++ b/tccelf.c	2026-12-01 18:17:39.735325568 +0900
+@@ -1201,9 +1201,11 @@
+         }
+ #endif
+         tcc_add_support(s1, TCC_LIBTCC1);
++#ifndef TCC_ROXYOS
+         /* add crt end if not memory output */
+         if (s1->output_type != TCC_OUTPUT_MEMORY)
+             tcc_add_crt(s1, "crtn.o");
++#endif
+     }
+ }
+ 

@@ -1,5 +1,8 @@
 #include <time.h>
 #include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/time.h>
 
 long sys_clock(void);
 
@@ -68,6 +71,40 @@ struct tm *gmtime(const time_t *t)
     static struct tm buf;
 
     return gmtime_r(t, &buf);
+}
+
+struct tm *localtime_r(const time_t *t, struct tm *out)
+{
+    return gmtime_r(t, out);
+}
+
+struct tm *localtime(const time_t *t)
+{
+    return gmtime(t);
+}
+
+int gettimeofday(struct timeval *tv, void *tz)
+{
+    /* Milliseconds since 1970 at boot, taken once from the RTC. */
+    static long long boot_ms = -1;
+
+    unsigned int up = uptime_ms();
+
+    if (boot_ms < 0)
+        boot_ms = (long long)time(0) * 1000 - up;
+
+    long long now = boot_ms + up;
+
+    if (tv)
+    {
+        tv->tv_sec = (time_t)(now / 1000);
+        tv->tv_usec = (long)(now % 1000) * 1000;
+    }
+
+    if (tz)
+        memset(tz, 0, sizeof(struct timezone));
+
+    return 0;
 }
 
 time_t mktime(const struct tm *tm)

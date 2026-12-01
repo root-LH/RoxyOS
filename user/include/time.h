@@ -29,6 +29,10 @@ time_t time(time_t *t);
 struct tm *gmtime(const time_t *t);
 struct tm *gmtime_r(const time_t *t, struct tm *out);
 
+/* The clock is already local time (no zones): the same as gmtime. */
+struct tm *localtime(const time_t *t);
+struct tm *localtime_r(const time_t *t, struct tm *out);
+
 /* Back to seconds (fields out of range are not normalized). */
 time_t mktime(const struct tm *tm);
 

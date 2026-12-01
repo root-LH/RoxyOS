@@ -63,7 +63,7 @@ QEMU_FLAGS = -drive format=raw,file=$(BUILD)/os.img \
              -rtc base=localtime \
              -serial stdio
 
-.PHONY: all user run debug gdb clean
+.PHONY: all user tcc run debug gdb clean
 
 all: $(BUILD)/os.img
 
@@ -101,6 +101,48 @@ $(USER_BUILD)/%.elf: $(USER_BUILD)/crt0.o $(USER_BUILD)/%.o $(USER_LIBC) user/li
 
 user: $(USER_ELFS)
 
+# ---- TinyCC (OS 안에서 쓰는 C 컴파일러, ROADMAP 6.5 D) ----
+# 공식 릴리스를 받아서 ports/tcc/roxyos.patch를 적용하고, 우리 libc로 크로스 빌드 → /bin/tcc
+# 설정은 ports/tcc/config.h (./configure 대신). 받은 파일은 build/tcc에 있음 (make clean이면 다시 받음)
+TCC_VERSION = 0.9.27
+TCC_TARBALL = tcc-$(TCC_VERSION).tar.bz2
+TCC_URL     = https://download.savannah.gnu.org/releases/tinycc/$(TCC_TARBALL)
+TCC_SHA256  = de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c
+TCC_BUILD   = $(BUILD)/tcc
+TCC_SRC     = $(TCC_BUILD)/tcc-$(TCC_VERSION)
+# -w: TCC 소스의 경고는 우리 코드가 아니므로 끔. -fno-strict-aliasing: TCC가 타입 퍼닝을 씀
+TCC_CFLAGS  = $(USER_CFLAGS) -w -fno-strict-aliasing -Iports/tcc -I$(TCC_SRC) -DONE_SOURCE=1
+# TCC 자체 헤더 (stddef.h, stdarg.h 등 컴파일러가 제공하는 것) → /usr/lib/tcc/include
+TCC_HEADERS = float.h stdarg.h stdbool.h stddef.h varargs.h
+
+$(TCC_BUILD)/$(TCC_TARBALL):
+	@mkdir -p $(@D)
+	curl -fsSL -o $@.part $(TCC_URL)
+	echo "$(TCC_SHA256)  $@.part" | sha256sum -c --quiet
+	mv $@.part $@
+
+$(TCC_SRC)/.patched: $(TCC_BUILD)/$(TCC_TARBALL) ports/tcc/roxyos.patch
+	rm -rf $(TCC_SRC)
+	tar -xjf $< -C $(TCC_BUILD)
+	patch -s -d $(TCC_SRC) -p1 < ports/tcc/roxyos.patch
+	touch $@
+
+$(TCC_SRC)/include/%.h: $(TCC_SRC)/.patched ;
+
+$(TCC_BUILD)/tcc.o: $(TCC_SRC)/.patched ports/tcc/config.h
+	$(CC) $(TCC_CFLAGS) -c $(TCC_SRC)/tcc.c -o $@
+
+$(USER_BUILD)/tcc.elf: $(USER_BUILD)/crt0.o $(TCC_BUILD)/tcc.o $(USER_LIBC) user/linker.ld
+	$(LD) $(USER_LDFLAGS) -o $@ $(USER_BUILD)/crt0.o $(TCC_BUILD)/tcc.o $(USER_LIBC)
+
+# libtcc1.a: alloca만. 64비트 정수/실수 변환 런타임은 libc에 있음 (gcc 프로그램과 같이 씀)
+$(TCC_BUILD)/libtcc1.a: $(TCC_SRC)/.patched
+	$(CC) -m32 -c $(TCC_SRC)/lib/alloca86.S -o $(TCC_BUILD)/alloca86.o
+	@rm -f $@
+	$(AR) rcs $@ $(TCC_BUILD)/alloca86.o
+
+tcc: $(USER_BUILD)/tcc.elf $(TCC_BUILD)/libtcc1.a
+
 # ---- Kernel image ----
 
 $(BUILD)/kernel.elf: $(KERNEL_OBJS) kernel/linker.ld
@@ -131,12 +173,18 @@ DEV_HEADERS := $(wildcard user/include/*.h user/include/sys/*.h) kernel/include/
 DEV_LIBS     = $(USER_LIBC) $(USER_BUILD)/crt0.o
 
 # fsadd.py에 넘길 "<OS 안 경로> <호스트 파일>" 목록
+# TCC: /bin/tcc, /usr/lib/tcc/libtcc1.a, /usr/lib/tcc/include/*.h (config.h의 CONFIG_TCCDIR)
+TCC_FILES = $(USER_BUILD)/tcc.elf $(TCC_BUILD)/libtcc1.a $(TCC_HEADERS:%=$(TCC_SRC)/include/%)
+
 IMG_FILES = $(foreach p,$(USER_PROGS),/bin/$(p) $(USER_BUILD)/$(p).elf) \
             $(foreach h,$(DEV_HEADERS),/usr/include/$(patsubst user/include/%,%,$(patsubst kernel/include/uapi/%,%,$(h))) $(h)) \
-            $(foreach l,$(DEV_LIBS),/usr/lib/$(notdir $(l)) $(l))
+            $(foreach l,$(DEV_LIBS),/usr/lib/$(notdir $(l)) $(l)) \
+            /bin/tcc $(USER_BUILD)/tcc.elf \
+            /usr/lib/tcc/libtcc1.a $(TCC_BUILD)/libtcc1.a \
+            $(foreach h,$(TCC_HEADERS),/usr/lib/tcc/include/$(h) $(TCC_SRC)/include/$(h))
 
 $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin \
-                 $(USER_ELFS) $(DEV_HEADERS) $(DEV_LIBS) tools/fsadd.py
+                 $(USER_ELFS) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) tools/fsadd.py
 	@# 기존 이미지는 파일 시스템을 보존하고, 작으면 IMG_SIZE까지만 늘림 (truncate '>' = 최소 크기)
 	truncate -s '>$(IMG_SIZE)' $@
 	dd if=$(BUILD)/stage1.bin of=$@ conv=notrunc

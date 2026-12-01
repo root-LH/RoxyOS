@@ -13,7 +13,9 @@ extern main
 extern exit
 extern environ
 
-section .text.start
+; nasm makes unknown sections non-executable data; ld merges this one into
+; .text anyway (user/linker.ld), but tcc keeps it as its own section.
+section .text.start progbits alloc exec nowrite align=16
 
 _start:
     xor ebp, ebp            ; end of frame chain for debuggers

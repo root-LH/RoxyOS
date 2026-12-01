@@ -3,16 +3,17 @@
 
 /*
  * A small part of math.h (user/lib/math.c), on the x87 FPU.
- *
- * Note: the kernel does not save FPU registers on a task switch yet
- * (ROADMAP stage 6.5 B), so two processes doing floating point at the
- * same time can disturb each other.
+ * Each process has its own FPU state (the kernel switches it).
  */
 
-#ifdef __GNUC__
+#if defined(__GNUC__)
 #define HUGE_VAL  (__builtin_huge_val())
 #define INFINITY  (__builtin_inff())
 #define NAN       (__builtin_nanf(""))
+#elif defined(__TINYC__)
+#define HUGE_VAL  (__inf__)
+#define INFINITY  ((float)__inf__)
+#define NAN       ((float)__nan__)
 #else
 #define HUGE_VAL  (1e300 * 1e300)
 #define INFINITY  ((float)HUGE_VAL)

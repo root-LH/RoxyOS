@@ -12,6 +12,7 @@ typedef struct
     uint32_t sectors;
     rxfs_super_t sb;
     uint32_t alloc_hint;    /* where the next block search starts */
+    uint32_t ialloc_hint;   /* inode table block before which none is free */
     kmutex_t lock;          /* every operation runs under it */
 } rxfs_t;
 
@@ -192,10 +193,12 @@ static uint32_t ialloc(rxfs_t *rx, int type)
 {
     uint8_t buf[RXFS_BLOCK_SIZE];
 
-    for (uint32_t b = 0; b < rx->sb.inode_blocks; b++)
+    for (uint32_t b = rx->ialloc_hint; b < rx->sb.inode_blocks; b++)
     {
         if (blk_read(rx, rx->sb.inode_start + b, buf) != 0)
             return 0;
+
+        rx->ialloc_hint = b;
 
         rxfs_dinode_t *table = (rxfs_dinode_t *)buf;
 
@@ -223,7 +226,9 @@ static void ifree(rxfs_t *rx, uint32_t ino)
     rxfs_dinode_t d;
 
     memset(&d, 0, sizeof(d));
-    dinode_io(rx, ino, &d, 1);
+
+    if (dinode_io(rx, ino, &d, 1) == 0 && ino / RXFS_INODES_PER_BLOCK < rx->ialloc_hint)
+        rx->ialloc_hint = ino / RXFS_INODES_PER_BLOCK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -994,6 +999,24 @@ static const fs_ops_t rxfs_ops =
 /* Format / mount                                                      */
 /* ------------------------------------------------------------------ */
 
+/* RXFS_BYTES_PER_INODE: one inode per so many blocks. */
+#define BLOCKS_PER_INODE (RXFS_BYTES_PER_INODE / RXFS_BLOCK_SIZE)
+
+static uint32_t inode_count_for(uint32_t block_count)
+{
+    uint32_t n = block_count / BLOCKS_PER_INODE;
+
+    n = (n + RXFS_INODES_PER_BLOCK - 1) / RXFS_INODES_PER_BLOCK * RXFS_INODES_PER_BLOCK;
+
+    if (n < RXFS_MIN_INODES)
+        n = RXFS_MIN_INODES;
+
+    if (n > RXFS_MAX_INODES)
+        n = RXFS_MAX_INODES;
+
+    return n;
+}
+
 /* The layout mkfs gives a file system of block_count blocks. */
 static void layout(rxfs_super_t *sb, uint32_t block_count)
 {
@@ -1002,11 +1025,11 @@ static void layout(rxfs_super_t *sb, uint32_t block_count)
     sb->magic = RXFS_MAGIC;
     sb->version = RXFS_VERSION;
     sb->block_count = block_count;
-    sb->inode_count = RXFS_INODE_COUNT;
+    sb->inode_count = inode_count_for(block_count);
     sb->bitmap_start = 1;
     sb->bitmap_blocks = (block_count + RXFS_BITS_PER_BLOCK - 1) / RXFS_BITS_PER_BLOCK;
     sb->inode_start = sb->bitmap_start + sb->bitmap_blocks;
-    sb->inode_blocks = RXFS_INODE_COUNT / RXFS_INODES_PER_BLOCK;
+    sb->inode_blocks = sb->inode_count / RXFS_INODES_PER_BLOCK;
     sb->data_start = sb->inode_start + sb->inode_blocks;
     sb->root_ino = RXFS_ROOT_INO;
 }
@@ -1133,6 +1156,7 @@ fs_t *rxfs_mount(uint32_t start_lba, uint32_t sectors)
     rx->fs.ops = &rxfs_ops;
     rx->fs.priv = rx;
     rx->alloc_hint = rx->sb.data_start;
+    rx->ialloc_hint = 0;
     rx->lock = (kmutex_t)KMUTEX_INIT;
 
     inode_t *root = 0;
@@ -1149,6 +1173,10 @@ fs_t *rxfs_mount(uint32_t start_lba, uint32_t sectors)
 
     klog("[rxfs] mounted: %u blocks (%u KB), %u inodes\n",
          rx->sb.block_count, rx->sb.block_count / 2, rx->sb.inode_count);
+
+    if (rx->sb.block_count < sectors)
+        klog("[rxfs] the disk has %u KB more than the file system "
+             "(tools/fsadd.py grows it)\n", (sectors - rx->sb.block_count) / 2);
 
     return &rx->fs;
 }
@@ -1175,6 +1203,7 @@ int rxfs_reformat(fs_t *fs)
         memcpy(root->data, d.blocks, sizeof(d.blocks));
 
         rx->alloc_hint = rx->sb.data_start;
+        rx->ialloc_hint = 0;
     }
 
     kmutex_unlock(&rx->lock);

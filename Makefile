@@ -10,7 +10,8 @@ AR      = ar
 BUILD = build
 
 # 디스크 이미지 크기. 섹터 2048부터 끝까지가 파일 시스템 (RXFS)
-IMG_SIZE = 8M
+# 기존 이미지가 더 작으면 늘리고, fsadd.py가 파일을 보존한 채 RXFS를 새 크기로 다시 만듦
+IMG_SIZE = 64M
 
 # 커널/유저 공통. -MMD -MP: 헤더 의존성을 .d 파일로 생성
 BASE_CFLAGS = -m32 \
@@ -124,16 +125,24 @@ $(BUILD)/stage2.bin: boot/stage2.asm boot/gdt.inc
 
 # ---- Disk image ----
 
+# 개발용 파일 (OS 안의 컴파일러가 씀): libc 헤더 → /usr/include, libc.a와 crt0.o → /usr/lib
+# 유저 헤더가 "abi.h"를 include하므로 abi.h도 같이 넣음
+DEV_HEADERS := $(wildcard user/include/*.h user/include/sys/*.h) kernel/include/uapi/abi.h
+DEV_LIBS     = $(USER_LIBC) $(USER_BUILD)/crt0.o
+
+# fsadd.py에 넘길 "<OS 안 경로> <호스트 파일>" 목록
+IMG_FILES = $(foreach p,$(USER_PROGS),/bin/$(p) $(USER_BUILD)/$(p).elf) \
+            $(foreach h,$(DEV_HEADERS),/usr/include/$(patsubst user/include/%,%,$(patsubst kernel/include/uapi/%,%,$(h))) $(h)) \
+            $(foreach l,$(DEV_LIBS),/usr/lib/$(notdir $(l)) $(l))
+
 $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin \
-                 $(USER_ELFS) tools/fsadd.py
+                 $(USER_ELFS) $(DEV_HEADERS) $(DEV_LIBS) tools/fsadd.py
 	@# 기존 이미지는 파일 시스템을 보존하고, 작으면 IMG_SIZE까지만 늘림 (truncate '>' = 최소 크기)
 	truncate -s '>$(IMG_SIZE)' $@
 	dd if=$(BUILD)/stage1.bin of=$@ conv=notrunc
 	dd if=$(BUILD)/stage2.bin of=$@ bs=512 seek=1 conv=notrunc
 	dd if=$(BUILD)/kernel.bin of=$@ bs=512 seek=2 conv=notrunc
-	@for p in $(USER_PROGS); do \
-		python3 tools/fsadd.py $@ /bin/$$p $(USER_BUILD)/$$p.elf || exit 1; \
-	done
+	python3 tools/fsadd.py $@ $(IMG_FILES)
 
 # ---- Run / debug ----
 

@@ -35,10 +35,21 @@ void scheduler_add(process_t *proc)
     processes[process_count++] = proc;
 }
 
+/*
+ * The next process to run: round robin over the READY processes after the
+ * current one. The idle task is not part of the rotation. It runs only
+ * when nothing else can, and a running process with nobody else waiting
+ * keeps the CPU.
+ *
+ * (Idle used to take its turn like any other process. A process woken by
+ * an IRQ, such as one waiting for the disk, could then sit behind a full
+ * time slice of hlt for every sector while a CPU-bound process ran.)
+ */
 process_t *scheduler_schedule(void)
 {
     process_t *current_proc = process_current();
 
+    /* -1 if current_proc is not in the list: the scan starts at 0. */
     int start = -1;
 
     for (int i = 0; i < process_count; i++)
@@ -50,16 +61,13 @@ process_t *scheduler_schedule(void)
         }
     }
 
-    if (start == -1)
-        return idle_process;
-
     for (int i = 1; i <= process_count; i++)
     {
         int next = (start + i) % process_count;
 
         process_t *proc = processes[next];
 
-        if (proc == current_proc)
+        if (proc == current_proc || proc == idle_process)
             continue;
 
         if (proc->state != PROCESS_READY)
@@ -67,8 +75,14 @@ process_t *scheduler_schedule(void)
 
         current = next;
 
+        /* A full time slice for the process switched to. */
+        scheduler_ticks = 0;
+
         return proc;
     }
+
+    if (current_proc && current_proc->state == PROCESS_RUNNING)
+        return current_proc;
 
     return idle_process;
 }

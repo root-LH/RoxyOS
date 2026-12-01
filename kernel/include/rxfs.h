@@ -21,6 +21,9 @@
  * file read as zeros. A directory is a file of 32-byte entries
  * { inode, name[28] }, inode 0 marking a free slot; "." and ".." come first.
  *
+ * The inode count follows from the size (see RXFS_BYTES_PER_INODE); the
+ * superblock records it and mount checks it against the same rule.
+ *
  * Version 2 added the times (seconds since 1970 of the RTC's local time)
  * and grew the inode from 64 to 128 bytes. A version 1 disk is not
  * mounted (and gets formatted); tools/fsadd.py converts one in place.
@@ -29,7 +32,14 @@
 #define RXFS_MAGIC          0x32465852      /* "RXF2" */
 #define RXFS_VERSION        2
 #define RXFS_BLOCK_SIZE     512
-#define RXFS_INODE_COUNT    512
+/*
+ * Inodes: one per RXFS_BYTES_PER_INODE of disk, a multiple of a table
+ * block, between RXFS_MIN_INODES and RXFS_MAX_INODES. An 8 MB disk gets
+ * 512 (the fixed count before this rule), 64 MB about 4000.
+ */
+#define RXFS_MIN_INODES     512
+#define RXFS_MAX_INODES     65536
+#define RXFS_BYTES_PER_INODE 16384
 #define RXFS_INODES_PER_BLOCK (RXFS_BLOCK_SIZE / sizeof(rxfs_dinode_t))
 #define RXFS_BITS_PER_BLOCK (RXFS_BLOCK_SIZE * 8)
 #define RXFS_ROOT_INO       1

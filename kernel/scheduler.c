@@ -14,7 +14,7 @@ static uint32_t scheduler_ticks = 0;
 
 static process_t *idle_process = 0;
 
-#define TIME_SLICE 10
+#define TIME_SLICE (10 * PIT_HZ / 1000)     /* 10 ms */
 
 void scheduler_init(void)
 {

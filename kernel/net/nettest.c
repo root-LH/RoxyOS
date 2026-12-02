@@ -155,7 +155,7 @@ static void rearm_hit(void *arg)
     (void)arg;
 
     if (++timer_hits < 3)
-        ktimer_start(&rearm_timer, 2);
+        ktimer_start(&rearm_timer, ms_to_ticks(20));
 }
 
 static void test_ktimer(void)
@@ -166,31 +166,31 @@ static void test_ktimer(void)
     timer_hits = 0;
 
     uint32_t start = pit_get_ticks();
-    ktimer_start(&t, 5);
-    process_sleep(15);
+    ktimer_start(&t, ms_to_ticks(50));
+    process_sleep(ms_to_ticks(150));
 
     int ok = timer_hits == 1 && !ktimer_pending(&t) &&
-             timer_tick - start >= 5 && timer_tick - start <= 7;
+             timer_tick - start >= ms_to_ticks(50) && timer_tick - start <= ms_to_ticks(70);
 
-    check(ok, "ktimer fires once after 5 ticks");
+    check(ok, "ktimer fires once after 50 ms");
 
     timer_hits = 0;
-    ktimer_start(&t, 30);
-    ktimer_start(&t, 5);            /* re-arming moves it */
-    process_sleep(10);
+    ktimer_start(&t, ms_to_ticks(300));
+    ktimer_start(&t, ms_to_ticks(50));            /* re-arming moves it */
+    process_sleep(ms_to_ticks(100));
     ok = timer_hits == 1;
 
-    ktimer_start(&t, 20);
+    ktimer_start(&t, ms_to_ticks(200));
     ok = ok && ktimer_cancel(&t) == 1 && ktimer_cancel(&t) == 0;
-    process_sleep(25);
+    process_sleep(ms_to_ticks(250));
     ok = ok && timer_hits == 1;
 
     check(ok, "ktimer re-arm and cancel");
 
     timer_hits = 0;
     ktimer_init(&rearm_timer, rearm_hit, 0);
-    ktimer_start(&rearm_timer, 2);
-    process_sleep(15);
+    ktimer_start(&rearm_timer, ms_to_ticks(20));
+    process_sleep(ms_to_ticks(150));
 
     check(timer_hits == 3 && !ktimer_pending(&rearm_timer), "ktimer re-armed from its callback");
 }
@@ -269,11 +269,11 @@ static void test_loopback(void)
 
         /* Let netd drain now and then, so the receive queue never overflows. */
         if (seq % 64 == 63)
-            process_sleep(1);
+            process_sleep(ms_to_ticks(10));
     }
 
     for (int wait = 0; wait < 200 && loop_received < sent; wait++)
-        process_sleep(1);
+        process_sleep(ms_to_ticks(10));
 
     net_unregister_protocol(ETH_P_LOCAL_EXP);
 
@@ -304,7 +304,7 @@ static void test_irq(void)
 {
     uint32_t t0 = irq_count(0);
 
-    process_sleep(3);
+    process_sleep(ms_to_ticks(30));
 
     check(irq_count(0) - t0 >= 3 && irq_count(14) > 0,
           "irq counters: timer ticking, disk IRQ14 delivered through irq_register");
@@ -378,14 +378,14 @@ static void test_eth0(void)
             sent++;
 
         if (i % 16 == 15)
-            process_sleep(1);
+            process_sleep(ms_to_ticks(10));
     }
 
     for (int wait = 0; wait < 300 && dev->stats.rx_packets - before.rx_packets < (uint32_t)sent;
          wait++)
-        process_sleep(1);
+        process_sleep(ms_to_ticks(10));
 
-    process_sleep(5);
+    process_sleep(ms_to_ticks(50));
 
     net_stats_t net_after;
     net_get_stats(&net_after);
@@ -460,7 +460,7 @@ static void exp_input(netdev_t *dev, netbuf_t *nb)
 /* Lets netd handle what was just injected. */
 static void settle(void)
 {
-    process_sleep(3);
+    process_sleep(ms_to_ticks(30));
 }
 
 static void test_ethernet(netdev_t *dev)
@@ -523,7 +523,7 @@ static void test_arp(netdev_t *dev)
                  arp_lookup(dev, gateway, mac) == -1;
 
     for (int i = 0; i < 100 && arp_lookup(dev, gateway, mac) != 0; i++)
-        process_sleep(1);
+        process_sleep(ms_to_ticks(10));
 
     arp_get_stats(&s1);
 
@@ -559,7 +559,7 @@ static void test_arp(netdev_t *dev)
 
     kprintf("        waiting for %u.%u.%u.%u to time out (%d s)...\n", nobody >> 24,
             (nobody >> 16) & 0xFF, (nobody >> 8) & 0xFF, nobody & 0xFF, ARP_RETRIES + 1);
-    process_sleep((ARP_RETRIES + 1) * PIT_HZ + 30);
+    process_sleep((ARP_RETRIES + 1) * PIT_HZ + ms_to_ticks(300));
     arp_get_stats(&s1);
 
     int still_there = 0;

@@ -102,8 +102,8 @@ int getkey(void);
 
 void _exit(int code) __attribute__((noreturn));
 
-/* Timer ticks (100 per second). */
-int sys_sleep(int ticks);
+/* Sleeps ms milliseconds (rounded up to the timer tick). */
+int sys_sleep(int ms);
 
 /* user/lib/stdlib.c */
 unsigned int sleep(unsigned int seconds);

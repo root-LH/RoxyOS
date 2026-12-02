@@ -635,15 +635,14 @@ char *realpath(const char *path, char *resolved)
 
 unsigned int sleep(unsigned int seconds)
 {
-    sys_sleep((int)(seconds * 100));
+    sys_sleep((int)(seconds * 1000));
 
     return 0;
 }
 
 int msleep(unsigned int ms)
 {
-    /* Round up to whole 10 ms ticks. */
-    return sys_sleep((int)((ms + 9) / 10));
+    return sys_sleep((int)ms);
 }
 
 pid_t wait(int *status)

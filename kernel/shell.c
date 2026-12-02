@@ -674,7 +674,7 @@ static void cmd_uptime(int argc, char **argv)
     (void)argc;
     (void)argv;
 
-    uint32_t secs = pit_get_ticks() / PIT_HZ;
+    uint32_t secs = pit_uptime_seconds();
     uint32_t days = secs / 86400;
     int procs = 0;
 
@@ -883,7 +883,7 @@ static void cmd_ping(int argc, char **argv)
             (count - received) * 100 / count);
 
     if (received)
-        kprintf(", rtt min/avg/max %u/%u/%u ms (10 ms resolution)", rtt_min,
+        kprintf(", rtt min/avg/max %u/%u/%u ms", rtt_min,
                 rtt_sum / received, rtt_max);
 
     kprintf("\n");

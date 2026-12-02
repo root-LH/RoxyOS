@@ -26,7 +26,7 @@
 #define HOUR_PM           0x80
 
 static uint32_t boot_epoch = 0;
-static uint32_t boot_tick = 0;
+static uint32_t boot_seconds = 0;
 
 static uint8_t cmos_read(uint8_t reg)
 {
@@ -197,7 +197,7 @@ void rtc_init(void)
     rtc_read(&now);
 
     boot_epoch = rtc_to_epoch(&now);
-    boot_tick = pit_get_ticks();
+    boot_seconds = pit_uptime_seconds();
 
     klog("[rtc] %u-%02u-%02u %02u:%02u:%02u\n",
          now.year, now.month, now.day, now.hour, now.minute, now.second);
@@ -205,7 +205,7 @@ void rtc_init(void)
 
 uint32_t rtc_now(void)
 {
-    return boot_epoch + (pit_get_ticks() - boot_tick) / PIT_HZ;
+    return boot_epoch + (pit_uptime_seconds() - boot_seconds);
 }
 
 uint32_t rtc_boot_time(void)

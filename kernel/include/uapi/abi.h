@@ -17,7 +17,7 @@
 #define SYS_READ      3   /* read(fd, buf, len) -> bytes read, 0 at EOF     */
 #define SYS_CLOSE     4   /* close(fd)                                      */
 #define SYS_EXIT      5   /* exit(code), does not return                    */
-#define SYS_SLEEP     6   /* sleep(ticks), 100 ticks per second             */
+#define SYS_SLEEP     6   /* sleep(milliseconds)                            */
 #define SYS_FORK      7   /* fork() -> child pid in parent, 0 in child      */
 #define SYS_EXEC      8   /* execve(path, argv, envp), returns only on failure */
 #define SYS_WAITPID   9   /* waitpid(pid, &status, options) -> pid          */

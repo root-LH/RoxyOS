@@ -359,7 +359,7 @@ static int32_t sys_sleep(registers_t *r)
 {
     process_t *proc = process_current();
 
-    proc->wakeup_tick = pit_get_ticks() + r->ebx;
+    proc->wakeup_tick = pit_get_ticks() + ms_to_ticks(r->ebx);
     proc->state = PROCESS_BLOCKED;
 
     /* Switched away on the way out of isr128; scheduler_wakeup() resumes us. */
@@ -388,7 +388,7 @@ static int32_t sys_time(registers_t *r)
 {
     (void)r;
 
-    return (int32_t)(pit_get_ticks() * (1000 / PIT_HZ));
+    return (int32_t)pit_uptime_ms();
 }
 
 static int32_t sys_clock(registers_t *r)

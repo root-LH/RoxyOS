@@ -66,7 +66,7 @@ registers_t *irq_handler(registers_t *r)
 
     if (irq == 0)
     {
-        timer_ticks++;
+        pit_tick();
 
         ktimer_run(timer_ticks);
         scheduler_wakeup();

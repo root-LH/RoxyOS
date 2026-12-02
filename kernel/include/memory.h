@@ -51,6 +51,21 @@ void heap_get_stats(heap_stats_t *stats);
 void pmm_init(void);
 void* pmm_alloc_frame(void);
 void pmm_free_frame(void* frame_addr);
+/*
+ * `count` physically contiguous frames (for device DMA). Returns the
+ * physical address of the first, or 0. Free with pmm_free_contig.
+ */
+void *pmm_alloc_contig(uint32_t count);
+void pmm_free_contig(void *first_frame, uint32_t count);
+
+/*
+ * Zeroed, physically contiguous, page-aligned memory a device can reach
+ * by DMA (always inside the kernel's physical map). Returns the kernel
+ * pointer and stores the physical address in *phys, or returns 0.
+ */
+void *dma_alloc(uint32_t size, uint32_t *phys);
+void dma_free(void *virt, uint32_t size);
+
 uint32_t pmm_total_frame_count(void);
 uint32_t pmm_free_frame_count(void);
 const struct e820_entry *pmm_memory_map(uint32_t *count);

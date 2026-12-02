@@ -2,12 +2,9 @@
 #include "../include/io.h"
 #include "../include/cpu.h"
 #include "../include/paging.h"
+#include "../include/mmio.h"
 #include "../include/string.h"
 #include "../include/printk.h"
-
-/* Tables above the physical map are mapped here, one page at a time. */
-#define ACPI_WINDOW_START 0xF0000000
-#define ACPI_WINDOW_PAGES 256
 
 #define SLP_EN (1u << 13)
 #define SCI_EN 1u
@@ -60,11 +57,9 @@ static uint8_t acpi_enable_value;
 static uint16_t pm1a_control, pm1b_control;
 static uint16_t slp_typ_a, slp_typ_b;
 
-static uint32_t window_next = ACPI_WINDOW_START;
-
 /*
  * A kernel pointer to physical [phys, phys + len). Low memory comes from
- * the physical map; anything else is mapped into the ACPI window (and
+ * the physical map; anything else is mapped into the MMIO window (and
  * stays mapped: this only runs once, at boot).
  */
 static const void *acpi_map(uint32_t phys, uint32_t len)
@@ -72,22 +67,7 @@ static const void *acpi_map(uint32_t phys, uint32_t len)
     if (phys + len >= phys && phys + len <= KERNEL_PHYS_MAP_SIZE)
         return (const void *)P2V(phys);
 
-    uint32_t first = phys & ~0xFFFu;
-    uint32_t last = (phys + len + 0xFFF) & ~0xFFFu;
-    uint32_t pages = (last - first) / 4096;
-
-    if (last < first || window_next + pages * 4096 >
-        ACPI_WINDOW_START + ACPI_WINDOW_PAGES * 4096)
-        return 0;
-
-    uint32_t virt = window_next;
-
-    for (uint32_t i = 0; i < pages; i++)
-        map_page(virt + i * 4096, first + i * 4096, PAGE_PRESENT);
-
-    window_next += pages * 4096;
-
-    return (const void *)(virt + (phys - first));
+    return ioremap_ro(phys, len);
 }
 
 static int checksum_ok(const void *data, uint32_t len)

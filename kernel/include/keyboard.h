@@ -21,7 +21,8 @@ void keyboard_init(void);
  * process_interrupt_foreground) and is only queued when there is none,
  * Ctrl+Alt+Del reboots.
  */
-void keyboard_handler(void);
+/* IRQ1 (registered by keyboard_init) */
+void keyboard_handler(void *ctx);
 
 /* Shift/Ctrl/Alt/CapsLock state right now (KEYMOD_*). */
 int keyboard_modifiers(void);

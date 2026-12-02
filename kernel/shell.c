@@ -15,6 +15,9 @@
 #include "include/pci.h"
 #include "include/pit.h"
 #include "include/acpi.h"
+#include "include/irq.h"
+#include "include/mmio.h"
+#include "include/net/net.h"
 
 static void cmd_help(int argc, char **argv);
 static void cmd_clear(int argc, char **argv);
@@ -35,6 +38,7 @@ static void cmd_lspci(int argc, char **argv);
 static void cmd_reboot(int argc, char **argv);
 static void cmd_shutdown(int argc, char **argv);
 static void cmd_sh(int argc, char **argv);
+static void cmd_net(int argc, char **argv);
 
 typedef struct
 {
@@ -74,7 +78,8 @@ static command_t commands[] =
     { "lspci", cmd_lspci },
     { "reboot", cmd_reboot },
     { "shutdown", cmd_shutdown },
-    { "sh", cmd_sh }
+    { "sh", cmd_sh },
+    { "net", cmd_net }
 };
 
 static const int command_count = sizeof(commands) / sizeof(commands[0]);
@@ -395,6 +400,7 @@ static void cmd_help(int argc, char **argv)
     printk("  df                    - File system usage\n");
     printk("  mkfs                  - Format the disk file system\n");
     printk("  diskread / diskwrite  - Test sector 1536\n");
+    printk("  net [test]            - Network interfaces / network self test\n");
     printk("Keys: Up/Down history, Home/End/Del, Ctrl+A/E/U/L, Ctrl+C stops the\n");
     printk("      running program, Ctrl+Alt+Del reboots\n");
 }
@@ -757,4 +763,51 @@ static void cmd_shutdown(int argc, char **argv)
                             : "Powering off (no ACPI, trying emulator ports)...\n");
     acpi_poweroff();
     printk("shutdown: the machine did not power off\n");
+}
+
+static void cmd_net(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "test") == 0)
+    {
+        net_selftest();
+        return;
+    }
+
+    if (argc > 1)
+    {
+        printk("usage: net [test]\n");
+        return;
+    }
+
+    for (int i = 0; i < netdev_count(); i++)
+    {
+        netdev_t *d = netdev_get(i);
+        const netdev_stats_t *s = &d->stats;
+
+        kprintf("%s: %s%s mtu %u", d->name, (d->flags & NETDEV_UP) ? "UP" : "DOWN",
+                (d->flags & NETDEV_RUNNING) ? ",RUNNING" : "", d->mtu);
+
+        if (d->type == NETDEV_ETHERNET)
+            kprintf(" ether %02x:%02x:%02x:%02x:%02x:%02x", d->mac[0], d->mac[1],
+                    d->mac[2], d->mac[3], d->mac[4], d->mac[5]);
+        else if (d->type == NETDEV_LOOPBACK)
+            kprintf(" loopback");
+
+        kprintf("\n    RX %u packets %u bytes, %u dropped, %u errors\n",
+                s->rx_packets, s->rx_bytes, s->rx_dropped, s->rx_errors);
+        kprintf("    TX %u packets %u bytes, %u dropped, %u errors\n",
+                s->tx_packets, s->tx_bytes, s->tx_dropped, s->tx_errors);
+    }
+
+    net_stats_t ns;
+    netbuf_stats_t bs;
+
+    net_get_stats(&ns);
+    netbuf_get_stats(&bs);
+
+    kprintf("netd: %u processed, %u unhandled, %u queued\n",
+            ns.processed, ns.unknown, ns.queued);
+    kprintf("netbuf: %u in use (peak %u, max %u), %u cached, %u refused\n",
+            bs.in_use, bs.peak, NETBUF_MAX, bs.cached, bs.failed);
+    kprintf("mmio window: %u KB used\n", mmio_window_used() / 1024);
 }

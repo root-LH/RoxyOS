@@ -3,6 +3,7 @@
 #include "../include/panic.h"
 #include "../include/printk.h"
 #include "../include/cpu.h"
+#include "../include/string.h"
 
 /* ------------------------------------------------------------------ */
 /* Physical Memory Manager                                             */
@@ -135,6 +136,73 @@ void pmm_free_frame(void *frame_addr)
     uint32_t flags = irq_save();
     pmm_free_frame_unlocked(frame_addr);
     irq_restore(flags);
+}
+
+void *pmm_alloc_contig(uint32_t count)
+{
+    if (count == 0)
+        return 0;
+
+    uint32_t flags = irq_save();
+    uint32_t run = 0;
+
+    for (uint32_t f = 0; f < total_frames; f++)
+    {
+        if (bitmap_test(f))
+        {
+            run = 0;
+            continue;
+        }
+
+        if (++run < count)
+            continue;
+
+        uint32_t first = f + 1 - count;
+
+        for (uint32_t i = first; i <= f; i++)
+            bitmap_set(i);
+
+        irq_restore(flags);
+        return (void *)(first * PAGE_SIZE);
+    }
+
+    irq_restore(flags);
+    return 0;
+}
+
+void pmm_free_contig(void *first_frame, uint32_t count)
+{
+    uint32_t flags = irq_save();
+
+    for (uint32_t i = 0; i < count; i++)
+        pmm_free_frame_unlocked((uint8_t *)first_frame + i * PAGE_SIZE);
+
+    irq_restore(flags);
+}
+
+void *dma_alloc(uint32_t size, uint32_t *phys)
+{
+    uint32_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint32_t first = (uint32_t)pmm_alloc_contig(pages);
+
+    if (!first)
+        return 0;
+
+    /* The PMM never manages more than the physical map (MAX_FRAMES). */
+    void *virt = (void *)P2V(first);
+
+    memset(virt, 0, pages * PAGE_SIZE);
+    *phys = first;
+
+    return virt;
+}
+
+void dma_free(void *virt, uint32_t size)
+{
+    if (!virt)
+        return;
+
+    pmm_free_contig((void *)V2P(virt), (size + PAGE_SIZE - 1) / PAGE_SIZE);
 }
 
 uint32_t pmm_total_frame_count(void)

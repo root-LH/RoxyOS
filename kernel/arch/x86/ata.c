@@ -5,6 +5,7 @@
 #include "../../include/process.h"
 #include "../../include/printk.h"
 #include "../../include/pit.h"
+#include "../../include/irq.h"
 
 #define ATA_PRIMARY_IO       0x1F0
 #define ATA_PRIMARY_CTRL     0x3F6
@@ -30,10 +31,6 @@
 
 /* Status polls before giving up (no disk, or a hung drive). */
 #define ATA_POLL_LIMIT       1000000
-
-/* 8259 masks: IRQ14 is line 6 on the slave PIC, cascaded through IRQ2. */
-#define PIC1_DATA            0x21
-#define PIC2_DATA            0xA1
 
 /* One request at a time: the task file registers are shared. */
 static kmutex_t ata_lock = KMUTEX_INIT;
@@ -127,8 +124,10 @@ static void ata_soft_reset(void)
     ata_irq_fired = 0;
 }
 
-void ata_irq_handler(void)
+void ata_irq_handler(void *ctx)
 {
+    (void)ctx;
+
     /* Reading the status register acknowledges the interrupt. */
     inb(ATA_STATUS);
 
@@ -175,8 +174,7 @@ void ata_init(void)
     /* nIEN = 0: let the drive raise IRQ14. */
     outb(ATA_PRIMARY_CTRL, 0x00);
 
-    outb(PIC1_DATA, inb(PIC1_DATA) & ~(1 << 2));
-    outb(PIC2_DATA, inb(PIC2_DATA) & ~(1 << 6));
+    irq_register(14, ata_irq_handler, 0);
 
     ata_identify();
 

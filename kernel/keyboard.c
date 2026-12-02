@@ -7,6 +7,7 @@
 #include "include/scheduler.h"
 #include "include/cpu.h"
 #include "include/wait.h"
+#include "include/irq.h"
 
 #define KEYBOARD_DATA_PORT   0x60
 #define KEYBOARD_STATUS_PORT 0x64
@@ -153,6 +154,8 @@ char keyboard_getchar(void)
 
 void keyboard_init(void)
 {
+    irq_register(1, keyboard_handler, 0);
+
     printk("Keyboard Initialized\n");
 }
 
@@ -237,8 +240,10 @@ static unsigned char keypad_key(uint8_t scancode)
     }
 }
 
-void keyboard_handler(void)
+void keyboard_handler(void *ctx)
 {
+    (void)ctx;
+
     uint8_t scancode = inb(KEYBOARD_DATA_PORT);
 
     if (scancode == 0xE0)

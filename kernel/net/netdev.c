@@ -1,0 +1,114 @@
+#include "../include/net/netdev.h"
+#include "../include/net/net.h"
+#include "../include/string.h"
+#include "../include/cpu.h"
+#include "../include/printk.h"
+
+static netdev_t *devices[NETDEV_MAX];
+static int device_count;
+
+int netdev_register(netdev_t *dev)
+{
+    uint32_t flags = irq_save();
+
+    if (device_count >= NETDEV_MAX)
+    {
+        irq_restore(flags);
+        return -1;
+    }
+
+    dev->index = device_count;
+    memset(&dev->stats, 0, sizeof(dev->stats));
+    devices[device_count++] = dev;
+
+    irq_restore(flags);
+
+    klog("[net] %s: registered, mtu %u, mac %02x:%02x:%02x:%02x:%02x:%02x\n",
+         dev->name, dev->mtu, dev->mac[0], dev->mac[1], dev->mac[2],
+         dev->mac[3], dev->mac[4], dev->mac[5]);
+
+    return dev->index;
+}
+
+int netdev_count(void)
+{
+    return device_count;
+}
+
+netdev_t *netdev_get(int index)
+{
+    if (index < 0 || index >= device_count)
+        return 0;
+
+    return devices[index];
+}
+
+netdev_t *netdev_find(const char *name)
+{
+    for (int i = 0; i < device_count; i++)
+    {
+        if (strcmp(devices[i]->name, name) == 0)
+            return devices[i];
+    }
+
+    return 0;
+}
+
+int netdev_transmit(netdev_t *dev, netbuf_t *nb)
+{
+    uint32_t len = nb->len;
+
+    if (!(dev->flags & NETDEV_UP) || len > (uint32_t)dev->mtu + dev->hard_header_len)
+    {
+        uint32_t flags = irq_save();
+        dev->stats.tx_dropped++;
+        irq_restore(flags);
+
+        netbuf_free(nb);
+        return -1;
+    }
+
+    nb->dev = dev;
+
+    /* Count first: a loopback frame is received inside transmit. */
+    uint32_t flags = irq_save();
+    dev->stats.tx_packets++;
+    dev->stats.tx_bytes += len;
+    irq_restore(flags);
+
+    if (dev->transmit(dev, nb) != 0)
+    {
+        flags = irq_save();
+        dev->stats.tx_packets--;
+        dev->stats.tx_bytes -= len;
+        dev->stats.tx_errors++;
+        irq_restore(flags);
+
+        return -1;
+    }
+
+    return 0;
+}
+
+void netdev_receive(netdev_t *dev, netbuf_t *nb)
+{
+    uint32_t flags = irq_save();
+
+    nb->dev = dev;
+
+    if (!(dev->flags & NETDEV_UP))
+    {
+        dev->stats.rx_dropped++;
+        irq_restore(flags);
+
+        netbuf_free(nb);
+        return;
+    }
+
+    dev->stats.rx_packets++;
+    dev->stats.rx_bytes += nb->len;
+
+    irq_restore(flags);
+
+    net_rx_enqueue(nb);
+}

@@ -23,6 +23,7 @@
 #include "include/rtc.h"
 #include "include/pci.h"
 #include "include/acpi.h"
+#include "include/net/net.h"
 
 extern uint8_t stack_top;
 
@@ -67,6 +68,9 @@ void kernel_main(void)
     tss_flush();
 
     scheduler_init();
+
+    /* Network: loopback + the netd thread (needs the scheduler) */
+    net_init();
 
     klog("[boot] init done, starting scheduler\n");
 

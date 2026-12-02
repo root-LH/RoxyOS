@@ -1,40 +1,84 @@
 #include "../../include/irq.h"
 #include "../../include/idt.h"
-#include "../../include/io.h"
+#include "../../include/pic.h"
 #include "../../include/pit.h"
-#include "../../include/keyboard.h"
-#include "../../include/ata.h"
+#include "../../include/cpu.h"
+#include "../../include/ktimer.h"
 #include "../../include/scheduler.h"
-#include "../../include/tss.h"
 
-#include "../../include/printk.h"
+typedef struct
+{
+    irq_handler_fn fn;
+    void *ctx;
+} irq_slot_t;
 
-#define PIC1_COMMAND 0x20
-#define PIC2_COMMAND 0xA0
-#define PIC_EOI      0x20
+static irq_slot_t handlers[16][IRQ_MAX_HANDLERS];
+static uint32_t counts[16];
+
+int irq_register(uint8_t irq, irq_handler_fn handler, void *ctx)
+{
+    if (irq == 0 || irq >= 16 || irq == 2 || !handler)
+        return -1;
+
+    uint32_t flags = irq_save();
+
+    for (int i = 0; i < IRQ_MAX_HANDLERS; i++)
+    {
+        if (handlers[irq][i].fn)
+            continue;
+
+        handlers[irq][i].ctx = ctx;
+        handlers[irq][i].fn = handler;
+        pic_unmask(irq);
+
+        irq_restore(flags);
+        return 0;
+    }
+
+    irq_restore(flags);
+    return -1;
+}
+
+uint32_t irq_count(uint8_t irq)
+{
+    return irq < 16 ? counts[irq] : 0;
+}
 
 registers_t *irq_handler(registers_t *r)
 {
     process_t *current_proc = process_current();
     registers_t *next_frame = r;
+    uint8_t irq = (uint8_t)(r->int_no - 32);
 
     if (current_proc)
         current_proc->trapframe = r;
 
-    if (r->int_no == 32)
+    if (pic_is_spurious(irq))
+    {
+        /* No EOI for the line itself; a spurious IRQ15 came through the cascade. */
+        if (irq == 15)
+            pic_eoi(2);
+
+        return r;
+    }
+
+    counts[irq]++;
+
+    if (irq == 0)
     {
         timer_ticks++;
 
+        ktimer_run(timer_ticks);
         scheduler_wakeup();
         scheduler_tick();
     }
-    else if (r->int_no == 33)
+    else
     {
-        keyboard_handler();
-    }
-    else if (r->int_no == 46)
-    {
-        ata_irq_handler();
+        for (int i = 0; i < IRQ_MAX_HANDLERS; i++)
+        {
+            if (handlers[irq][i].fn)
+                handlers[irq][i].fn(handlers[irq][i].ctx);
+        }
     }
 
     if (scheduler_need_resched())
@@ -44,10 +88,7 @@ registers_t *irq_handler(registers_t *r)
         scheduler_clear_resched();
     }
 
-    if (r->int_no >= 40)
-        outb(PIC2_COMMAND, PIC_EOI);
-
-    outb(PIC1_COMMAND, PIC_EOI);
+    pic_eoi(irq);
 
     return next_frame;
 }

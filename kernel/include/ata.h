@@ -11,7 +11,7 @@ void ata_init(void);
 uint32_t ata_sector_count(void);
 
 /* IRQ14 */
-void ata_irq_handler(void);
+void ata_irq_handler(void *ctx);
 
 /* Sectors one READ/WRITE SECTORS command can move (count register 0 = 256). */
 #define ATA_MAX_SECTORS 256

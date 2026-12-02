@@ -172,6 +172,81 @@ const pci_device_t *pci_find_class(uint8_t class_code, uint8_t subclass)
     return 0;
 }
 
+const pci_device_t *pci_find_device(uint16_t vendor_id, uint16_t device_id)
+{
+    for (int i = 0; i < device_count; i++)
+    {
+        if (devices[i].vendor_id == vendor_id && devices[i].device_id == device_id)
+            return &devices[i];
+    }
+
+    return 0;
+}
+
+uint16_t pci_command(const pci_device_t *dev)
+{
+    return (uint16_t)pci_config_read32(dev->bus, dev->slot, dev->func, 0x04);
+}
+
+/*
+ * The upper half of dword 0x04 is the status register, whose error bits
+ * are cleared by writing 1: write zeros there so nothing gets cleared.
+ */
+static void write_command(const pci_device_t *dev, uint16_t command)
+{
+    pci_config_write32(dev->bus, dev->slot, dev->func, 0x04, command);
+}
+
+void pci_enable(const pci_device_t *dev, uint16_t bits)
+{
+    write_command(dev, pci_command(dev) | bits);
+}
+
+int pci_bar(const pci_device_t *dev, int i, pci_bar_t *out)
+{
+    if (dev->header_type != 0 || i < 0 || i >= 6)
+        return -1;
+
+    uint8_t offset = (uint8_t)(0x10 + i * 4);
+    uint32_t raw = pci_config_read32(dev->bus, dev->slot, dev->func, offset);
+
+    out->is_io = raw & 1;
+    out->prefetchable = !out->is_io && (raw & 0x8);
+    out->is_64bit = !out->is_io && ((raw >> 1) & 3) == 2;
+
+    if (out->is_64bit &&
+        (i == 5 || pci_config_read32(dev->bus, dev->slot, dev->func, offset + 4) != 0))
+        return -1;
+
+    uint32_t mask = out->is_io ? ~0x3u : ~0xFu;
+
+    /* Size: write all ones with decoding off, see which bits stick, restore. */
+    uint16_t command = pci_command(dev);
+    uint32_t flags = irq_save();
+
+    write_command(dev, command & ~(PCI_CMD_IO | PCI_CMD_MEMORY));
+    pci_config_write32(dev->bus, dev->slot, dev->func, offset, 0xFFFFFFFF);
+    uint32_t probe = pci_config_read32(dev->bus, dev->slot, dev->func, offset);
+    pci_config_write32(dev->bus, dev->slot, dev->func, offset, raw);
+    write_command(dev, command);
+
+    irq_restore(flags);
+
+    probe &= mask;
+
+    /* I/O BARs only decode the low 16 bits. */
+    if (out->is_io)
+        probe |= 0xFFFF0000u;
+
+    out->base = raw & mask;
+    out->size = probe ? ~probe + 1 : 0;
+
+    if (out->size == 0 || out->base == 0)
+        return -1;
+
+    return 0;
+}
+
 const char *pci_vendor_name(uint16_t vendor_id)
 {
     switch (vendor_id)

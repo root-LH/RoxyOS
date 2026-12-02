@@ -1,7 +1,7 @@
 #ifndef _SETJMP_H
 #define _SETJMP_H
 
-/* ebx, esi, edi, ebp, esp, eip (user/lib/setjmp.asm) */
+/* ebx, esi, edi, ebp, esp, eip (user/lib/setjmp.S) */
 typedef int jmp_buf[6];
 
 /* 0 when called; the value given to longjmp when it returns through it. */

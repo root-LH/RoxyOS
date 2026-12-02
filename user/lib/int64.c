@@ -10,6 +10,80 @@ typedef unsigned long long u64;
 typedef long long s64;
 typedef unsigned int u32;
 
+/* Shifts by 0..63 (larger counts are undefined in C anyway). They come
+   first: tcc calls them for the variable shifts further down, and a
+   call before the definition would declare them as int f(). */
+
+typedef union
+{
+    u64 all;
+    struct { u32 lo, hi; } w;
+} words_t;
+
+u64 __ashldi3(u64 a, int b)
+{
+    words_t x = { a };
+
+    if (b == 0)
+        return a;
+
+    if (b >= 32)
+    {
+        x.w.hi = x.w.lo << (b - 32);
+        x.w.lo = 0;
+    }
+    else
+    {
+        x.w.hi = (x.w.hi << b) | (x.w.lo >> (32 - b));
+        x.w.lo <<= b;
+    }
+
+    return x.all;
+}
+
+u64 __lshrdi3(u64 a, int b)
+{
+    words_t x = { a };
+
+    if (b == 0)
+        return a;
+
+    if (b >= 32)
+    {
+        x.w.lo = x.w.hi >> (b - 32);
+        x.w.hi = 0;
+    }
+    else
+    {
+        x.w.lo = (x.w.lo >> b) | (x.w.hi << (32 - b));
+        x.w.hi >>= b;
+    }
+
+    return x.all;
+}
+
+s64 __ashrdi3(s64 a, int b)
+{
+    words_t x = { (u64)a };
+    int hi = (int)x.w.hi;
+
+    if (b == 0)
+        return a;
+
+    if (b >= 32)
+    {
+        x.w.lo = (u32)(hi >> (b - 32));
+        x.w.hi = (u32)(hi >> 31);
+    }
+    else
+    {
+        x.w.lo = (x.w.lo >> b) | (x.w.hi << (32 - b));
+        x.w.hi = (u32)(hi >> b);
+    }
+
+    return (s64)x.all;
+}
+
 /* (hi:lo) / d with hi < d, so the quotient fits 32 bits. */
 static u32 div_64_32(u32 hi, u32 lo, u32 d, u32 *rem)
 {
@@ -22,9 +96,14 @@ static u32 div_64_32(u32 hi, u32 lo, u32 d, u32 *rem)
     return q;
 }
 
+/* Leading zero bits (bsr; tcc has no __builtin_clz). Never called with 0. */
 static int clz32(u32 x)
 {
-    return __builtin_clz(x);    /* bsr: never called with 0 */
+    u32 msb;
+
+    __asm__("bsrl %1, %0" : "=r"(msb) : "rm"(x));
+
+    return 31 - (int)msb;
 }
 
 u64 __udivmoddi4(u64 n, u64 d, u64 *rem)
@@ -129,76 +208,4 @@ s64 __divmoddi4(s64 n, s64 d, s64 *rem)
         *rem = n - q * d;
 
     return q;
-}
-
-/* Shifts by 0..63 (larger counts are undefined in C anyway). */
-
-typedef union
-{
-    u64 all;
-    struct { u32 lo, hi; } w;
-} words_t;
-
-u64 __ashldi3(u64 a, int b)
-{
-    words_t x = { a };
-
-    if (b == 0)
-        return a;
-
-    if (b >= 32)
-    {
-        x.w.hi = x.w.lo << (b - 32);
-        x.w.lo = 0;
-    }
-    else
-    {
-        x.w.hi = (x.w.hi << b) | (x.w.lo >> (32 - b));
-        x.w.lo <<= b;
-    }
-
-    return x.all;
-}
-
-u64 __lshrdi3(u64 a, int b)
-{
-    words_t x = { a };
-
-    if (b == 0)
-        return a;
-
-    if (b >= 32)
-    {
-        x.w.lo = x.w.hi >> (b - 32);
-        x.w.hi = 0;
-    }
-    else
-    {
-        x.w.lo = (x.w.lo >> b) | (x.w.hi << (32 - b));
-        x.w.hi >>= b;
-    }
-
-    return x.all;
-}
-
-s64 __ashrdi3(s64 a, int b)
-{
-    words_t x = { (u64)a };
-    int hi = (int)x.w.hi;
-
-    if (b == 0)
-        return a;
-
-    if (b >= 32)
-    {
-        x.w.lo = (u32)(hi >> (b - 32));
-        x.w.hi = (u32)(hi >> 31);
-    }
-    else
-    {
-        x.w.lo = (x.w.lo >> b) | (x.w.hi << (32 - b));
-        x.w.hi = (u32)(hi >> b);
-    }
-
-    return (s64)x.all;
 }

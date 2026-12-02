@@ -3,7 +3,7 @@
 
 #include "abi.h"    /* struct procinfo, meminfo, statfs, pciinfo, REBOOT_* */
 
-/* RoxyOS system information calls (user/lib/syscall.asm). -1 = failure. */
+/* RoxyOS system information calls (user/lib/syscall.S). -1 = failure. */
 
 /* Process table slot: 1 filled in, 0 if the slot is free, -1 past the last slot. */
 int procinfo(int slot, struct procinfo *out);

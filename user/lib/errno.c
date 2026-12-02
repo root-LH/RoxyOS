@@ -2,7 +2,7 @@
 #include <string.h>
 #include <stdio.h>
 
-/* Set by the system call wrappers in syscall.asm. */
+/* Set by the system call wrappers in syscall.S. */
 int errno;
 
 static const char *const messages[] =

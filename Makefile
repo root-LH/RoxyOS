@@ -40,12 +40,13 @@ KERNEL_ENTRY := $(BUILD)/kernel/entry.asm.o
 KERNEL_OBJS  := $(KERNEL_ENTRY) $(patsubst %,$(BUILD)/%.o,$(KERNEL_C) $(KERNEL_ASM))
 
 # ---- User programs (installed into SimpleFS inside os.img) ----
-# user/*.c 파일 하나가 프로그램 하나. user/lib/(*.c, *.asm)은 libc.a로 묶어서 링크
+# user/*.c 파일 하나가 프로그램 하나. user/lib/(*.c, *.S)는 libc.a로 묶어서 링크
+# 어셈블리(crt0.S, lib/*.S)는 GNU as 문법 + C 전처리기: OS 안의 tcc도 같은 파일을 빌드 (/usr/src/libc)
 USER_BUILD      = $(BUILD)/user
 USER_PROGS     := $(basename $(notdir $(wildcard user/*.c)))
 USER_ELFS       = $(addprefix $(USER_BUILD)/,$(addsuffix .elf,$(USER_PROGS)))
 USER_LIBC_OBJS := $(patsubst user/lib/%.c,$(USER_BUILD)/lib/%.o,$(wildcard user/lib/*.c)) \
-                  $(patsubst user/lib/%.asm,$(USER_BUILD)/lib/%.o,$(wildcard user/lib/*.asm))
+                  $(patsubst user/lib/%.S,$(USER_BUILD)/lib/%.o,$(wildcard user/lib/*.S))
 USER_LIBC       = $(USER_BUILD)/libc.a
 # -nostdinc: 호스트 glibc 헤더 대신 user/include만 사용 (stddef/stdarg/stdint는 gcc 내장 헤더)
 # -fno-tree-loop-distribute-patterns: -O2가 memset/memcpy 루프를 자기 자신 호출로 바꾸지 않도록
@@ -81,13 +82,13 @@ $(USER_BUILD)/%.o: user/%.c
 	@mkdir -p $(@D)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-$(USER_BUILD)/crt0.o: user/crt0.asm
+$(USER_BUILD)/crt0.o: user/crt0.S
 	@mkdir -p $(@D)
-	$(ASM) -f elf32 $< -o $@
+	$(CC) -m32 -c $< -o $@
 
-$(USER_BUILD)/lib/%.o: user/lib/%.asm
+$(USER_BUILD)/lib/%.o: user/lib/%.S
 	@mkdir -p $(@D)
-	$(ASM) -f elf32 $< -o $@
+	$(CC) -m32 -c $< -o $@
 
 $(USER_LIBC): $(USER_LIBC_OBJS)
 	@rm -f $@
@@ -128,6 +129,7 @@ $(TCC_SRC)/.patched: $(TCC_BUILD)/$(TCC_TARBALL) ports/tcc/roxyos.patch
 	touch $@
 
 $(TCC_SRC)/include/%.h: $(TCC_SRC)/.patched ;
+$(TCC_SELFHOST_SRCS:%=$(TCC_SRC)/%) $(TCC_SRC)/lib/alloca86.S: $(TCC_SRC)/.patched ;
 
 $(TCC_BUILD)/tcc.o: $(TCC_SRC)/.patched ports/tcc/config.h
 	$(CC) $(TCC_CFLAGS) -c $(TCC_SRC)/tcc.c -o $@
@@ -176,15 +178,33 @@ DEV_LIBS     = $(USER_LIBC) $(USER_BUILD)/crt0.o
 # TCC: /bin/tcc, /usr/lib/tcc/libtcc1.a, /usr/lib/tcc/include/*.h (config.h의 CONFIG_TCCDIR)
 TCC_FILES = $(USER_BUILD)/tcc.elf $(TCC_BUILD)/libtcc1.a $(TCC_HEADERS:%=$(TCC_SRC)/include/%)
 
+# 셀프 호스팅용 소스 (ROADMAP 6.5 F): OS 안에서 `cd /usr/src; make`로 libc와 tcc를 다시 빌드
+# /usr/src/Makefile, /usr/src/libc (user/lib + crt0.S), /usr/src/tcc (패치된 tcc 소스 + config.h)
+# 각 디렉터리의 Makefile은 ports/selfhost/*.mk
+TCC_SELFHOST_SRCS = tcc.c tcc.h libtcc.c libtcc.h tccpp.c tccgen.c tccelf.c tccasm.c \
+                    tccrun.c tcctools.c tcctok.h elf.h stab.h stab.def \
+                    i386-gen.c i386-link.c i386-asm.c i386-asm.h i386-tok.h
+LIBC_SRC_FILES    = $(wildcard user/lib/*.c user/lib/*.S user/lib/*.h) user/crt0.S
+SRC_FILES = /usr/src/Makefile ports/selfhost/Makefile \
+            /usr/src/libc/Makefile ports/selfhost/libc.mk \
+            $(foreach f,$(LIBC_SRC_FILES),/usr/src/libc/$(notdir $(f)) $(f)) \
+            /usr/src/tcc/Makefile ports/selfhost/tcc.mk \
+            /usr/src/tcc/config.h ports/tcc/config.h \
+            /usr/src/tcc/alloca86.S $(TCC_SRC)/lib/alloca86.S \
+            $(foreach f,$(TCC_SELFHOST_SRCS),/usr/src/tcc/$(f) $(TCC_SRC)/$(f)) \
+            $(foreach h,$(TCC_HEADERS),/usr/src/tcc/include/$(h) $(TCC_SRC)/include/$(h))
+SRC_DEPS  = $(filter-out /%,$(SRC_FILES))
+
 IMG_FILES = $(foreach p,$(USER_PROGS),/bin/$(p) $(USER_BUILD)/$(p).elf) \
             $(foreach h,$(DEV_HEADERS),/usr/include/$(patsubst user/include/%,%,$(patsubst kernel/include/uapi/%,%,$(h))) $(h)) \
             $(foreach l,$(DEV_LIBS),/usr/lib/$(notdir $(l)) $(l)) \
             /bin/tcc $(USER_BUILD)/tcc.elf \
             /usr/lib/tcc/libtcc1.a $(TCC_BUILD)/libtcc1.a \
-            $(foreach h,$(TCC_HEADERS),/usr/lib/tcc/include/$(h) $(TCC_SRC)/include/$(h))
+            $(foreach h,$(TCC_HEADERS),/usr/lib/tcc/include/$(h) $(TCC_SRC)/include/$(h)) \
+            $(SRC_FILES)
 
 $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin \
-                 $(USER_ELFS) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) tools/fsadd.py
+                 $(USER_ELFS) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) $(SRC_DEPS) tools/fsadd.py
 	@# 기존 이미지는 파일 시스템을 보존하고, 작으면 IMG_SIZE까지만 늘림 (truncate '>' = 최소 크기)
 	truncate -s '>$(IMG_SIZE)' $@
 	dd if=$(BUILD)/stage1.bin of=$@ conv=notrunc

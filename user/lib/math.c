@@ -148,14 +148,24 @@ double frexp(double x, int *exp)
     return u.f;
 }
 
-/* ---- x87 ---------------------------------------------------------- */
+/* ---- x87 ----------------------------------------------------------
+ * Operands go through memory (fldt/fstpt) instead of gcc's "t"/"u" x87
+ * stack constraints, which tcc does not have: the same file builds with
+ * gcc on the host and with tcc inside RoxyOS (/usr/src/libc).
+ */
 
 long double ldexpl(long double x, int exp)
 {
     long double r;
     long double n = exp;
 
-    __asm__("fscale" : "=t"(r) : "0"(x), "u"(n));
+    /* st0 = x, st1 = n -> st0 = x * 2^n */
+    __asm__("fldt %2\n\t"
+            "fldt %1\n\t"
+            "fscale\n\t"
+            "fstp %%st(1)\n\t"
+            "fstpt %0"
+            : "=m"(r) : "m"(x), "m"(n));
 
     return r;
 }
@@ -167,23 +177,31 @@ double ldexp(double x, int exp)
 
 double sqrt(double x)
 {
-    long double r;
+    long double r, lx = x;
 
-    __asm__("fsqrt" : "=t"(r) : "0"((long double)x));
+    __asm__("fldt %1\n\t"
+            "fsqrt\n\t"
+            "fstpt %0"
+            : "=m"(r) : "m"(lx));
 
     return (double)r;
 }
 
 double fmod(double x, double y)
 {
-    long double r;
+    long double r, lx = x, ly = y;
 
-    /* fprem reduces partially; repeat until C2 (-> PF after sahf) clears. */
-    __asm__("1: fprem\n\t"
+    /* st0 = x, st1 = y. fprem reduces partially; repeat until C2
+       (-> PF after sahf) clears. */
+    __asm__("fldt %2\n\t"
+            "fldt %1\n\t"
+            "1: fprem\n\t"
             "fnstsw %%ax\n\t"
             "sahf\n\t"
-            "jp 1b"
-            : "=t"(r) : "0"((long double)x), "u"((long double)y) : "ax", "cc");
+            "jp 1b\n\t"
+            "fstp %%st(1)\n\t"
+            "fstpt %0"
+            : "=m"(r) : "m"(lx), "m"(ly) : "eax", "cc");
 
     return (double)r;
 }
@@ -193,7 +211,12 @@ static long double fyl2x(long double x, long double y)
 {
     long double r;
 
-    __asm__("fyl2x" : "=t"(r) : "0"(x), "u"(y) : "st(1)");
+    /* st0 = x, st1 = y -> y * log2(x), popped once */
+    __asm__("fldt %2\n\t"
+            "fldt %1\n\t"
+            "fyl2x\n\t"
+            "fstpt %0"
+            : "=m"(r) : "m"(x), "m"(y));
 
     return r;
 }
@@ -202,7 +225,10 @@ static long double frndint(long double x)
 {
     long double r;
 
-    __asm__("frndint" : "=t"(r) : "0"(x));
+    __asm__("fldt %1\n\t"
+            "frndint\n\t"
+            "fstpt %0"
+            : "=m"(r) : "m"(x));
 
     return r;
 }
@@ -212,7 +238,10 @@ static long double f2xm1(long double x)
 {
     long double r;
 
-    __asm__("f2xm1" : "=t"(r) : "0"(x));
+    __asm__("fldt %1\n\t"
+            "f2xm1\n\t"
+            "fstpt %0"
+            : "=m"(r) : "m"(x));
 
     return r;
 }

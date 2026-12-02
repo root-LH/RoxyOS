@@ -8,7 +8,7 @@ typedef int pid_t;
 typedef int ssize_t;
 typedef int off_t;
 
-/* System calls (user/lib/syscall.asm). -1 means failure. */
+/* System calls (user/lib/syscall.S). -1 means failure. */
 ssize_t read(int fd, void *buf, size_t len);
 ssize_t write(int fd, const void *buf, size_t len);
 int close(int fd);

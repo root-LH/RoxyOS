@@ -20,6 +20,8 @@
 #include "include/net/net.h"
 #include "include/net/ethernet.h"
 #include "include/net/arp.h"
+#include "include/net/ipv4.h"
+#include "include/net/icmp.h"
 
 static void cmd_help(int argc, char **argv);
 static void cmd_clear(int argc, char **argv);
@@ -41,6 +43,7 @@ static void cmd_reboot(int argc, char **argv);
 static void cmd_shutdown(int argc, char **argv);
 static void cmd_sh(int argc, char **argv);
 static void cmd_net(int argc, char **argv);
+static void cmd_ping(int argc, char **argv);
 
 typedef struct
 {
@@ -81,7 +84,8 @@ static command_t commands[] =
     { "reboot", cmd_reboot },
     { "shutdown", cmd_shutdown },
     { "sh", cmd_sh },
-    { "net", cmd_net }
+    { "net", cmd_net },
+    { "ping", cmd_ping }
 };
 
 static const int command_count = sizeof(commands) / sizeof(commands[0]);
@@ -403,6 +407,7 @@ static void cmd_help(int argc, char **argv)
     printk("  mkfs                  - Format the disk file system\n");
     printk("  diskread / diskwrite  - Test sector 1536\n");
     printk("  net [test]            - Network interfaces / network self test\n");
+    printk("  ping <a.b.c.d> [n]    - ICMP echo (e.g. ping 10.0.2.2)\n");
     printk("Keys: Up/Down history, Home/End/Del, Ctrl+A/E/U/L, Ctrl+C stops the\n");
     printk("      running program, Ctrl+Alt+Del reboots\n");
 }
@@ -767,6 +772,122 @@ static void cmd_shutdown(int argc, char **argv)
     printk("shutdown: the machine did not power off\n");
 }
 
+/* "10.0.2.2" -> host-order address. Returns 0, or -1. */
+static int parse_ipv4(const char *s, uint32_t *out)
+{
+    uint32_t addr = 0;
+
+    for (int i = 0; i < 4; i++)
+    {
+        if (*s < '0' || *s > '9')
+            return -1;
+
+        uint32_t v = 0;
+
+        while (*s >= '0' && *s <= '9')
+        {
+            v = v * 10 + (uint32_t)(*s++ - '0');
+
+            if (v > 255)
+                return -1;
+        }
+
+        addr = (addr << 8) | v;
+
+        if (i < 3 && *s++ != '.')
+            return -1;
+    }
+
+    if (*s)
+        return -1;
+
+    *out = addr;
+    return 0;
+}
+
+static void print_ipv4(uint32_t a)
+{
+    kprintf("%u.%u.%u.%u", a >> 24, (a >> 16) & 0xFF, (a >> 8) & 0xFF, a & 0xFF);
+}
+
+/* ping <address> [count]: ICMP echo from the kernel (user ping needs sockets, ROADMAP N4). */
+static void cmd_ping(int argc, char **argv)
+{
+    uint32_t dst;
+    uint32_t count = 4;
+
+    if (argc < 2 || parse_ipv4(argv[1], &dst) != 0)
+    {
+        printk("usage: ping <a.b.c.d> [count]\n");
+        return;
+    }
+
+    if (argc > 2)
+    {
+        count = 0;
+
+        for (const char *p = argv[2]; *p >= '0' && *p <= '9'; p++)
+            count = count * 10 + (uint32_t)(*p - '0');
+
+        if (count == 0)
+            count = 1;
+    }
+
+    const uint32_t size = 56;
+    uint32_t received = 0, rtt_min = 0xFFFFFFFF, rtt_max = 0, rtt_sum = 0;
+
+    kprintf("PING ");
+    print_ipv4(dst);
+    kprintf(": %u data bytes\n", size);
+
+    for (uint32_t seq = 1; seq <= count; seq++)
+    {
+        icmp_ping_result_t r;
+        int err = icmp_ping(dst, (uint16_t)seq, size, 2 * PIT_HZ, &r);
+
+        if (err == -ETIMEDOUT)
+            kprintf("Request timeout for icmp_seq %u\n", seq);
+        else if (err)
+            kprintf("ping: %s\n", err == -ENETUNREACH ? "Network is unreachable"
+                                : err == -ENETDOWN    ? "Network is down"
+                                : err == -EMSGSIZE    ? "Message too long"
+                                : err == -ENOMEM      ? "Out of memory"
+                                : "send failed");
+        else if (r.error_type)
+        {
+            kprintf("From ");
+            print_ipv4(r.from);
+            kprintf(" icmp_seq=%u %s\n", seq, icmp_error_name(r.error_type, r.error_code));
+        }
+        else
+        {
+            received++;
+            rtt_sum += r.rtt_ms;
+            rtt_min = r.rtt_ms < rtt_min ? r.rtt_ms : rtt_min;
+            rtt_max = r.rtt_ms > rtt_max ? r.rtt_ms : rtt_max;
+
+            kprintf("%u bytes from ", r.bytes + 8);
+            print_ipv4(r.from);
+            kprintf(": icmp_seq=%u ttl=%u time=%u ms\n", seq, r.ttl, r.rtt_ms);
+        }
+
+        if (err && err != -ETIMEDOUT)
+            break;
+
+        if (seq < count)
+            process_sleep(PIT_HZ);
+    }
+
+    kprintf("--- ping statistics: %u transmitted, %u received, %u%% loss", count, received,
+            (count - received) * 100 / count);
+
+    if (received)
+        kprintf(", rtt min/avg/max %u/%u/%u ms (10 ms resolution)", rtt_min,
+                rtt_sum / received, rtt_max);
+
+    kprintf("\n");
+}
+
 static void cmd_net(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "test") == 0)
@@ -834,5 +955,20 @@ static void cmd_net(int argc, char **argv)
             as.requests_sent, as.requests_received, as.replies_sent, as.replies_received);
     kprintf("     %u unresolved, %u frames dropped waiting, %u bad, %u conflicts\n",
             as.resolve_failed, as.pending_dropped, as.bad, as.conflicts);
+
+    ipv4_stats_t is;
+    icmp_stats_t cs;
+
+    ipv4_get_stats(&is);
+    icmp_get_stats(&cs);
+
+    kprintf("ipv4: %u received, %u delivered, %u sent; dropped: %u bad header, %u checksum,\n"
+            "      %u not for us, %u fragments, %u unknown protocol, %u no route, %u too big\n",
+            is.received, is.delivered, is.sent, is.bad_header, is.bad_checksum, is.not_for_us,
+            is.fragments, is.unknown_protocol, is.no_route, is.too_big);
+    kprintf("icmp: %u received (%u bad), echo %u requests / %u replies sent / %u replies,\n"
+            "      errors %u received / %u sent\n",
+            cs.received, cs.bad, cs.echo_requests, cs.echo_replies_sent, cs.echo_replies,
+            cs.errors_received, cs.errors_sent);
     kprintf("mmio window: %u KB used\n", mmio_window_used() / 1024);
 }

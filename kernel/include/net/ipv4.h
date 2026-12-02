@@ -1,0 +1,81 @@
+#ifndef NET_IPV4_H
+#define NET_IPV4_H
+
+#include "../types.h"
+#include "netdev.h"
+
+/*
+ * IPv4 (RFC 791), host only: no forwarding, no fragmentation (frames
+ * that are fragments are dropped; we always send with DF). Addresses are
+ * host-order uint32_t, as in the rest of the kernel.
+ */
+
+#define IPV4_HLEN         20        /* header without options */
+#define IPV4_DEFAULT_TTL  64
+
+#define IPPROTO_ICMP      1
+#define IPPROTO_TCP       6
+#define IPPROTO_UDP       17
+
+#define IPV4_BROADCAST    0xFFFFFFFFu
+#define IPV4_LOOPBACK_NET IPV4(127, 0, 0, 0)
+
+/* What a protocol handler learns about the datagram it receives. */
+typedef struct
+{
+    uint32_t src;
+    uint32_t dst;
+    uint8_t protocol;
+    uint8_t ttl;
+    uint8_t broadcast;              /* sent to a broadcast address */
+    const uint8_t *header;          /* the IP header (before nb->data), for ICMP errors */
+    uint32_t header_len;
+} ipv4_meta_t;
+
+/*
+ * Handler for one IP protocol, run by netd with nb->data at the payload
+ * (exactly the datagram's payload: link padding removed). Owns nb.
+ */
+typedef void (*ipv4_protocol_fn)(netdev_t *dev, netbuf_t *nb, const ipv4_meta_t *ip);
+
+void ipv4_init(void);
+
+/* Returns 0, or -1 if the protocol is taken or the table is full. */
+int ipv4_register_protocol(uint8_t protocol, ipv4_protocol_fn fn);
+void ipv4_unregister_protocol(uint8_t protocol);
+
+/*
+ * Picks the interface and next hop for dst: loopback for 127/8 and our
+ * own addresses, the interface whose subnet holds dst, else the default
+ * gateway. Returns 0, or -ENETUNREACH.
+ */
+int ipv4_route(uint32_t dst, netdev_t **dev, uint32_t *next_hop);
+
+/*
+ * Sends payload nb (nb->data at the payload) to dst: prepends the IP
+ * header and hands it to ARP. src 0 = the outgoing interface's address,
+ * ttl 0 = IPV4_DEFAULT_TTL. Always consumes nb. Returns 0, or
+ * -ENETUNREACH / -ENETDOWN / -EMSGSIZE / -ENOMEM.
+ */
+int ipv4_output(uint32_t src, uint32_t dst, uint8_t protocol, uint8_t ttl, netbuf_t *nb);
+
+/* Is addr one of our interface addresses (or 127/8)? */
+int ipv4_is_local(uint32_t addr);
+
+typedef struct
+{
+    uint32_t received;
+    uint32_t delivered;
+    uint32_t bad_header;            /* version, lengths */
+    uint32_t bad_checksum;
+    uint32_t not_for_us;
+    uint32_t fragments;             /* dropped: no reassembly */
+    uint32_t unknown_protocol;
+    uint32_t sent;
+    uint32_t no_route;
+    uint32_t too_big;
+} ipv4_stats_t;
+
+void ipv4_get_stats(ipv4_stats_t *stats);
+
+#endif

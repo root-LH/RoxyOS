@@ -4,6 +4,9 @@
 #include "../include/net/netbuf.h"
 #include "../include/net/ethernet.h"
 #include "../include/net/arp.h"
+#include "../include/net/ipv4.h"
+#include "../include/net/icmp.h"
+#include "../include/uapi/abi.h"
 #include "../include/ktimer.h"
 #include "../include/memory.h"
 #include "../include/paging.h"
@@ -602,11 +605,188 @@ static void test_eth_arp(void)
     test_arp(dev);
 }
 
+/* ---- N3: IPv4 + ICMP ---- */
+
+static void test_route(void)
+{
+    netdev_t *dev, *lo = netdev_find("lo"), *eth0 = netdev_find("eth0");
+    uint32_t hop;
+
+    int ok = ipv4_route(IPV4(127, 0, 0, 1), &dev, &hop) == 0 && dev == lo &&
+             ipv4_route(IPV4(127, 9, 9, 9), &dev, &hop) == 0 && dev == lo;
+
+    if (eth0)
+    {
+        ok = ok && ipv4_route(eth0->ipv4_addr, &dev, &hop) == 0 && dev == lo &&
+             ipv4_route(IPV4(10, 0, 2, 2), &dev, &hop) == 0 && dev == eth0 &&
+             hop == IPV4(10, 0, 2, 2) &&
+             ipv4_route(IPV4(8, 8, 8, 8), &dev, &hop) == 0 && dev == eth0 &&
+             hop == eth0->ipv4_gateway &&
+             ipv4_route(IPV4_BROADCAST, &dev, &hop) == 0 && dev == eth0;
+    }
+    else
+    {
+        ok = ok && ipv4_route(IPV4(8, 8, 8, 8), &dev, &hop) == -ENETUNREACH;
+    }
+
+    check(ok, eth0 ? "ipv4 route: loopback, own address, subnet, default gateway, broadcast"
+                   : "ipv4 route: loopback; no route without eth0");
+}
+
+static void test_ping_local(void)
+{
+    icmp_ping_result_t r;
+
+    int ok = icmp_ping(IPV4(127, 0, 0, 1), 1, 56, PIT_HZ, &r) == 0 && r.error_type == 0 &&
+             r.from == IPV4(127, 0, 0, 1) && r.bytes == 56 && r.ttl == IPV4_DEFAULT_TTL;
+
+    /* Bigger than the MTU: refused before it is sent. */
+    ok = ok && icmp_ping(IPV4(127, 0, 0, 1), 2, 1500, PIT_HZ, &r) == -EMSGSIZE;
+
+    netdev_t *eth0 = netdev_find("eth0");
+
+    if (eth0)
+        ok = ok && icmp_ping(eth0->ipv4_addr, 3, 1000, PIT_HZ, &r) == 0 &&
+             r.from == eth0->ipv4_addr && r.bytes == 1000;
+
+    check(ok, "icmp: ping 127.0.0.1 and our own address through loopback, too big refused");
+}
+
+static void test_ping_gateway(netdev_t *eth0)
+{
+    icmp_ping_result_t r;
+    uint32_t gw = eth0->ipv4_gateway;
+    int err = icmp_ping(gw, 4, 56, 2 * PIT_HZ, &r);
+
+    if (!err)
+        kprintf("        reply from %u.%u.%u.%u: ttl=%u time=%u ms\n", r.from >> 24,
+                (r.from >> 16) & 0xFF, (r.from >> 8) & 0xFF, r.from & 0xFF, r.ttl, r.rtt_ms);
+
+    check(err == 0 && r.error_type == 0 && r.from == gw && r.bytes == 56,
+          "icmp: ping the gateway over eth0");
+}
+
+/* An IPv4 datagram from 10.0.2.99, as if received on dev. */
+static void inject_ip(netdev_t *dev, uint32_t dst, uint8_t protocol, uint16_t frag,
+                      const void *payload, uint32_t len, uint32_t padding, int bad_checksum)
+{
+    uint8_t d[IPV4_HLEN + 128];
+
+    memset(d, 0xEE, sizeof(d));         /* the padding bytes stay 0xEE */
+    d[0] = 0x45;
+    d[1] = 0;
+    put_be16(d + 2, (uint16_t)(IPV4_HLEN + len));
+    put_be16(d + 4, 0x1234);
+    put_be16(d + 6, frag);
+    d[8] = 64;
+    d[9] = protocol;
+    put_be16(d + 10, 0);
+    put_be32(d + 12, IPV4(10, 0, 2, 99));
+    put_be32(d + 16, dst);
+    put_be16(d + 10, (uint16_t)(inet_checksum(d, IPV4_HLEN) ^ (bad_checksum ? 1 : 0)));
+    memcpy(d + IPV4_HLEN, payload, len);
+
+    inject(dev, dev->mac, ETH_P_IPV4, d, IPV4_HLEN + len + padding);
+}
+
+static void make_echo(uint8_t *m, uint32_t payload)
+{
+    m[0] = ICMP_ECHO_REQUEST;
+    m[1] = 0;
+    put_be16(m + 2, 0);
+    put_be16(m + 4, 0x4242);
+    put_be16(m + 6, 1);
+
+    for (uint32_t i = 0; i < payload; i++)
+        m[ICMP_HLEN + i] = (uint8_t)i;
+
+    put_be16(m + 2, inet_checksum(m, ICMP_HLEN + payload));
+}
+
+static void test_ipv4_input(netdev_t *dev)
+{
+    uint8_t echo[ICMP_HLEN + 4];
+    ipv4_stats_t i0, i1;
+    icmp_stats_t c0, c1;
+    uint32_t me = dev->ipv4_addr;
+    uint32_t bcast = me | ~dev->ipv4_netmask;
+
+    make_echo(echo, 4);
+
+    /* Make 10.0.2.99 known, so replies to it go out without an ARP request. */
+    inject_arp(dev, 1, IPV4(10, 0, 2, 99), me);
+    settle();
+
+    ipv4_get_stats(&i0);
+    icmp_get_stats(&c0);
+    uint32_t tx0 = dev->stats.tx_packets;
+
+    /* Ethernet padding after the datagram must be cut off (or the ICMP checksum fails). */
+    inject_ip(dev, me, IPPROTO_ICMP, 0, echo, sizeof(echo), 18, 0);
+    settle();
+    ipv4_get_stats(&i1);
+    icmp_get_stats(&c1);
+
+    check(c1.echo_requests == c0.echo_requests + 1 &&
+          c1.echo_replies_sent == c0.echo_replies_sent + 1 && c1.bad == c0.bad &&
+          dev->stats.tx_packets == tx0 + 1,
+          "icmp: echo request in a padded frame answered");
+
+    i0 = i1;
+    c0 = c1;
+    tx0 = dev->stats.tx_packets;
+
+    inject_ip(dev, me, IPPROTO_ICMP, 0, echo, sizeof(echo), 0, 1);          /* checksum */
+    inject_ip(dev, me, IPPROTO_ICMP, 0x2000, echo, sizeof(echo), 0, 0);     /* MF */
+    inject_ip(dev, me, IPPROTO_ICMP, 0x0010, echo, sizeof(echo), 0, 0);     /* offset */
+    inject_ip(dev, IPV4(10, 0, 2, 50), IPPROTO_ICMP, 0, echo, sizeof(echo), 0, 0);
+    settle();
+    ipv4_get_stats(&i1);
+
+    check(i1.bad_checksum == i0.bad_checksum + 1 && i1.fragments == i0.fragments + 2 &&
+          i1.not_for_us == i0.not_for_us + 1 && i1.delivered == i0.delivered &&
+          dev->stats.tx_packets == tx0,
+          "ipv4: bad checksum, fragments and another host's datagram dropped silently");
+
+    /* An unknown protocol gets "protocol unreachable"; a broadcast ping no answer. */
+    i0 = i1;
+    icmp_get_stats(&c0);
+    tx0 = dev->stats.tx_packets;
+
+    inject_ip(dev, me, 253, 0, "data", 4, 0, 0);
+    inject_ip(dev, bcast, IPPROTO_ICMP, 0, echo, sizeof(echo), 0, 0);
+    settle();
+    ipv4_get_stats(&i1);
+    icmp_get_stats(&c1);
+
+    check(i1.unknown_protocol == i0.unknown_protocol + 1 &&
+          c1.errors_sent == c0.errors_sent + 1 && c1.echo_requests == c0.echo_requests + 1 &&
+          c1.echo_replies_sent == c0.echo_replies_sent && dev->stats.tx_packets == tx0 + 1,
+          "ipv4: unknown protocol -> ICMP protocol unreachable, broadcast ping ignored");
+}
+
+static void test_ipv4_icmp(void)
+{
+    test_route();
+    test_ping_local();
+
+    netdev_t *eth0 = netdev_find("eth0");
+
+    if (!eth0)
+    {
+        kprintf("  skip  ipv4 over eth0 (no eth0)\n");
+        return;
+    }
+
+    test_ping_gateway(eth0);
+    test_ipv4_input(eth0);
+}
+
 int net_selftest(void)
 {
     failures = 0;
 
-    kprintf("network self test (N0, N1, N2)\n");
+    kprintf("network self test (N0~N3)\n");
 
     test_byteorder();
     test_checksum();
@@ -617,6 +797,7 @@ int net_selftest(void)
     test_loopback();
     test_eth0();
     test_eth_arp();
+    test_ipv4_icmp();
 
     if (failures)
         kprintf("%d test(s) FAILED\n", failures);

@@ -43,6 +43,11 @@ static const char *const messages[] =
     [ENAMETOOLONG] = "File name too long",
     [ENOSYS]       = "Function not implemented",
     [ENOTEMPTY]    = "Directory not empty",
+    [EMSGSIZE]     = "Message too long",
+    [ENETDOWN]     = "Network is down",
+    [ENETUNREACH]  = "Network is unreachable",
+    [ETIMEDOUT]    = "Connection timed out",
+    [EHOSTUNREACH] = "No route to host",
 };
 
 char *strerror(int code)

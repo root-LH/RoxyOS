@@ -52,8 +52,9 @@
 #define SYS_ISATTY    38  /* isatty(fd) -> 1, or -ENOTTY / -EBADF           */
 #define SYS_NETINFO   39  /* netinfo(index, &info) -> 0, -ENODEV past the end */
 #define SYS_ARPINFO   40  /* arpinfo(slot, &info) -> 1, 0 if free, -ENOENT past the end */
+#define SYS_NETCONFIG 41  /* netconfig(ifname, &config): address, up/down    */
 
-#define SYSCALL_COUNT 41
+#define SYSCALL_COUNT 42
 
 /*
  * Error codes (errno). Numbered as on Linux so ported code that prints
@@ -94,6 +95,11 @@
 #define ENAMETOOLONG    36  /* File name too long */
 #define ENOSYS          38  /* Function not implemented */
 #define ENOTEMPTY       39  /* Directory not empty */
+#define EMSGSIZE        90  /* Message too long */
+#define ENETDOWN       100  /* Network is down */
+#define ENETUNREACH    101  /* Network is unreachable */
+#define ETIMEDOUT      110  /* Connection timed out */
+#define EHOSTUNREACH   113  /* No route to host */
 
 /* Largest code; results in [-ERRNO_MAX, -1] are errors. */
 #define ERRNO_MAX     4095
@@ -237,6 +243,21 @@ struct netinfo
     unsigned int rx_packets, rx_bytes, rx_dropped, rx_errors;
     unsigned int tx_packets, tx_bytes, tx_dropped, tx_errors;
     unsigned char inet[4];          /* IPv4 address, 0.0.0.0 = none */
+    unsigned char netmask[4];
+    unsigned char gateway[4];
+};
+
+/* netconfig(): what to change on an interface (fields not in `set` are kept) */
+#define NETCONF_INET    0x01        /* address */
+#define NETCONF_NETMASK 0x02        /* must be contiguous ones */
+#define NETCONF_GATEWAY 0x04        /* 0.0.0.0 = none; else inside the subnet */
+#define NETCONF_UP      0x08
+#define NETCONF_DOWN    0x10
+
+struct netconfig
+{
+    unsigned int set;               /* NETCONF_* */
+    unsigned char inet[4];
     unsigned char netmask[4];
     unsigned char gateway[4];
 };

@@ -71,6 +71,25 @@ void netdev_set_ipv4(netdev_t *dev, uint32_t addr, uint32_t netmask, uint32_t ga
     arp_announce(dev);
 }
 
+void netdev_set_up(netdev_t *dev, int up)
+{
+    if (up)
+    {
+        if (dev->flags & NETDEV_UP)
+            return;
+
+        dev->flags |= NETDEV_UP;
+        arp_announce(dev);
+    }
+    else
+    {
+        dev->flags &= ~NETDEV_UP;
+        arp_flush(dev);
+    }
+
+    klog("[net] %s: %s\n", dev->name, up ? "up" : "down");
+}
+
 int netdev_transmit(netdev_t *dev, netbuf_t *nb)
 {
     uint32_t len = nb->len;

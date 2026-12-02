@@ -78,6 +78,9 @@ netdev_t *netdev_find(const char *name);
  */
 void netdev_set_ipv4(netdev_t *dev, uint32_t addr, uint32_t netmask, uint32_t gateway);
 
+/* Turns dev on (announcing its address) or off (dropping its ARP entries). Thread context. */
+void netdev_set_up(netdev_t *dev, int up);
+
 /*
  * Sends nb through dev (nb->data starts with the link header). Always
  * consumes nb. Returns 0, or -1 if the device is down, the frame is too

@@ -824,6 +824,60 @@ static int32_t sys_netinfo(registers_t *r)
     return to_caller(r->ecx, &info, sizeof(info));
 }
 
+static int netmask_ok(uint32_t mask)
+{
+    /* Ones then zeros: inverting gives 0...01...1, and adding one makes a power of two. */
+    uint32_t inv = ~mask;
+
+    return (inv & (inv + 1)) == 0;
+}
+
+static int32_t sys_netconfig(registers_t *r)
+{
+    char name[PATH_MAX];
+    int err = path_from_caller(name, r->ebx);
+
+    if (err)
+        return err;
+
+    netdev_t *dev = netdev_find(name);
+
+    if (!dev)
+        return -ENODEV;
+
+    struct netconfig cfg;
+
+    if (from_caller(&cfg, r->ecx, sizeof(cfg)) != 0)
+        return -EFAULT;
+
+    if ((cfg.set & NETCONF_UP) && (cfg.set & NETCONF_DOWN))
+        return -EINVAL;
+
+    uint32_t addr = (cfg.set & NETCONF_INET) ? get_be32(cfg.inet) : dev->ipv4_addr;
+    uint32_t mask = (cfg.set & NETCONF_NETMASK) ? get_be32(cfg.netmask) : dev->ipv4_netmask;
+    uint32_t gw = (cfg.set & NETCONF_GATEWAY) ? get_be32(cfg.gateway) : dev->ipv4_gateway;
+
+    if (cfg.set & (NETCONF_INET | NETCONF_NETMASK | NETCONF_GATEWAY))
+    {
+        if (!netmask_ok(mask) || (addr && !mask))
+            return -EINVAL;
+
+        /* The gateway must be reachable directly. */
+        if (gw && (!addr || (gw & mask) != (addr & mask) || gw == addr))
+            return -EINVAL;
+
+        if (addr != dev->ipv4_addr || mask != dev->ipv4_netmask || gw != dev->ipv4_gateway)
+            netdev_set_ipv4(dev, addr, mask, gw);
+    }
+
+    if (cfg.set & NETCONF_UP)
+        netdev_set_up(dev, 1);
+    else if (cfg.set & NETCONF_DOWN)
+        netdev_set_up(dev, 0);
+
+    return 0;
+}
+
 _Static_assert(ARP_STATE_INCOMPLETE == ARPINFO_INCOMPLETE &&
                ARP_STATE_REACHABLE == ARPINFO_REACHABLE,
                "ARP states must match the arpinfo ABI");
@@ -895,6 +949,7 @@ static const syscall_fn syscall_table[SYSCALL_COUNT] =
     [SYS_ISATTY]    = sys_isatty,
     [SYS_NETINFO]   = sys_netinfo,
     [SYS_ARPINFO]   = sys_arpinfo,
+    [SYS_NETCONFIG] = sys_netconfig,
 };
 
 void syscall_handler(registers_t *r)

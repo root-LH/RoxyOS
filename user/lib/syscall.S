@@ -86,3 +86,4 @@ SYSCALL(statfs,     35)     /* path, &info */
 SYSCALL(pciinfo,    36)     /* index, &info */
 SYSCALL(reboot,     37)     /* REBOOT_RESTART / REBOOT_POWEROFF */
 SYSCALL(sys_isatty, 38)     /* fd -> 1, or -1 (ENOTTY, EBADF) */
+SYSCALL(netinfo,    39)     /* index, &info */

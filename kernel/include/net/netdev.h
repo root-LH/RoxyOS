@@ -41,6 +41,8 @@ typedef struct netdev
     uint8_t mac[6];
     uint16_t mtu;               /* largest payload above the link header */
     uint16_t hard_header_len;   /* link header bytes (14 for Ethernet) */
+    uint32_t speed;             /* link speed in Mb/s, 0 = down / unknown */
+    char driver[16];
 
     /*
      * Sends one frame (link header included) and takes ownership of nb,

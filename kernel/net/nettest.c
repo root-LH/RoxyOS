@@ -5,8 +5,6 @@
 #include "../include/ktimer.h"
 #include "../include/memory.h"
 #include "../include/paging.h"
-#include "../include/mmio.h"
-#include "../include/pci.h"
 #include "../include/irq.h"
 #include "../include/pit.h"
 #include "../include/process.h"
@@ -307,59 +305,107 @@ static void test_irq(void)
           "irq counters: timer ticking, disk IRQ14 delivered through irq_register");
 }
 
-/* QEMU's default NIC, Intel 82540EM: read its registers through the MMIO window. */
-static void test_e1000_mmio(void)
+/* An ARP request "who has 10.0.2.2, tell 10.0.2.15" (QEMU user networking's gateway). */
+static netbuf_t *arp_request(const netdev_t *dev)
 {
-    const pci_device_t *dev = pci_find_device(0x8086, 0x100E);
+    static const uint8_t sender_ip[4] = { 10, 0, 2, 15 };
+    static const uint8_t target_ip[4] = { 10, 0, 2, 2 };
+
+    netbuf_t *nb = netbuf_alloc();
+
+    if (!nb)
+        return 0;
+
+    uint8_t *f = netbuf_put(nb, 42);
+
+    memset(f, 0xFF, 6);                 /* broadcast */
+    memcpy(f + 6, dev->mac, 6);
+    put_be16(f + 12, 0x0806);           /* ARP */
+    put_be16(f + 14, 1);                /* Ethernet */
+    put_be16(f + 16, 0x0800);           /* IPv4 */
+    f[18] = 6;
+    f[19] = 4;
+    put_be16(f + 20, 1);                /* request */
+    memcpy(f + 22, dev->mac, 6);
+    memcpy(f + 28, sender_ip, 4);
+    memset(f + 32, 0, 6);
+    memcpy(f + 38, target_ip, 4);
+
+    return nb;
+}
+
+#define ARP_BURST 150
+
+static void test_eth0(void)
+{
+    netdev_t *dev = netdev_find("eth0");
 
     if (!dev)
     {
-        kprintf("  skip  e1000 MMIO (no 8086:100e; run QEMU with -device e1000)\n");
+        kprintf("  skip  eth0 (no e1000; run QEMU with -device e1000)\n");
         return;
     }
 
-    pci_bar_t bar;
+    const uint8_t *m = dev->mac;
 
-    if (pci_bar(dev, 0, &bar) != 0 || bar.is_io)
+    kprintf("        eth0 %s, MAC %02x:%02x:%02x:%02x:%02x:%02x, %u Mb/s\n",
+            dev->driver, m[0], m[1], m[2], m[3], m[4], m[5], dev->speed);
+
+    check(dev->type == NETDEV_ETHERNET && (dev->flags & NETDEV_RUNNING) && dev->speed > 0 &&
+          !(m[0] & 1) && (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]),
+          "eth0: Ethernet, link up, unicast MAC");
+
+    /*
+     * The gateway answers every request, so this exercises transmit,
+     * the receive interrupt and both rings past their 64 descriptors.
+     */
+    netdev_stats_t before = dev->stats;
+    net_stats_t net_before;
+    net_get_stats(&net_before);
+
+    int sent = 0;
+
+    for (int i = 0; i < ARP_BURST; i++)
     {
-        check(0, "e1000 BAR0 is a memory BAR");
-        return;
+        netbuf_t *nb = arp_request(dev);
+
+        if (nb && netdev_transmit(dev, nb) == 0)
+            sent++;
+
+        if (i % 16 == 15)
+            process_sleep(1);
     }
 
-    pci_enable(dev, PCI_CMD_MEMORY | PCI_CMD_BUS_MASTER);
+    for (int wait = 0; wait < 300 && dev->stats.rx_packets - before.rx_packets < (uint32_t)sent;
+         wait++)
+        process_sleep(1);
 
-    volatile void *regs = ioremap(bar.base, bar.size);
+    process_sleep(5);
 
-    if (!regs)
-    {
-        check(0, "ioremap e1000 BAR0");
-        return;
-    }
+    net_stats_t net_after;
+    net_get_stats(&net_after);
 
-    uint32_t status = mmio_read32(regs, 0x0008);
-    uint32_t ral = mmio_read32(regs, 0x5400);
-    uint32_t rah = mmio_read32(regs, 0x5404);
+    uint32_t rx = dev->stats.rx_packets - before.rx_packets;
 
-    kprintf("        e1000 BAR0 %p (%u KB) -> %p, IRQ %u, STATUS %08x\n",
-            (void *)bar.base, bar.size / 1024, (void *)regs, dev->irq_line, status);
-    kprintf("        MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
-            ral & 0xFF, (ral >> 8) & 0xFF, (ral >> 16) & 0xFF, ral >> 24,
-            rah & 0xFF, (rah >> 8) & 0xFF);
+    kprintf("        sent %d ARP requests, received %u frames\n", sent, rx);
 
-    check((pci_command(dev) & (PCI_CMD_MEMORY | PCI_CMD_BUS_MASTER)) ==
-          (PCI_CMD_MEMORY | PCI_CMD_BUS_MASTER),
-          "e1000 memory space + bus master enabled");
+    check(sent == ARP_BURST && dev->stats.tx_packets - before.tx_packets == ARP_BURST &&
+          dev->stats.tx_errors == before.tx_errors,
+          "eth0: 150 frames transmitted (TX ring wraps)");
 
-    /* RAH bit 31 = address valid (loaded from the EEPROM at reset). */
-    check(bar.size >= 128 * 1024 && status != 0xFFFFFFFF && (rah & 0x80000000u) && ral != 0,
-          "e1000 registers readable through ioremap (STATUS, RAL0/RAH0)");
+    check(rx >= ARP_BURST && dev->stats.rx_errors == before.rx_errors &&
+          dev->stats.rx_dropped == before.rx_dropped,
+          "eth0: 150 ARP replies received by IRQ (RX ring wraps), no errors or drops");
+
+    check(net_after.processed - net_before.processed >= rx,
+          "eth0: received frames handed to netd");
 }
 
 int net_selftest(void)
 {
     failures = 0;
 
-    kprintf("network self test (N0)\n");
+    kprintf("network self test (N0, N1)\n");
 
     test_byteorder();
     test_checksum();
@@ -368,7 +414,7 @@ int net_selftest(void)
     test_ktimer();
     test_irq();
     test_loopback();
-    test_e1000_mmio();
+    test_eth0();
 
     if (failures)
         kprintf("%d test(s) FAILED\n", failures);

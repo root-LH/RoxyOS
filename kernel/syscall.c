@@ -17,6 +17,7 @@
 #include "include/acpi.h"
 #include "include/cpu.h"
 #include "include/devfs.h"
+#include "include/net/netdev.h"
 
 /* Largest transfer of one read/write call; callers loop for more. */
 #define IO_CHUNK 4096
@@ -777,6 +778,46 @@ static int32_t sys_isatty(registers_t *r)
     return file->type == FILE_INODE && devfs_is_tty(file->inode) ? 1 : -ENOTTY;
 }
 
+_Static_assert(NETDEV_LOOPBACK == NETIF_LOOPBACK && NETDEV_ETHERNET == NETIF_ETHERNET &&
+               NETDEV_UP == NETIF_UP && NETDEV_RUNNING == NETIF_RUNNING,
+               "netdev constants must match the netinfo ABI");
+
+static int32_t sys_netinfo(registers_t *r)
+{
+    netdev_t *d = netdev_get((int)r->ebx);
+
+    if (!d)
+        return -ENODEV;
+
+    struct netinfo info;
+
+    memset(&info, 0, sizeof(info));
+
+    copy_name(info.name, d->name, sizeof(info.name));
+    copy_name(info.driver, d->driver, sizeof(info.driver));
+
+    /* Snapshot: the counters move under the IRQ handler. */
+    uint32_t flags = irq_save();
+
+    info.type = d->type;
+    info.flags = d->flags;
+    memcpy(info.mac, d->mac, sizeof(info.mac));
+    info.mtu = d->mtu;
+    info.speed = d->speed;
+    info.rx_packets = d->stats.rx_packets;
+    info.rx_bytes = d->stats.rx_bytes;
+    info.rx_dropped = d->stats.rx_dropped;
+    info.rx_errors = d->stats.rx_errors;
+    info.tx_packets = d->stats.tx_packets;
+    info.tx_bytes = d->stats.tx_bytes;
+    info.tx_dropped = d->stats.tx_dropped;
+    info.tx_errors = d->stats.tx_errors;
+
+    irq_restore(flags);
+
+    return to_caller(r->ecx, &info, sizeof(info));
+}
+
 static const syscall_fn syscall_table[SYSCALL_COUNT] =
 {
     [SYS_WRITE]   = sys_write,
@@ -818,6 +859,7 @@ static const syscall_fn syscall_table[SYSCALL_COUNT] =
     [SYS_PCIINFO]   = sys_pciinfo,
     [SYS_REBOOT]    = sys_reboot,
     [SYS_ISATTY]    = sys_isatty,
+    [SYS_NETINFO]   = sys_netinfo,
 };
 
 void syscall_handler(registers_t *r)

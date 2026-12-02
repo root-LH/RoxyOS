@@ -17,6 +17,7 @@ static netdev_t loopback =
     .flags = NETDEV_UP | NETDEV_RUNNING,
     .mtu = 1500,
     .hard_header_len = 0,
+    .driver = "loopback",
     .transmit = loopback_transmit,
 };
 

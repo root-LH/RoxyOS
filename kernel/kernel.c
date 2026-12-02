@@ -24,6 +24,7 @@
 #include "include/pci.h"
 #include "include/acpi.h"
 #include "include/net/net.h"
+#include "include/e1000.h"
 
 extern uint8_t stack_top;
 
@@ -71,6 +72,7 @@ void kernel_main(void)
 
     /* Network: loopback + the netd thread (needs the scheduler) */
     net_init();
+    e1000_init();
 
     klog("[boot] init done, starting scheduler\n");
 

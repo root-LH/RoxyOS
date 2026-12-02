@@ -793,6 +793,11 @@ static void cmd_net(int argc, char **argv)
         else if (d->type == NETDEV_LOOPBACK)
             kprintf(" loopback");
 
+        if (d->speed)
+            kprintf(" %u Mb/s", d->speed);
+
+        kprintf(" (%s)", d->driver);
+
         kprintf("\n    RX %u packets %u bytes, %u dropped, %u errors\n",
                 s->rx_packets, s->rx_bytes, s->rx_dropped, s->rx_errors);
         kprintf("    TX %u packets %u bytes, %u dropped, %u errors\n",

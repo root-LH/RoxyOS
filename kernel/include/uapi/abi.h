@@ -50,8 +50,9 @@
 #define SYS_PCIINFO   36  /* pciinfo(index, &info) -> 0, -1 past the end    */
 #define SYS_REBOOT    37  /* reboot(REBOOT_*), returns only on failure      */
 #define SYS_ISATTY    38  /* isatty(fd) -> 1, or -ENOTTY / -EBADF           */
+#define SYS_NETINFO   39  /* netinfo(index, &info) -> 0, -ENODEV past the end */
 
-#define SYSCALL_COUNT 39
+#define SYSCALL_COUNT 40
 
 /*
  * Error codes (errno). Numbered as on Linux so ported code that prints
@@ -215,6 +216,25 @@ struct pciinfo
     unsigned int bar[6];
     char class_name[32];
     char vendor_name[24];       /* "" if unknown */
+};
+
+/* netinfo(): one network interface */
+#define NETIF_LOOPBACK 1            /* type */
+#define NETIF_ETHERNET 2
+#define NETIF_UP       0x1          /* flags: administratively on */
+#define NETIF_RUNNING  0x2          /*        link is up */
+
+struct netinfo
+{
+    char name[8];                   /* "lo", "eth0" */
+    char driver[16];                /* "loopback", "e1000" */
+    unsigned int type;
+    unsigned int flags;
+    unsigned char mac[6];
+    unsigned short mtu;
+    unsigned int speed;             /* Mb/s, 0 = down / unknown */
+    unsigned int rx_packets, rx_bytes, rx_dropped, rx_errors;
+    unsigned int tx_packets, tx_bytes, tx_dropped, tx_errors;
 };
 
 /*

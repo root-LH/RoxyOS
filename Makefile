@@ -226,9 +226,14 @@ $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin \
 
 # ---- Run / debug ----
 
+# QEMU 디버그 로그(build/qemu.log). 기본은 cpu_reset만: 트리플 폴트로 리셋될 때만 기록돼 비용 없음.
+# 인터럽트까지 보려면 make run QEMU_LOG=int,cpu_reset — 인터럽트(타이머 1000Hz, 시스템 콜)마다
+# 레지스터를 기록하므로 매우 느림 (WSL에서 /mnt/d에 쓰면 75배쯤)
+QEMU_LOG ?= cpu_reset
+
 run: all
 	$(QEMU) $(QEMU_FLAGS) \
-	-d int,cpu_reset \
+	-d $(QEMU_LOG) \
 	-D $(BUILD)/qemu.log
 
 # QEMU가 첫 명령에서 멈추고 :$(GDB_PORT)에서 gdb를 기다림. 다른 터미널에서 `make gdb`

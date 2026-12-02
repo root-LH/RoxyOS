@@ -11,5 +11,6 @@ int mkdir(const char *path);
 #define S_ISDIR(m) ((m) == S_IFDIR)
 #define S_ISCHR(m) ((m) == S_IFCHR)
 #define S_ISFIFO(m) ((m) == S_IFIFO)
+#define S_ISSOCK(m) ((m) == S_IFSOCK)
 
 #endif

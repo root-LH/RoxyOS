@@ -20,6 +20,7 @@
 #include "include/net/netdev.h"
 #include "include/net/arp.h"
 #include "include/net/byteorder.h"
+#include "include/net/socket.h"
 
 /* Largest transfer of one read/write call; callers loop for more. */
 #define IO_CHUNK 4096
@@ -878,6 +879,246 @@ static int32_t sys_netconfig(registers_t *r)
     return 0;
 }
 
+/* ---- Sockets: socketcall(op, args) ---- */
+
+/* Largest buffer one sendto/recvfrom moves (a UDP datagram is at most 1472 bytes anyway). */
+#define SOCK_IO_MAX 65536
+
+static int socket_of(int fd, socket_t **out)
+{
+    file_t *file = fd_get(process_current(), fd);
+
+    if (!file)
+        return -EBADF;
+
+    if (file->type != FILE_SOCKET)
+        return -ENOTSOCK;
+
+    *out = file->socket;
+    return 0;
+}
+
+static int sockaddr_from_caller(uint32_t src, uint32_t len, uint32_t *addr, uint16_t *port)
+{
+    struct sockaddr_in sin;
+
+    if (len < sizeof(sin))
+        return -EINVAL;
+
+    if (from_caller(&sin, src, sizeof(sin)) != 0)
+        return -EFAULT;
+
+    if (sin.sin_family != AF_INET)
+        return -EAFNOSUPPORT;
+
+    *addr = ntohl(sin.sin_addr.s_addr);
+    *port = ntohs(sin.sin_port);
+    return 0;
+}
+
+/* Writes addr:port to dst (at most *len_ptr bytes) and stores the full size in *len_ptr. */
+static int sockaddr_to_caller(uint32_t dst, uint32_t len_ptr, uint32_t addr, uint16_t port)
+{
+    struct sockaddr_in sin;
+    uint32_t len;
+
+    if (from_caller(&len, len_ptr, sizeof(len)) != 0)
+        return -EFAULT;
+
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(port);
+    sin.sin_addr.s_addr = htonl(addr);
+
+    if (to_caller(dst, &sin, len < sizeof(sin) ? len : sizeof(sin)) != 0)
+        return -EFAULT;
+
+    len = sizeof(sin);
+
+    return to_caller(len_ptr, &len, sizeof(len)) != 0 ? -EFAULT : 0;
+}
+
+static int32_t sock_new(uint32_t *a)
+{
+    socket_t *so;
+    file_t *file;
+    int err = sock_create((int)a[0], (int)a[1], (int)a[2], &so);
+
+    if (err)
+        return err;
+
+    err = file_socket(so, &file);
+
+    if (err)
+    {
+        sock_close(so);
+        return err;
+    }
+
+    int fd = fd_install(process_current(), file);
+
+    if (fd < 0)
+        file_close(file);
+
+    return fd;
+}
+
+static int32_t sock_send_call(socket_t *so, uint32_t *a)
+{
+    uint32_t len = a[2];
+    uint32_t addr;
+    uint16_t port;
+
+    if (len > SOCK_IO_MAX)
+        return -EMSGSIZE;
+
+    if (a[4])
+    {
+        int err = sockaddr_from_caller(a[4], a[5], &addr, &port);
+
+        if (err)
+            return err;
+    }
+
+    char *buf = kmalloc(len ? len : 1);
+
+    if (!buf)
+        return -ENOMEM;
+
+    int32_t r = from_caller(buf, a[1], len) != 0 ? -EFAULT
+              : sock_sendto(so, buf, len, (int)a[3], a[4] ? &addr : 0, a[4] ? &port : 0);
+
+    kfree(buf);
+    return r;
+}
+
+static int32_t sock_recv_call(socket_t *so, uint32_t *a)
+{
+    uint32_t len = a[2] < SOCK_IO_MAX ? a[2] : SOCK_IO_MAX;
+    process_t *proc = process_current();
+
+    /* Fail before taking a datagram if it could not be stored. */
+    if (is_user(proc) && len && !vmm_user_range_ok(proc->page_directory, a[1], len, 1))
+        return -EFAULT;
+
+    char *buf = kmalloc(len ? len : 1);
+
+    if (!buf)
+        return -ENOMEM;
+
+    uint32_t addr;
+    uint16_t port;
+    int32_t n = sock_recvfrom(so, buf, len, (int)a[3], &addr, &port);
+
+    if (n > 0 && to_caller(a[1], buf, (uint32_t)n) != 0)
+        n = -EFAULT;
+
+    kfree(buf);
+
+    if (n >= 0 && a[4])
+    {
+        int err = sockaddr_to_caller(a[4], a[5], addr, port);
+
+        if (err)
+            return err;
+    }
+
+    return n;
+}
+
+static int32_t sys_socketcall(registers_t *r)
+{
+    /* Argument words each call takes. */
+    static const uint8_t nargs[] =
+    {
+        [SOCKOP_SOCKET] = 3, [SOCKOP_BIND] = 3, [SOCKOP_CONNECT] = 3,
+        [SOCKOP_GETSOCKNAME] = 3, [SOCKOP_GETPEERNAME] = 3,
+        [SOCKOP_SENDTO] = 6, [SOCKOP_RECVFROM] = 6,
+        [SOCKOP_SETSOCKOPT] = 5, [SOCKOP_GETSOCKOPT] = 5,
+    };
+
+    uint32_t op = r->ebx;
+    uint32_t a[6];
+
+    if (op >= sizeof(nargs) || nargs[op] == 0)
+        return -EINVAL;
+
+    if (from_caller(a, r->ecx, nargs[op] * sizeof(uint32_t)) != 0)
+        return -EFAULT;
+
+    if (op == SOCKOP_SOCKET)
+        return sock_new(a);
+
+    socket_t *so;
+    int err = socket_of((int)a[0], &so);
+
+    if (err)
+        return err;
+
+    uint32_t addr;
+    uint16_t port;
+
+    switch (op)
+    {
+        case SOCKOP_BIND:
+        case SOCKOP_CONNECT:
+            err = sockaddr_from_caller(a[1], a[2], &addr, &port);
+
+            if (err)
+                return err;
+
+            return op == SOCKOP_BIND ? sock_bind(so, addr, port) : sock_connect(so, addr, port);
+
+        case SOCKOP_GETSOCKNAME:
+        case SOCKOP_GETPEERNAME:
+            err = sock_getname(so, op == SOCKOP_GETPEERNAME, &addr, &port);
+            return err ? err : sockaddr_to_caller(a[1], a[2], addr, port);
+
+        case SOCKOP_SENDTO:
+            return sock_send_call(so, a);
+
+        case SOCKOP_RECVFROM:
+            return sock_recv_call(so, a);
+
+        case SOCKOP_SETSOCKOPT:
+        {
+            uint8_t value[16];
+
+            if (a[4] > sizeof(value))
+                return -EINVAL;
+
+            if (from_caller(value, a[3], a[4]) != 0)
+                return -EFAULT;
+
+            return sock_setsockopt(so, (int)a[1], (int)a[2], value, a[4]);
+        }
+
+        case SOCKOP_GETSOCKOPT:
+        {
+            uint8_t value[16];
+            uint32_t len;
+
+            if (from_caller(&len, a[4], sizeof(len)) != 0)
+                return -EFAULT;
+
+            if (len > sizeof(value))
+                len = sizeof(value);
+
+            err = sock_getsockopt(so, (int)a[1], (int)a[2], value, &len);
+
+            if (err)
+                return err;
+
+            if (to_caller(a[3], value, len) != 0 || to_caller(a[4], &len, sizeof(len)) != 0)
+                return -EFAULT;
+
+            return 0;
+        }
+    }
+
+    return -EINVAL;
+}
+
 _Static_assert(ARP_STATE_INCOMPLETE == ARPINFO_INCOMPLETE &&
                ARP_STATE_REACHABLE == ARPINFO_REACHABLE,
                "ARP states must match the arpinfo ABI");
@@ -950,6 +1191,7 @@ static const syscall_fn syscall_table[SYSCALL_COUNT] =
     [SYS_NETINFO]   = sys_netinfo,
     [SYS_ARPINFO]   = sys_arpinfo,
     [SYS_NETCONFIG] = sys_netconfig,
+    [SYS_SOCKETCALL] = sys_socketcall,
 };
 
 void syscall_handler(registers_t *r)

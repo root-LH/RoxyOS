@@ -52,6 +52,9 @@ typedef struct
 int icmp_ping(uint32_t dst, uint16_t seq, uint32_t size, uint32_t timeout_ticks,
               icmp_ping_result_t *res);
 
+/* Copies an arriving ICMP datagram to every matching raw ICMP socket (kernel/net/raw.c). */
+void raw_icmp_deliver(const ipv4_meta_t *ip, const netbuf_t *nb);
+
 typedef struct
 {
     uint32_t received;

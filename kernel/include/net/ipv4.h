@@ -3,6 +3,7 @@
 
 #include "../types.h"
 #include "netdev.h"
+#include "../uapi/abi.h"
 
 /*
  * IPv4 (RFC 791), host only: no forwarding, no fragmentation (frames
@@ -13,9 +14,7 @@
 #define IPV4_HLEN         20        /* header without options */
 #define IPV4_DEFAULT_TTL  64
 
-#define IPPROTO_ICMP      1
-#define IPPROTO_TCP       6
-#define IPPROTO_UDP       17
+/* IPPROTO_ICMP / IPPROTO_TCP / IPPROTO_UDP come from the ABI (sockets use them too). */
 
 #define IPV4_BROADCAST    0xFFFFFFFFu
 #define IPV4_LOOPBACK_NET IPV4(127, 0, 0, 0)
@@ -61,6 +60,12 @@ int ipv4_output(uint32_t src, uint32_t dst, uint8_t protocol, uint8_t ttl, netbu
 
 /* Is addr one of our interface addresses (or 127/8)? */
 int ipv4_is_local(uint32_t addr);
+
+/* 255.255.255.255, or the broadcast address of one of our subnets? */
+int ipv4_is_broadcast(uint32_t addr);
+
+/* The source address a datagram to dst gets (0 if there is no route). */
+uint32_t ipv4_source_for(uint32_t dst);
 
 typedef struct
 {

@@ -5,7 +5,10 @@
 #include "abi.h"    /* STDIN_FILENO, SEEK_*, ... (kernel/include/uapi) */
 
 typedef int pid_t;
+#ifndef _SSIZE_T_DEFINED
+#define _SSIZE_T_DEFINED
 typedef int ssize_t;
+#endif
 typedef int off_t;
 
 /* System calls (user/lib/syscall.S). -1 means failure. */

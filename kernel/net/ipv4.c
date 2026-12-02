@@ -110,6 +110,34 @@ int ipv4_is_local(uint32_t addr)
     return 0;
 }
 
+int ipv4_is_broadcast(uint32_t addr)
+{
+    if (addr == IPV4_BROADCAST)
+        return 1;
+
+    for (int i = 0; i < netdev_count(); i++)
+    {
+        netdev_t *d = netdev_get(i);
+
+        if (d->ipv4_addr && d->ipv4_netmask && d->ipv4_netmask != 0xFFFFFFFF &&
+            addr == (d->ipv4_addr | ~d->ipv4_netmask))
+            return 1;
+    }
+
+    return 0;
+}
+
+uint32_t ipv4_source_for(uint32_t dst)
+{
+    netdev_t *dev;
+    uint32_t hop;
+
+    if (ipv4_route(dst, &dev, &hop) != 0)
+        return 0;
+
+    return ipv4_is_local(dst) ? dst : dev->ipv4_addr;
+}
+
 static netdev_t *loopback_dev(void)
 {
     for (int i = 0; i < netdev_count(); i++)

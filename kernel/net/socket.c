@@ -1,0 +1,368 @@
+#include "../include/net/socket.h"
+#include "../include/net/ipv4.h"
+#include "../include/uapi/abi.h"
+#include "../include/memory.h"
+#include "../include/string.h"
+#include "../include/cpu.h"
+#include "../include/pit.h"
+
+extern const sock_proto_t udp_proto;
+extern const sock_proto_t raw_icmp_proto;
+
+int sock_create(int domain, int type, int protocol, socket_t **out)
+{
+    const sock_proto_t *proto;
+
+    if (domain != AF_INET)
+        return -EAFNOSUPPORT;
+
+    switch (type)
+    {
+        case SOCK_DGRAM:
+            if (protocol != 0 && protocol != IPPROTO_UDP)
+                return -EPROTONOSUPPORT;
+
+            protocol = IPPROTO_UDP;
+            proto = &udp_proto;
+            break;
+
+        case SOCK_RAW:
+            if (protocol != IPPROTO_ICMP)
+                return -EPROTONOSUPPORT;
+
+            proto = &raw_icmp_proto;
+            break;
+
+        case SOCK_STREAM:
+            return -EPROTONOSUPPORT;    /* TCP: ROADMAP N6 */
+
+        default:
+            return -EINVAL;
+    }
+
+    socket_t *so = kmalloc(sizeof(socket_t));
+
+    if (!so)
+        return -ENOMEM;
+
+    memset(so, 0, sizeof(*so));
+    so->type = type;
+    so->protocol = protocol;
+    so->proto = proto;
+
+    if (proto->attach)
+        proto->attach(so);
+
+    *out = so;
+    return 0;
+}
+
+void sock_close(socket_t *so)
+{
+    so->proto->close(so);
+
+    uint32_t flags = irq_save();
+    netbuf_queue_purge(&so->rx);
+    so->rx_bytes = 0;
+    irq_restore(flags);
+
+    kfree(so);
+}
+
+int sock_bind(socket_t *so, uint32_t addr, uint16_t port)
+{
+    if (addr && !ipv4_is_local(addr))
+        return -EADDRNOTAVAIL;
+
+    return so->proto->bind(so, addr, port);
+}
+
+int sock_connect(socket_t *so, uint32_t addr, uint16_t port)
+{
+    return so->proto->connect(so, addr, port);
+}
+
+int sock_sendto(socket_t *so, const void *buf, uint32_t len, int flags,
+                const uint32_t *to_addr, const uint16_t *to_port)
+{
+    (void)flags;                        /* sends never block */
+
+    uint32_t addr;
+    uint16_t port;
+
+    if (to_addr)
+    {
+        addr = *to_addr;
+        port = *to_port;
+    }
+    else if (so->connected)
+    {
+        addr = so->remote_addr;
+        port = so->remote_port;
+    }
+    else
+    {
+        return -EDESTADDRREQ;
+    }
+
+    if (ipv4_is_broadcast(addr) && !so->broadcast)
+        return -EACCES;
+
+    if (len > NETBUF_SIZE - NETBUF_HEADROOM)
+        return -EMSGSIZE;
+
+    netbuf_t *nb = netbuf_alloc();
+
+    if (!nb)
+        return -ENOMEM;
+
+    memcpy(netbuf_put(nb, len), buf, len);
+
+    int err = so->proto->send(so, nb, addr, port);
+
+    return err < 0 ? err : (int)len;
+}
+
+int sock_recvfrom(socket_t *so, void *buf, uint32_t len, int flags,
+                  uint32_t *from_addr, uint16_t *from_port)
+{
+    uint32_t irq = irq_save();
+    uint32_t deadline = pit_get_ticks() + so->rcv_timeout;
+
+    while (!so->rx.head)
+    {
+        if (so->error)
+        {
+            int err = so->error;
+
+            so->error = 0;
+            irq_restore(irq);
+            return err;
+        }
+
+        if (flags & MSG_DONTWAIT)
+        {
+            irq_restore(irq);
+            return -EAGAIN;
+        }
+
+        int r;
+
+        if (so->rcv_timeout)
+        {
+            int32_t left = (int32_t)(deadline - pit_get_ticks());
+
+            if (left <= 0)
+            {
+                irq_restore(irq);
+                return -EAGAIN;
+            }
+
+            r = wait_queue_sleep_timeout(&so->readable, 1, (uint32_t)left);
+        }
+        else
+        {
+            r = wait_queue_sleep(&so->readable, 1);
+        }
+
+        if (r < 0)
+        {
+            irq_restore(irq);
+            return -EINTR;
+        }
+    }
+
+    /* Copied with interrupts off: another reader of a shared socket cannot take it meanwhile. */
+    netbuf_t *nb = so->rx.head;
+    uint32_t n = nb->len < len ? nb->len : len;
+
+    memcpy(buf, nb->data, n);
+
+    if (from_addr)
+        *from_addr = nb->addr;
+
+    if (from_port)
+        *from_port = nb->port;
+
+    if (!(flags & MSG_PEEK))
+    {
+        netbuf_dequeue(&so->rx);
+        so->rx_bytes -= nb->len;
+    }
+
+    irq_restore(irq);
+
+    if (!(flags & MSG_PEEK))
+        netbuf_free(nb);
+
+    return (int)n;
+}
+
+int sock_getname(socket_t *so, int peer, uint32_t *addr, uint16_t *port)
+{
+    if (peer)
+    {
+        if (!so->connected)
+            return -ENOTCONN;
+
+        *addr = so->remote_addr;
+        *port = so->remote_port;
+        return 0;
+    }
+
+    *addr = so->local_addr;
+    *port = so->local_port;
+    return 0;
+}
+
+int sock_queue_rx(socket_t *so, netbuf_t *nb)
+{
+    uint32_t flags = irq_save();
+
+    if (so->rx_bytes + nb->len > SOCK_RCVBUF)
+    {
+        irq_restore(flags);
+        netbuf_free(nb);
+        return -1;
+    }
+
+    netbuf_enqueue(&so->rx, nb);
+    so->rx_bytes += nb->len;
+    wait_queue_wake_all(&so->readable);
+
+    irq_restore(flags);
+    return 0;
+}
+
+void sock_set_error(socket_t *so, int err)
+{
+    uint32_t flags = irq_save();
+
+    so->error = err;
+    wait_queue_wake_all(&so->readable);
+
+    irq_restore(flags);
+}
+
+uint32_t sock_pending(socket_t *so)
+{
+    return so->rx_bytes;
+}
+
+/* struct timeval as two 32-bit words. */
+static uint32_t timeval_to_ticks(const int32_t tv[2])
+{
+    if (tv[0] < 0 || tv[1] < 0)
+        return 0;
+
+    uint32_t us_per_tick = 1000000 / PIT_HZ;
+
+    /* Round up, so a short nonzero timeout does not become "forever". */
+    return (uint32_t)tv[0] * PIT_HZ + ((uint32_t)tv[1] + us_per_tick - 1) / us_per_tick;
+}
+
+int sock_setsockopt(socket_t *so, int level, int name, const void *value, uint32_t len)
+{
+    int32_t v = 0;
+
+    if (len >= sizeof(int32_t))
+        memcpy(&v, value, sizeof(v));
+
+    if (level == SOL_SOCKET)
+    {
+        switch (name)
+        {
+            case SO_BROADCAST:
+                if (len < sizeof(int32_t))
+                    return -EINVAL;
+
+                so->broadcast = v != 0;
+                return 0;
+
+            case SO_RCVTIMEO:
+            case SO_SNDTIMEO:
+            {
+                int32_t tv[2];
+
+                if (len < sizeof(tv))
+                    return -EINVAL;
+
+                memcpy(tv, value, sizeof(tv));
+
+                if (name == SO_RCVTIMEO)
+                    so->rcv_timeout = timeval_to_ticks(tv);
+
+                return 0;
+            }
+
+            default:
+                return -ENOPROTOOPT;
+        }
+    }
+
+    if (level == IPPROTO_IP && name == IP_TTL)
+    {
+        if (len < sizeof(int32_t) || v < 1 || v > 255)
+            return -EINVAL;
+
+        so->ttl = (uint8_t)v;
+        return 0;
+    }
+
+    return -ENOPROTOOPT;
+}
+
+int sock_getsockopt(socket_t *so, int level, int name, void *value, uint32_t *len)
+{
+    int32_t v;
+
+    if (level == SOL_SOCKET && (name == SO_RCVTIMEO || name == SO_SNDTIMEO))
+    {
+        uint32_t ticks = name == SO_RCVTIMEO ? so->rcv_timeout : 0;
+        int32_t tv[2] = { (int32_t)(ticks / PIT_HZ), (int32_t)(ticks % PIT_HZ) * (1000000 / PIT_HZ) };
+
+        if (*len < sizeof(tv))
+            return -EINVAL;
+
+        memcpy(value, tv, sizeof(tv));
+        *len = sizeof(tv);
+        return 0;
+    }
+
+    if (level == SOL_SOCKET)
+    {
+        switch (name)
+        {
+            case SO_TYPE:      v = so->type; break;
+            case SO_BROADCAST: v = so->broadcast; break;
+            case SO_RCVBUF:    v = SOCK_RCVBUF; break;
+
+            case SO_ERROR:
+            {
+                uint32_t flags = irq_save();
+                v = -so->error;
+                so->error = 0;
+                irq_restore(flags);
+                break;
+            }
+
+            default:
+                return -ENOPROTOOPT;
+        }
+    }
+    else if (level == IPPROTO_IP && name == IP_TTL)
+    {
+        v = so->ttl ? so->ttl : IPV4_DEFAULT_TTL;
+    }
+    else
+    {
+        return -ENOPROTOOPT;
+    }
+
+    if (*len < sizeof(v))
+        return -EINVAL;
+
+    memcpy(value, &v, sizeof(v));
+    *len = sizeof(v);
+    return 0;
+}

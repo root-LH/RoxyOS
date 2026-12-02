@@ -22,6 +22,8 @@ typedef struct netbuf
     struct netbuf *next;        /* queue link */
     struct netdev *dev;         /* received on / to send through */
     uint16_t protocol;          /* EtherType of the payload (host order) */
+    uint16_t port;              /* sockets: sender of a queued datagram (host order) */
+    uint32_t addr;
     uint8_t *data;
     uint32_t len;
     uint8_t buf[NETBUF_SIZE];

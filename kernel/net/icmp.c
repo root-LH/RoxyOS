@@ -1,6 +1,7 @@
 #include "../include/net/icmp.h"
 #include "../include/net/byteorder.h"
 #include "../include/net/checksum.h"
+#include "../include/net/udp.h"
 #include "../include/uapi/abi.h"
 #include "../include/wait.h"
 #include "../include/cpu.h"
@@ -258,6 +259,9 @@ static void error_received(netbuf_t *nb, const ipv4_meta_t *ip)
          (ip->src >> 8) & 0xFF, ip->src & 0xFF, dst >> 24, (dst >> 16) & 0xFF,
          (dst >> 8) & 0xFF, dst & 0xFF, inner[9]);
 
+    if (inner[9] == IPPROTO_UDP)
+        udp_icmp_error(inner, quoted, m[0], m[1]);
+
     /* About our ping? */
     if (ping.active && !ping.done && inner[9] == IPPROTO_ICMP &&
         quoted[0] == ICMP_ECHO_REQUEST && get_be16(quoted + 4) == PING_ID &&
@@ -277,6 +281,9 @@ static void icmp_input(netdev_t *dev, netbuf_t *nb, const ipv4_meta_t *ip)
         netbuf_free(nb);
         return;
     }
+
+    /* Raw ICMP sockets (ping) see everything, before it is answered or freed. */
+    raw_icmp_deliver(ip, nb);
 
     switch (nb->data[0])
     {

@@ -9,6 +9,7 @@
 #include "../include/net/arp.h"
 #include "../include/net/ipv4.h"
 #include "../include/net/icmp.h"
+#include "../include/net/udp.h"
 
 netdev_t *loopback_init(void);
 
@@ -206,6 +207,7 @@ void net_init(void)
     arp_init();
     ipv4_init();
     icmp_init();
+    udp_init();
 
     process_t *netd = process_create_kernel(netd_task);
 

@@ -7,6 +7,7 @@
 #include "pipe.h"
 
 struct process;
+struct socket;
 
 /* Open files shared by all processes (fork shares them, like dup). */
 #define MAX_OPEN_FILES 64
@@ -16,6 +17,7 @@ typedef enum
     FILE_NONE = 0,
     FILE_INODE,     /* a file, directory or device found through the VFS */
     FILE_PIPE,      /* one end of a pipe: O_RDONLY reads, O_WRONLY writes */
+    FILE_SOCKET,    /* a socket (kernel/net/socket.c), freed with the file */
 } file_type_t;
 
 /*
@@ -30,6 +32,7 @@ typedef struct file
     uint32_t offset;    /* bytes; for directories the readdir position */
     inode_t *inode;     /* FILE_INODE */
     pipe_t *pipe;       /* FILE_PIPE */
+    struct socket *socket;  /* FILE_SOCKET */
 } file_t;
 
 void file_init(void);
@@ -42,6 +45,9 @@ int file_open_err(const char *path, int flags, file_t **out);
 
 /* A new pipe: *read_end and *write_end. Returns 0, or -ENOMEM / -ENFILE. */
 int file_pipe(file_t **read_end, file_t **write_end);
+
+/* A file for socket so (which it then owns). Returns 0, or -ENFILE. */
+int file_socket(struct socket *so, file_t **out);
 
 file_t *file_dup(file_t *file);
 

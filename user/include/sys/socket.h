@@ -1,0 +1,38 @@
+#ifndef _SYS_SOCKET_H
+#define _SYS_SOCKET_H
+
+#include <stddef.h>
+#include "abi.h"    /* AF_INET, SOCK_*, SOL_SOCKET, SO_*, MSG_*, struct sockaddr */
+
+/*
+ * BSD sockets, IPv4: SOCK_DGRAM (UDP) and SOCK_RAW with IPPROTO_ICMP.
+ * A socket is a file descriptor: read/write/close/dup work on it.
+ * All calls return -1 and set errno on failure.
+ */
+
+#ifndef _SSIZE_T_DEFINED
+#define _SSIZE_T_DEFINED
+typedef int ssize_t;
+#endif
+
+typedef unsigned int socklen_t;
+typedef unsigned short sa_family_t;
+
+int socket(int domain, int type, int protocol);
+int bind(int fd, const struct sockaddr *addr, socklen_t len);
+int connect(int fd, const struct sockaddr *addr, socklen_t len);
+
+ssize_t sendto(int fd, const void *buf, size_t len, int flags,
+               const struct sockaddr *to, socklen_t tolen);
+ssize_t recvfrom(int fd, void *buf, size_t len, int flags,
+                 struct sockaddr *from, socklen_t *fromlen);
+ssize_t send(int fd, const void *buf, size_t len, int flags);
+ssize_t recv(int fd, void *buf, size_t len, int flags);
+
+int getsockname(int fd, struct sockaddr *addr, socklen_t *len);
+int getpeername(int fd, struct sockaddr *addr, socklen_t *len);
+
+int setsockopt(int fd, int level, int name, const void *value, socklen_t len);
+int getsockopt(int fd, int level, int name, void *value, socklen_t *len);
+
+#endif

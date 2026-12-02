@@ -53,8 +53,9 @@
 #define SYS_NETINFO   39  /* netinfo(index, &info) -> 0, -ENODEV past the end */
 #define SYS_ARPINFO   40  /* arpinfo(slot, &info) -> 1, 0 if free, -ENOENT past the end */
 #define SYS_NETCONFIG 41  /* netconfig(ifname, &config): address, up/down    */
+#define SYS_SOCKETCALL 42 /* socketcall(SOCKOP_*, args[]): the socket calls  */
 
-#define SYSCALL_COUNT 42
+#define SYSCALL_COUNT 43
 
 /*
  * Error codes (errno). Numbered as on Linux so ported code that prints
@@ -95,10 +96,22 @@
 #define ENAMETOOLONG    36  /* File name too long */
 #define ENOSYS          38  /* Function not implemented */
 #define ENOTEMPTY       39  /* Directory not empty */
+#define ENOTSOCK        88  /* Socket operation on non-socket */
+#define EDESTADDRREQ    89  /* Destination address required */
 #define EMSGSIZE        90  /* Message too long */
+#define EPROTOTYPE      91  /* Protocol wrong type for socket */
+#define ENOPROTOOPT     92  /* Protocol not available */
+#define EPROTONOSUPPORT 93  /* Protocol not supported */
+#define EOPNOTSUPP      95  /* Operation not supported */
+#define EAFNOSUPPORT    97  /* Address family not supported by protocol */
+#define EADDRINUSE      98  /* Address already in use */
+#define EADDRNOTAVAIL   99  /* Cannot assign requested address */
 #define ENETDOWN       100  /* Network is down */
 #define ENETUNREACH    101  /* Network is unreachable */
+#define EISCONN        106  /* Transport endpoint is already connected */
+#define ENOTCONN       107  /* Transport endpoint is not connected */
 #define ETIMEDOUT      110  /* Connection timed out */
+#define ECONNREFUSED   111  /* Connection refused */
 #define EHOSTUNREACH   113  /* No route to host */
 
 /* Largest code; results in [-ERRNO_MAX, -1] are errors. */
@@ -131,6 +144,7 @@
 #define S_IFCHR 2   /* character device (/dev/tty, /dev/null, ...) */
 #define S_IFDIR 3   /* directory */
 #define S_IFIFO 4   /* pipe */
+#define S_IFSOCK 5  /* socket */
 
 /* Times are seconds since 1970-01-01 of the RTC's (local) clock. */
 struct stat
@@ -260,6 +274,71 @@ struct netconfig
     unsigned char inet[4];
     unsigned char netmask[4];
     unsigned char gateway[4];
+};
+
+/*
+ * Sockets (BSD API, IPv4 only). int 0x80 passes three arguments, so, as
+ * on Linux i386, every socket call goes through socketcall(op, args)
+ * with its arguments in an array of 32-bit words. Addresses and ports in
+ * struct sockaddr_in are in network byte order.
+ */
+#define SOCKOP_SOCKET       1   /* domain, type, protocol -> fd */
+#define SOCKOP_BIND         2   /* fd, &addr, addrlen */
+#define SOCKOP_CONNECT      3   /* fd, &addr, addrlen */
+#define SOCKOP_GETSOCKNAME  6   /* fd, &addr, &addrlen */
+#define SOCKOP_GETPEERNAME  7   /* fd, &addr, &addrlen */
+#define SOCKOP_SENDTO      11   /* fd, buf, len, flags, &addr (0 = connected), addrlen */
+#define SOCKOP_RECVFROM    12   /* fd, buf, len, flags, &addr (0 = don't care), &addrlen */
+#define SOCKOP_SETSOCKOPT  14   /* fd, level, name, &value, len */
+#define SOCKOP_GETSOCKOPT  15   /* fd, level, name, &value, &len */
+
+#define AF_INET          2
+#define PF_INET          AF_INET
+
+#define SOCK_STREAM      1      /* TCP (not yet) */
+#define SOCK_DGRAM       2      /* UDP */
+#define SOCK_RAW         3      /* IPPROTO_ICMP only: whole ICMP datagrams (ping) */
+
+#define IPPROTO_IP       0
+#define IPPROTO_ICMP     1
+#define IPPROTO_TCP      6
+#define IPPROTO_UDP      17
+
+/* sendto/recvfrom flags */
+#define MSG_PEEK         0x02   /* look at the next datagram without taking it */
+#define MSG_DONTWAIT     0x40   /* fail with EAGAIN instead of blocking */
+
+/* setsockopt/getsockopt */
+#define SOL_SOCKET       1
+#define SO_TYPE          3      /* get: SOCK_* */
+#define SO_ERROR         4     /* get: pending error (e.g. ECONNREFUSED), then cleared */
+#define SO_BROADCAST     6      /* int: allow sending to broadcast addresses */
+#define SO_RCVBUF        8      /* get: receive queue limit in bytes */
+#define SO_RCVTIMEO      20     /* struct timeval: recv gives up with EAGAIN after this */
+#define SO_SNDTIMEO      21     /* accepted; sends never block yet */
+#define IP_TTL           2      /* level IPPROTO_IP, int 1~255: TTL of what we send */
+
+#define INADDR_ANY       0x00000000u
+#define INADDR_BROADCAST 0xFFFFFFFFu
+#define INADDR_LOOPBACK  0x7F000001u    /* host byte order, as in <netinet/in.h> */
+
+struct in_addr
+{
+    unsigned int s_addr;        /* network byte order */
+};
+
+struct sockaddr
+{
+    unsigned short sa_family;
+    char sa_data[14];
+};
+
+struct sockaddr_in
+{
+    unsigned short sin_family;  /* AF_INET */
+    unsigned short sin_port;    /* network byte order */
+    struct in_addr sin_addr;
+    unsigned char sin_zero[8];
 };
 
 /* arpinfo(): one slot of the ARP cache */

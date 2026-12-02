@@ -22,6 +22,7 @@
 #include "include/net/arp.h"
 #include "include/net/ipv4.h"
 #include "include/net/icmp.h"
+#include "include/net/udp.h"
 
 static void cmd_help(int argc, char **argv);
 static void cmd_clear(int argc, char **argv);
@@ -970,5 +971,11 @@ static void cmd_net(int argc, char **argv)
             "      errors %u received / %u sent\n",
             cs.received, cs.bad, cs.echo_requests, cs.echo_replies_sent, cs.echo_replies,
             cs.errors_received, cs.errors_sent);
+
+    udp_stats_t us;
+
+    udp_get_stats(&us);
+    kprintf("udp:  %u received, %u delivered, %u sent; dropped: %u bad, %u no port, %u queue full\n",
+            us.received, us.delivered, us.sent, us.bad, us.no_port, us.queue_full);
     kprintf("mmio window: %u KB used\n", mmio_window_used() / 1024);
 }

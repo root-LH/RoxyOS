@@ -49,6 +49,8 @@ netbuf_t *netbuf_alloc(void)
     nb->next = 0;
     nb->dev = 0;
     nb->protocol = 0;
+    nb->port = 0;
+    nb->addr = 0;
     nb->data = nb->buf + NETBUF_HEADROOM;
     nb->len = 0;
 

@@ -4,6 +4,7 @@
 #include "include/string.h"
 #include "include/cpu.h"
 #include "include/rtc.h"
+#include "include/net/socket.h"
 
 static file_t file_table[MAX_OPEN_FILES];
 
@@ -95,6 +96,19 @@ int file_pipe(file_t **read_end, file_t **write_end)
     return 0;
 }
 
+int file_socket(socket_t *so, file_t **out)
+{
+    file_t *file = file_alloc(FILE_SOCKET, O_RDWR);
+
+    if (!file)
+        return -ENFILE;
+
+    file->socket = so;
+    *out = file;
+
+    return 0;
+}
+
 file_t *file_dup(file_t *file)
 {
     uint32_t irq = irq_save();
@@ -111,14 +125,17 @@ void file_close(file_t *file)
     uint32_t irq = irq_save();
     inode_t *inode = 0;
     pipe_t *pipe = 0;
+    socket_t *so = 0;
     int write_end = (file->flags & O_ACCMODE) != O_RDONLY;
 
     if (file->refcount > 0 && --file->refcount == 0)
     {
         inode = file->inode;
         pipe = file->pipe;
+        so = file->socket;
         file->inode = 0;
         file->pipe = 0;
+        file->socket = 0;
         file->type = FILE_NONE;
     }
 
@@ -128,6 +145,9 @@ void file_close(file_t *file)
 
     if (pipe)
         pipe_close(pipe, write_end);
+
+    if (so)
+        sock_close(so);
 }
 
 static int readable(file_t *file)
@@ -150,6 +170,9 @@ int file_read(file_t *file, void *buf, uint32_t len)
 
     if (file->type == FILE_PIPE)
         return pipe_read(file->pipe, buf, len);
+
+    if (file->type == FILE_SOCKET)
+        return sock_recvfrom(file->socket, buf, len, 0, 0, 0);
 
     inode_t *inode = file->inode;
 
@@ -174,6 +197,9 @@ int file_write(file_t *file, const void *buf, uint32_t len)
 
     if (file->type == FILE_PIPE)
         return pipe_write(file->pipe, buf, len);
+
+    if (file->type == FILE_SOCKET)
+        return sock_sendto(file->socket, buf, len, 0, 0, 0);
 
     inode_t *inode = file->inode;
 
@@ -237,6 +263,16 @@ int file_stat(file_t *file, struct stat *st)
         memset(st, 0, sizeof(*st));
         st->st_mode = S_IFIFO;
         st->st_size = file->pipe->count;    /* bytes waiting to be read */
+        st->st_nlink = 1;
+        st->st_atime = st->st_mtime = st->st_ctime = (long)rtc_now();
+        return 0;
+    }
+
+    if (file->type == FILE_SOCKET)
+    {
+        memset(st, 0, sizeof(*st));
+        st->st_mode = S_IFSOCK;
+        st->st_size = sock_pending(file->socket);
         st->st_nlink = 1;
         st->st_atime = st->st_mtime = st->st_ctime = (long)rtc_now();
         return 0;

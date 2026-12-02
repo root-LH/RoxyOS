@@ -18,6 +18,8 @@
 #include "include/irq.h"
 #include "include/mmio.h"
 #include "include/net/net.h"
+#include "include/net/ethernet.h"
+#include "include/net/arp.h"
 
 static void cmd_help(int argc, char **argv);
 static void cmd_clear(int argc, char **argv);
@@ -798,6 +800,13 @@ static void cmd_net(int argc, char **argv)
 
         kprintf(" (%s)", d->driver);
 
+        uint32_t a = d->ipv4_addr, m = d->ipv4_netmask;
+
+        if (a)
+            kprintf("\n    inet %u.%u.%u.%u/%u.%u.%u.%u", a >> 24, (a >> 16) & 0xFF,
+                    (a >> 8) & 0xFF, a & 0xFF, m >> 24, (m >> 16) & 0xFF, (m >> 8) & 0xFF,
+                    m & 0xFF);
+
         kprintf("\n    RX %u packets %u bytes, %u dropped, %u errors\n",
                 s->rx_packets, s->rx_bytes, s->rx_dropped, s->rx_errors);
         kprintf("    TX %u packets %u bytes, %u dropped, %u errors\n",
@@ -814,5 +823,16 @@ static void cmd_net(int argc, char **argv)
             ns.processed, ns.unknown, ns.queued);
     kprintf("netbuf: %u in use (peak %u, max %u), %u cached, %u refused\n",
             bs.in_use, bs.peak, NETBUF_MAX, bs.cached, bs.failed);
+    eth_stats_t es;
+    arp_stats_t as;
+
+    eth_get_stats(&es);
+    arp_get_stats(&as);
+
+    kprintf("ethernet: %u not for us, %u too short\n", es.not_for_us, es.too_short);
+    kprintf("arp: requests %u sent / %u received, replies %u sent / %u received\n",
+            as.requests_sent, as.requests_received, as.replies_sent, as.replies_received);
+    kprintf("     %u unresolved, %u frames dropped waiting, %u bad, %u conflicts\n",
+            as.resolve_failed, as.pending_dropped, as.bad, as.conflicts);
     kprintf("mmio window: %u KB used\n", mmio_window_used() / 1024);
 }

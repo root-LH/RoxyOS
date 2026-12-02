@@ -51,8 +51,9 @@
 #define SYS_REBOOT    37  /* reboot(REBOOT_*), returns only on failure      */
 #define SYS_ISATTY    38  /* isatty(fd) -> 1, or -ENOTTY / -EBADF           */
 #define SYS_NETINFO   39  /* netinfo(index, &info) -> 0, -ENODEV past the end */
+#define SYS_ARPINFO   40  /* arpinfo(slot, &info) -> 1, 0 if free, -ENOENT past the end */
 
-#define SYSCALL_COUNT 40
+#define SYSCALL_COUNT 41
 
 /*
  * Error codes (errno). Numbered as on Linux so ported code that prints
@@ -235,6 +236,24 @@ struct netinfo
     unsigned int speed;             /* Mb/s, 0 = down / unknown */
     unsigned int rx_packets, rx_bytes, rx_dropped, rx_errors;
     unsigned int tx_packets, tx_bytes, tx_dropped, tx_errors;
+    unsigned char inet[4];          /* IPv4 address, 0.0.0.0 = none */
+    unsigned char netmask[4];
+    unsigned char gateway[4];
+};
+
+/* arpinfo(): one slot of the ARP cache */
+#define ARPINFO_INCOMPLETE 1        /* request sent, no answer yet */
+#define ARPINFO_REACHABLE  2
+
+struct arpinfo
+{
+    unsigned char ip[4];
+    unsigned char mac[6];
+    unsigned char state;            /* ARPINFO_* */
+    unsigned char pad;
+    char ifname[8];
+    unsigned int expires;           /* seconds left (reachable) */
+    unsigned int pending;           /* frames waiting for the answer */
 };
 
 /*

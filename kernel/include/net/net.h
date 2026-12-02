@@ -14,8 +14,17 @@
 /* Frames waiting for netd; more are dropped (the device's rx_dropped). */
 #define NET_RX_QUEUE_MAX 256
 
-/* Registers the loopback interface and starts netd. After scheduler_init. */
+/* Registers the loopback interface and ARP, starts netd. After scheduler_init. */
 void net_init(void);
+
+/* Gives lo 127.0.0.1/8 and eth0 (if any) QEMU's 10.0.2.15/24 via 10.0.2.2. After the drivers. */
+void net_setup_interfaces(void);
+
+/* netd runs its housekeeping (ARP aging and retries) this often. */
+#define NET_TIMER_TICKS 10
+
+/* Passes nb (payload, nb->protocol set) to the handler for its EtherType. netd only. */
+void net_deliver(netdev_t *dev, netbuf_t *nb);
 
 /* Queues nb (nb->dev set) for netd. Any context. */
 void net_rx_enqueue(netbuf_t *nb);

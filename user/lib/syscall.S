@@ -87,3 +87,4 @@ SYSCALL(pciinfo,    36)     /* index, &info */
 SYSCALL(reboot,     37)     /* REBOOT_RESTART / REBOOT_POWEROFF */
 SYSCALL(sys_isatty, 38)     /* fd -> 1, or -1 (ENOTTY, EBADF) */
 SYSCALL(netinfo,    39)     /* index, &info */
+SYSCALL(arpinfo,    40)     /* slot, &info -> 1 / 0 free / -1 past the end */

@@ -1,5 +1,6 @@
 #include "../include/net/netdev.h"
 #include "../include/net/net.h"
+#include "../include/net/arp.h"
 #include "../include/string.h"
 #include "../include/cpu.h"
 #include "../include/printk.h"
@@ -52,6 +53,22 @@ netdev_t *netdev_find(const char *name)
     }
 
     return 0;
+}
+
+void netdev_set_ipv4(netdev_t *dev, uint32_t addr, uint32_t netmask, uint32_t gateway)
+{
+    arp_flush(dev);
+
+    dev->ipv4_addr = addr;
+    dev->ipv4_netmask = netmask;
+    dev->ipv4_gateway = gateway;
+
+    klog("[net] %s: inet %u.%u.%u.%u netmask %u.%u.%u.%u gateway %u.%u.%u.%u\n", dev->name,
+         addr >> 24, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF,
+         netmask >> 24, (netmask >> 16) & 0xFF, (netmask >> 8) & 0xFF, netmask & 0xFF,
+         gateway >> 24, (gateway >> 16) & 0xFF, (gateway >> 8) & 0xFF, gateway & 0xFF);
+
+    arp_announce(dev);
 }
 
 int netdev_transmit(netdev_t *dev, netbuf_t *nb)

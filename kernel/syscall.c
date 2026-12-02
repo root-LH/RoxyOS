@@ -18,6 +18,8 @@
 #include "include/cpu.h"
 #include "include/devfs.h"
 #include "include/net/netdev.h"
+#include "include/net/arp.h"
+#include "include/net/byteorder.h"
 
 /* Largest transfer of one read/write call; callers loop for more. */
 #define IO_CHUNK 4096
@@ -815,7 +817,39 @@ static int32_t sys_netinfo(registers_t *r)
 
     irq_restore(flags);
 
+    put_be32(info.inet, d->ipv4_addr);
+    put_be32(info.netmask, d->ipv4_netmask);
+    put_be32(info.gateway, d->ipv4_gateway);
+
     return to_caller(r->ecx, &info, sizeof(info));
+}
+
+_Static_assert(ARP_STATE_INCOMPLETE == ARPINFO_INCOMPLETE &&
+               ARP_STATE_REACHABLE == ARPINFO_REACHABLE,
+               "ARP states must match the arpinfo ABI");
+
+static int32_t sys_arpinfo(registers_t *r)
+{
+    arp_entry_info_t e;
+    int used = arp_get_entry((int)r->ebx, &e);
+
+    if (used < 0)
+        return -ENOENT;
+
+    if (!used)
+        return 0;
+
+    struct arpinfo info;
+
+    memset(&info, 0, sizeof(info));
+    put_be32(info.ip, e.ip);
+    memcpy(info.mac, e.mac, sizeof(info.mac));
+    info.state = e.state;
+    copy_name(info.ifname, e.ifname, sizeof(info.ifname));
+    info.expires = e.seconds_left;
+    info.pending = e.pending;
+
+    return to_caller(r->ecx, &info, sizeof(info)) == 0 ? 1 : -EFAULT;
 }
 
 static const syscall_fn syscall_table[SYSCALL_COUNT] =
@@ -860,6 +894,7 @@ static const syscall_fn syscall_table[SYSCALL_COUNT] =
     [SYS_REBOOT]    = sys_reboot,
     [SYS_ISATTY]    = sys_isatty,
     [SYS_NETINFO]   = sys_netinfo,
+    [SYS_ARPINFO]   = sys_arpinfo,
 };
 
 void syscall_handler(registers_t *r)

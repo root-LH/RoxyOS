@@ -1,7 +1,7 @@
 #ifndef _ROXY_H
 #define _ROXY_H
 
-#include "abi.h"    /* struct procinfo, meminfo, statfs, pciinfo, netinfo, REBOOT_* */
+#include "abi.h"    /* struct procinfo, meminfo, statfs, pciinfo, netinfo, arpinfo, REBOOT_* */
 
 /* RoxyOS system information calls (user/lib/syscall.S). -1 = failure. */
 
@@ -18,6 +18,9 @@ int pciinfo(int index, struct pciinfo *out);
 
 /* Network interface index (0, 1, ...): 0, or -1 past the last one (ENODEV). */
 int netinfo(int index, struct netinfo *out);
+
+/* ARP cache slot: 1 filled in, 0 if the slot is free, -1 past the last slot. */
+int arpinfo(int slot, struct arpinfo *out);
 
 /* REBOOT_RESTART or REBOOT_POWEROFF. Returns only on failure. */
 int reboot(int how);

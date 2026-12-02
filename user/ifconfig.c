@@ -23,6 +23,19 @@ static void show(const struct netinfo *n)
 
     printf("  (%s)\n", n->driver);
 
+    const unsigned char *a = n->inet, *m = n->netmask, *g = n->gateway;
+
+    if (a[0] | a[1] | a[2] | a[3])
+    {
+        printf("        inet %u.%u.%u.%u  netmask %u.%u.%u.%u", a[0], a[1], a[2], a[3],
+               m[0], m[1], m[2], m[3]);
+
+        if (g[0] | g[1] | g[2] | g[3])
+            printf("  gateway %u.%u.%u.%u", g[0], g[1], g[2], g[3]);
+
+        printf("\n");
+    }
+
     if (n->type == NETIF_ETHERNET)
         printf("        ether %02x:%02x:%02x:%02x:%02x:%02x\n", n->mac[0], n->mac[1],
                n->mac[2], n->mac[3], n->mac[4], n->mac[5]);

@@ -73,6 +73,7 @@ void kernel_main(void)
     /* Network: loopback + the netd thread (needs the scheduler) */
     net_init();
     e1000_init();
+    net_setup_interfaces();
 
     klog("[boot] init done, starting scheduler\n");
 

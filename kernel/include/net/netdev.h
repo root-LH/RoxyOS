@@ -44,6 +44,11 @@ typedef struct netdev
     uint32_t speed;             /* link speed in Mb/s, 0 = down / unknown */
     char driver[16];
 
+    /* IPv4 configuration, host byte order (10.0.2.15 = 0x0A00020F); 0 = none. */
+    uint32_t ipv4_addr;
+    uint32_t ipv4_netmask;
+    uint32_t ipv4_gateway;
+
     /*
      * Sends one frame (link header included) and takes ownership of nb,
      * also on failure. Returns 0, or -1. May be called from any thread
@@ -61,6 +66,17 @@ int netdev_register(netdev_t *dev);
 int netdev_count(void);
 netdev_t *netdev_get(int index);
 netdev_t *netdev_find(const char *name);
+
+/* Builds a host-order IPv4 address: IPV4(10, 0, 2, 15). */
+#define IPV4(a, b, c, d) \
+    (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | ((uint32_t)(c) << 8) | (uint32_t)(d))
+
+/*
+ * Sets dev's IPv4 address, netmask and gateway (host order, 0 = none).
+ * Forgets the ARP entries learned on dev and announces the new address.
+ * Thread context.
+ */
+void netdev_set_ipv4(netdev_t *dev, uint32_t addr, uint32_t netmask, uint32_t gateway);
 
 /*
  * Sends nb through dev (nb->data starts with the link header). Always

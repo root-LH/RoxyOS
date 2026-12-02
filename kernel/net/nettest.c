@@ -2,6 +2,8 @@
 #include "../include/net/byteorder.h"
 #include "../include/net/checksum.h"
 #include "../include/net/netbuf.h"
+#include "../include/net/ethernet.h"
+#include "../include/net/arp.h"
 #include "../include/ktimer.h"
 #include "../include/memory.h"
 #include "../include/paging.h"
@@ -401,11 +403,210 @@ static void test_eth0(void)
           "eth0: received frames handed to netd");
 }
 
+/* ---- N2: Ethernet + ARP ---- */
+
+static const uint8_t fake_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x63 };
+static const uint8_t other_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x99 };
+
+/* Hands dev a frame as if the card had received it. */
+static void inject(netdev_t *dev, const uint8_t *dst, uint16_t ethertype,
+                   const void *payload, uint32_t len)
+{
+    netbuf_t *nb = netbuf_alloc();
+
+    if (!nb)
+        return;
+
+    uint8_t *f = netbuf_put(nb, ETH_HLEN + len);
+
+    memcpy(f, dst, 6);
+    memcpy(f + 6, fake_mac, 6);
+    put_be16(f + 12, ethertype);
+    memcpy(f + ETH_HLEN, payload, len);
+
+    netdev_receive(dev, nb);
+}
+
+/* An ARP packet from fake_mac. */
+static void inject_arp(netdev_t *dev, uint16_t op, uint32_t sender_ip, uint32_t target_ip)
+{
+    uint8_t a[28];
+
+    put_be16(a, 1);
+    put_be16(a + 2, ETH_P_IPV4);
+    a[4] = 6;
+    a[5] = 4;
+    put_be16(a + 6, op);
+    memcpy(a + 8, fake_mac, 6);
+    put_be32(a + 14, sender_ip);
+    memset(a + 18, 0, 6);
+    put_be32(a + 24, target_ip);
+
+    inject(dev, op == 1 ? eth_broadcast : dev->mac, ETH_P_ARP, a, sizeof(a));
+}
+
+static volatile int exp_frames;
+
+static void exp_input(netdev_t *dev, netbuf_t *nb)
+{
+    (void)dev;
+    exp_frames++;
+    netbuf_free(nb);
+}
+
+/* Lets netd handle what was just injected. */
+static void settle(void)
+{
+    process_sleep(3);
+}
+
+static void test_ethernet(netdev_t *dev)
+{
+    static const char hello[] = "hello";
+    eth_stats_t before, after;
+
+    eth_get_stats(&before);
+    exp_frames = 0;
+    net_register_protocol(ETH_P_LOCAL_EXP, exp_input);
+
+    inject(dev, dev->mac, ETH_P_LOCAL_EXP, hello, sizeof(hello));
+    inject(dev, eth_broadcast, ETH_P_LOCAL_EXP, hello, sizeof(hello));
+    inject(dev, other_mac, ETH_P_LOCAL_EXP, hello, sizeof(hello));
+    settle();
+
+    net_unregister_protocol(ETH_P_LOCAL_EXP);
+    eth_get_stats(&after);
+
+    check(exp_frames == 2 && after.not_for_us == before.not_for_us + 1,
+          "ethernet: frames to our MAC and broadcast delivered, another host's dropped");
+}
+
+static void test_arp(netdev_t *dev)
+{
+    const uint32_t gateway = dev->ipv4_gateway;
+    const uint32_t fake_ip = IPV4(10, 0, 2, 99);
+    const uint32_t nobody = IPV4(10, 0, 2, 77);
+    arp_stats_t s0, s1;
+    uint8_t mac[6];
+
+    if (!dev->ipv4_addr || !gateway)
+    {
+        check(0, "arp: eth0 has an address and a gateway");
+        return;
+    }
+
+    /* Someone asks for our address: answered, and the asker is cached. */
+    arp_get_stats(&s0);
+    uint32_t tx0 = dev->stats.tx_packets;
+
+    inject_arp(dev, 1, fake_ip, dev->ipv4_addr);
+    settle();
+    arp_get_stats(&s1);
+
+    check(s1.requests_received == s0.requests_received + 1 &&
+          s1.replies_sent == s0.replies_sent + 1 && dev->stats.tx_packets == tx0 + 1 &&
+          arp_lookup(dev, fake_ip, mac) == 0 && memcmp(mac, fake_mac, 6) == 0,
+          "arp: request for our address answered, sender cached");
+
+    /* Resolve the gateway: the frame waits for the reply, then goes out. */
+    arp_flush(dev);
+    arp_get_stats(&s0);
+    tx0 = dev->stats.tx_packets;
+
+    netbuf_t *nb = netbuf_alloc();
+    memcpy(netbuf_put(nb, 6), "hello", 6);
+
+    int queued = arp_output(dev, gateway, ETH_P_LOCAL_EXP, nb) == 0 &&
+                 arp_lookup(dev, gateway, mac) == -1;
+
+    for (int i = 0; i < 100 && arp_lookup(dev, gateway, mac) != 0; i++)
+        process_sleep(1);
+
+    arp_get_stats(&s1);
+
+    kprintf("        gateway %u.%u.%u.%u is at %02x:%02x:%02x:%02x:%02x:%02x\n",
+            gateway >> 24, (gateway >> 16) & 0xFF, (gateway >> 8) & 0xFF, gateway & 0xFF,
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+    check(queued && arp_lookup(dev, gateway, mac) == 0 &&
+          s1.requests_sent == s0.requests_sent + 1 && dev->stats.tx_packets == tx0 + 2,
+          "arp: gateway resolved, the waiting frame sent after the reply");
+
+    /* Cached now: no new request. */
+    nb = netbuf_alloc();
+    memcpy(netbuf_put(nb, 6), "again", 6);
+    arp_get_stats(&s0);
+    tx0 = dev->stats.tx_packets;
+
+    int sent = arp_output(dev, gateway, ETH_P_LOCAL_EXP, nb) == 0;
+    arp_get_stats(&s1);
+
+    check(sent && dev->stats.tx_packets == tx0 + 1 && s1.requests_sent == s0.requests_sent,
+          "arp: cached address used without a new request");
+
+    /* Nobody answers: 3 requests, then the waiting frames are dropped. */
+    arp_get_stats(&s0);
+
+    for (int i = 0; i < 3; i++)
+    {
+        nb = netbuf_alloc();
+        netbuf_put(nb, 10);
+        arp_output(dev, nobody, ETH_P_LOCAL_EXP, nb);
+    }
+
+    kprintf("        waiting for %u.%u.%u.%u to time out (%d s)...\n", nobody >> 24,
+            (nobody >> 16) & 0xFF, (nobody >> 8) & 0xFF, nobody & 0xFF, ARP_RETRIES + 1);
+    process_sleep((ARP_RETRIES + 1) * PIT_HZ + 30);
+    arp_get_stats(&s1);
+
+    int still_there = 0;
+    arp_entry_info_t e;
+
+    int r;
+
+    for (int i = 0; (r = arp_get_entry(i, &e)) >= 0; i++)
+    {
+        if (r == 1 && e.ip == nobody)
+            still_there = 1;
+    }
+
+    check(s1.requests_sent - s0.requests_sent == ARP_RETRIES &&
+          s1.resolve_failed == s0.resolve_failed + 1 &&
+          s1.pending_dropped == s0.pending_dropped + 3 && !still_there,
+          "arp: unanswered address retried 3 times, then dropped with its frames");
+
+    /* Another machine claims our address; a malformed packet. */
+    arp_get_stats(&s0);
+    inject_arp(dev, 1, dev->ipv4_addr, dev->ipv4_addr);
+
+    uint8_t junk[10] = { 0 };
+    inject(dev, dev->mac, ETH_P_ARP, junk, sizeof(junk));
+    settle();
+    arp_get_stats(&s1);
+
+    check(s1.conflicts == s0.conflicts + 1 && s1.bad == s0.bad + 1,
+          "arp: address conflict detected, malformed packet rejected");
+}
+
+static void test_eth_arp(void)
+{
+    netdev_t *dev = netdev_find("eth0");
+
+    if (!dev)
+    {
+        kprintf("  skip  ethernet / arp (no eth0)\n");
+        return;
+    }
+
+    test_ethernet(dev);
+    test_arp(dev);
+}
+
 int net_selftest(void)
 {
     failures = 0;
 
-    kprintf("network self test (N0, N1)\n");
+    kprintf("network self test (N0, N1, N2)\n");
 
     test_byteorder();
     test_checksum();
@@ -415,6 +616,7 @@ int net_selftest(void)
     test_irq();
     test_loopback();
     test_eth0();
+    test_eth_arp();
 
     if (failures)
         kprintf("%d test(s) FAILED\n", failures);

@@ -4,6 +4,9 @@
 #include "../include/wait.h"
 #include "../include/cpu.h"
 #include "../include/printk.h"
+#include "../include/pit.h"
+#include "../include/net/ethernet.h"
+#include "../include/net/arp.h"
 
 netdev_t *loopback_init(void);
 
@@ -99,30 +102,16 @@ static net_protocol_fn find_protocol(uint16_t ethertype)
     return fn;
 }
 
-/* One received frame, in netd. */
-static void net_input(netbuf_t *nb)
+void net_deliver(netdev_t *dev, netbuf_t *nb)
 {
-    netdev_t *dev = nb->dev;
-    net_protocol_fn fn = 0;
-
-    /*
-     * Loopback frames carry their EtherType in nb->protocol. Ethernet
-     * frames get their header parsed here once Ethernet (N2) exists;
-     * until then nothing claims them.
-     */
-    if (dev->type == NETDEV_LOOPBACK)
-        fn = find_protocol(nb->protocol);
-
-    uint32_t flags = irq_save();
-    processed++;
-
-    if (!fn)
-        unknown++;
-
-    irq_restore(flags);
+    net_protocol_fn fn = find_protocol(nb->protocol);
 
     if (!fn)
     {
+        uint32_t flags = irq_save();
+        unknown++;
+        irq_restore(flags);
+
         netbuf_free(nb);
         return;
     }
@@ -130,20 +119,58 @@ static void net_input(netbuf_t *nb)
     fn(dev, nb);
 }
 
+/* One received frame, in netd. */
+static void net_input(netbuf_t *nb)
+{
+    netdev_t *dev = nb->dev;
+
+    uint32_t flags = irq_save();
+    processed++;
+    irq_restore(flags);
+
+    /* Loopback frames have no link header: their EtherType is in nb->protocol. */
+    if (dev->type == NETDEV_ETHERNET)
+        eth_input(dev, nb);
+    else
+        net_deliver(dev, nb);
+}
+
+/* Housekeeping that netd runs every NET_TIMER_TICKS (ARP aging and retries). */
+static void net_timer(void)
+{
+    arp_timer();
+}
+
 static void netd_task(void)
 {
+    uint32_t next_timer = pit_get_ticks() + NET_TIMER_TICKS;
+
     for (;;)
     {
         uint32_t flags = irq_save();
 
-        while (rx_queue.count == 0)
-            wait_queue_sleep(&rx_wait, 0);
+        for (;;)
+        {
+            int32_t left = (int32_t)(next_timer - pit_get_ticks());
+
+            if (rx_queue.count != 0 || left <= 0)
+                break;
+
+            wait_queue_sleep_timeout(&rx_wait, 0, (uint32_t)left);
+        }
 
         netbuf_t *nb = netbuf_dequeue(&rx_queue);
 
         irq_restore(flags);
 
-        net_input(nb);
+        if (nb)
+            net_input(nb);
+
+        if ((int32_t)(pit_get_ticks() - next_timer) >= 0)
+        {
+            next_timer = pit_get_ticks() + NET_TIMER_TICKS;
+            net_timer();
+        }
     }
 }
 
@@ -158,9 +185,23 @@ void net_get_stats(net_stats_t *stats)
     irq_restore(flags);
 }
 
+void net_setup_interfaces(void)
+{
+    netdev_t *lo = netdev_find("lo");
+    netdev_t *eth0 = netdev_find("eth0");
+
+    if (lo)
+        netdev_set_ipv4(lo, IPV4(127, 0, 0, 1), IPV4(255, 0, 0, 0), 0);
+
+    /* QEMU user networking's fixed addresses (DHCP comes later, ROADMAP N5). */
+    if (eth0)
+        netdev_set_ipv4(eth0, IPV4(10, 0, 2, 15), IPV4(255, 255, 255, 0), IPV4(10, 0, 2, 2));
+}
+
 void net_init(void)
 {
     loopback_init();
+    arp_init();
 
     process_t *netd = process_create_kernel(netd_task);
 

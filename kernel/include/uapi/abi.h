@@ -96,6 +96,7 @@
 #define ENAMETOOLONG    36  /* File name too long */
 #define ENOSYS          38  /* Function not implemented */
 #define ENOTEMPTY       39  /* Directory not empty */
+#define EBADMSG         74  /* Bad message */
 #define ENOTSOCK        88  /* Socket operation on non-socket */
 #define EDESTADDRREQ    89  /* Destination address required */
 #define EMSGSIZE        90  /* Message too long */
@@ -259,6 +260,7 @@ struct netinfo
     unsigned char inet[4];          /* IPv4 address, 0.0.0.0 = none */
     unsigned char netmask[4];
     unsigned char gateway[4];
+    unsigned int dhcp_lease;        /* seconds left on the DHCP lease, 0 = address not from DHCP */
 };
 
 /* netconfig(): what to change on an interface (fields not in `set` are kept) */
@@ -267,6 +269,7 @@ struct netinfo
 #define NETCONF_GATEWAY 0x04        /* 0.0.0.0 = none; else inside the subnet */
 #define NETCONF_UP      0x08
 #define NETCONF_DOWN    0x10
+#define NETCONF_DHCP    0x20        /* (re)start DHCP; setting an address by hand stops it */
 
 struct netconfig
 {
@@ -292,6 +295,7 @@ struct netconfig
 #define SOCKOP_SETSOCKOPT  14   /* fd, level, name, &value, len */
 #define SOCKOP_GETSOCKOPT  15   /* fd, level, name, &value, &len */
 
+#define AF_UNSPEC        0      /* getaddrinfo hints: any family (IPv4 is the only one) */
 #define AF_INET          2
 #define PF_INET          AF_INET
 

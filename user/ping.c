@@ -7,9 +7,10 @@
 #include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 
 /*
- * ping [-c count] [-s size] [-t ttl] [-W seconds] address
+ * ping [-c count] [-s size] [-t ttl] [-W seconds] host (address or name)
  * ICMP echo through a raw socket: we send echo requests and read every
  * ICMP datagram that arrives (with its IP header), keeping our replies.
  */
@@ -58,7 +59,7 @@ static const char *unreach_text(int type, int code)
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: ping [-c count] [-s size] [-t ttl] [-W seconds] a.b.c.d\n");
+    fprintf(stderr, "usage: ping [-c count] [-s size] [-t ttl] [-W seconds] host\n");
     return 2;
 }
 
@@ -93,9 +94,22 @@ int main(int argc, char **argv)
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
 
-    if (!host || count < 1 || size < 4 || size > 1472 || wait_s < 1 ||
-        !inet_aton(host, &dst.sin_addr))
+    if (!host || count < 1 || size < 4 || size > 1472 || wait_s < 1)
         return usage();
+
+    /* A name: /etc/hosts or DNS. */
+    if (!inet_aton(host, &dst.sin_addr))
+    {
+        struct hostent *he = gethostbyname(host);
+
+        if (!he)
+        {
+            fprintf(stderr, "ping: %s: %s\n", host, hstrerror(h_errno));
+            return 2;
+        }
+
+        memcpy(&dst.sin_addr, he->h_addr, sizeof(dst.sin_addr));
+    }
 
     int fd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
 
@@ -117,7 +131,7 @@ int main(int argc, char **argv)
     int received = 0, errors = 0;
     unsigned int rtt_min = ~0u, rtt_max = 0, rtt_sum = 0;
 
-    printf("PING %s: %d data bytes\n", host, size);
+    printf("PING %s (%s): %d data bytes\n", host, inet_ntoa(dst.sin_addr), size);
 
     for (int seq = 1; seq <= count; seq++)
     {

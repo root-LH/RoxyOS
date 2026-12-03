@@ -213,19 +213,10 @@ int ipv4_route(uint32_t dst, netdev_t **dev, uint32_t *next_hop)
     return -ENETUNREACH;
 }
 
-int ipv4_output(uint32_t src, uint32_t dst, uint8_t protocol, uint8_t ttl, netbuf_t *nb)
+/* Prepends the IP header and sends nb through dev to next_hop. Consumes nb. */
+static int send_via(netdev_t *dev, uint32_t next_hop, uint32_t src, uint32_t dst,
+                    uint8_t protocol, uint8_t ttl, netbuf_t *nb)
 {
-    netdev_t *dev;
-    uint32_t next_hop;
-    int err = ipv4_route(dst, &dev, &next_hop);
-
-    if (err)
-    {
-        count(&stats.no_route);
-        netbuf_free(nb);
-        return err;
-    }
-
     if (!(dev->flags & NETDEV_UP))
     {
         netbuf_free(nb);
@@ -247,10 +238,6 @@ int ipv4_output(uint32_t src, uint32_t dst, uint8_t protocol, uint8_t ttl, netbu
         return -ENOMEM;
     }
 
-    /* To ourselves, the source is the address we are talking to. */
-    if (!src)
-        src = ipv4_is_local(dst) ? dst : dev->ipv4_addr;
-
     uint32_t flags = irq_save();
     uint16_t id = next_id++;
     stats.sent++;
@@ -269,6 +256,31 @@ int ipv4_output(uint32_t src, uint32_t dst, uint8_t protocol, uint8_t ttl, netbu
     put_be16(h + 10, inet_checksum(h, IPV4_HLEN));
 
     return arp_output(dev, next_hop, ETH_P_IPV4, nb) == 0 ? 0 : -EHOSTUNREACH;
+}
+
+int ipv4_output(uint32_t src, uint32_t dst, uint8_t protocol, uint8_t ttl, netbuf_t *nb)
+{
+    netdev_t *dev;
+    uint32_t next_hop;
+    int err = ipv4_route(dst, &dev, &next_hop);
+
+    if (err)
+    {
+        count(&stats.no_route);
+        netbuf_free(nb);
+        return err;
+    }
+
+    /* To ourselves, the source is the address we are talking to. */
+    if (!src)
+        src = ipv4_is_local(dst) ? dst : dev->ipv4_addr;
+
+    return send_via(dev, next_hop, src, dst, protocol, ttl, nb);
+}
+
+int ipv4_output_dev(netdev_t *dev, uint32_t src, uint32_t dst, uint8_t protocol, netbuf_t *nb)
+{
+    return send_via(dev, dst, src, dst, protocol, 0, nb);
 }
 
 static void ipv4_input(netdev_t *dev, netbuf_t *nb)

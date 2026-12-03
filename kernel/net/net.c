@@ -10,6 +10,7 @@
 #include "../include/net/ipv4.h"
 #include "../include/net/icmp.h"
 #include "../include/net/udp.h"
+#include "../include/net/dhcp.h"
 
 netdev_t *loopback_init(void);
 
@@ -196,9 +197,9 @@ void net_setup_interfaces(void)
     if (lo)
         netdev_set_ipv4(lo, IPV4(127, 0, 0, 1), IPV4(255, 0, 0, 0), 0);
 
-    /* QEMU user networking's fixed addresses (DHCP comes later, ROADMAP N5). */
+    /* eth0 asks a DHCP server (QEMU's gives 10.0.2.15/24); without one it falls back to that. */
     if (eth0)
-        netdev_set_ipv4(eth0, IPV4(10, 0, 2, 15), IPV4(255, 255, 255, 0), IPV4(10, 0, 2, 2));
+        dhcp_start(eth0);
 }
 
 void net_init(void)
@@ -208,6 +209,7 @@ void net_init(void)
     ipv4_init();
     icmp_init();
     udp_init();
+    dhcp_init();
 
     process_t *netd = process_create_kernel(netd_task);
 

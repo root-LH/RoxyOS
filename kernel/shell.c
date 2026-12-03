@@ -23,6 +23,7 @@
 #include "include/net/ipv4.h"
 #include "include/net/icmp.h"
 #include "include/net/udp.h"
+#include "include/net/dhcp.h"
 
 static void cmd_help(int argc, char **argv);
 static void cmd_clear(int argc, char **argv);
@@ -408,6 +409,7 @@ static void cmd_help(int argc, char **argv)
     printk("  mkfs                  - Format the disk file system\n");
     printk("  diskread / diskwrite  - Test sector 1536\n");
     printk("  net [test]            - Network interfaces / network self test\n");
+    printk("  net dhcp [renew|restart] - DHCP lease, renew it now, or start over\n");
     printk("  ping <a.b.c.d> [n]    - ICMP echo (e.g. ping 10.0.2.2)\n");
     printk("Keys: Up/Down history, Home/End/Del, Ctrl+A/E/U/L, Ctrl+C stops the\n");
     printk("      running program, Ctrl+Alt+Del reboots\n");
@@ -889,6 +891,68 @@ static void cmd_ping(int argc, char **argv)
     kprintf("\n");
 }
 
+static void print_ip(const char *label, uint32_t a)
+{
+    kprintf("%s%u.%u.%u.%u", label, a >> 24, (a >> 16) & 0xFF, (a >> 8) & 0xFF, a & 0xFF);
+}
+
+static void print_dhcp(void)
+{
+    dhcp_info_t di;
+    dhcp_stats_t ds;
+
+    dhcp_get_info(&di);
+    dhcp_get_stats(&ds);
+
+    kprintf("dhcp: %s %s", di.ifname[0] ? di.ifname : "-", dhcp_state_name(di.state));
+
+    if (di.addr)
+    {
+        print_ip(" ", di.addr);
+        print_ip(" from ", di.server);
+
+        if (di.lease == 0xFFFFFFFF)
+            kprintf(", lease forever");
+        else
+            kprintf(", lease %us, %us left, renew in %us", di.lease, di.lease_left, di.renew_left);
+
+        for (uint32_t i = 0; i < di.dns_count; i++)
+            print_ip(i ? ", " : "\n      dns ", di.dns[i]);
+    }
+
+    kprintf("\n      discover %u, offer %u, request %u, ack %u, nak %u, bad %u\n",
+            ds.discovers, ds.offers, ds.requests, ds.acks, ds.naks, ds.bad);
+}
+
+static void cmd_net_dhcp(int argc, char **argv)
+{
+    if (argc == 2)
+    {
+        print_dhcp();
+        return;
+    }
+
+    if (argc == 3 && strcmp(argv[2], "renew") == 0)
+    {
+        if (dhcp_renew() != 0)
+            printk("net dhcp: no lease to renew\n");
+        return;
+    }
+
+    if (argc == 3 && strcmp(argv[2], "restart") == 0)
+    {
+        netdev_t *eth0 = netdev_find("eth0");
+
+        if (!eth0)
+            printk("net dhcp: no eth0\n");
+        else
+            dhcp_start(eth0);
+        return;
+    }
+
+    printk("usage: net dhcp [renew|restart]\n");
+}
+
 static void cmd_net(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "test") == 0)
@@ -897,9 +961,15 @@ static void cmd_net(int argc, char **argv)
         return;
     }
 
+    if (argc > 1 && strcmp(argv[1], "dhcp") == 0)
+    {
+        cmd_net_dhcp(argc, argv);
+        return;
+    }
+
     if (argc > 1)
     {
-        printk("usage: net [test]\n");
+        printk("usage: net [test | dhcp [renew|restart]]\n");
         return;
     }
 
@@ -977,5 +1047,6 @@ static void cmd_net(int argc, char **argv)
     udp_get_stats(&us);
     kprintf("udp:  %u received, %u delivered, %u sent; dropped: %u bad, %u no port, %u queue full\n",
             us.received, us.delivered, us.sent, us.bad, us.no_port, us.queue_full);
+    print_dhcp();
     kprintf("mmio window: %u KB used\n", mmio_window_used() / 1024);
 }

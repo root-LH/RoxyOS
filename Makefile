@@ -207,7 +207,11 @@ SRC_FILES = /usr/src/Makefile ports/selfhost/Makefile \
             $(foreach h,$(TCC_HEADERS),/usr/src/tcc/include/$(h) $(TCC_SRC)/include/$(h))
 SRC_DEPS  = $(filter-out /%,$(SRC_FILES))
 
+# 설정 파일: etc/hosts → /etc/hosts. /etc/resolv.conf는 커널 DHCP 클라이언트가 씀
+ETC_FILES := $(wildcard etc/*)
+
 IMG_FILES = $(foreach p,$(USER_PROGS),/bin/$(p) $(USER_BUILD)/$(p).elf) \
+            $(foreach f,$(ETC_FILES),/$(f) $(f)) \
             $(foreach h,$(DEV_HEADERS),/usr/include/$(patsubst user/include/%,%,$(patsubst kernel/include/uapi/%,%,$(h))) $(h)) \
             $(foreach l,$(DEV_LIBS),/usr/lib/$(notdir $(l)) $(l)) \
             /bin/tcc $(USER_BUILD)/tcc.elf \
@@ -216,7 +220,8 @@ IMG_FILES = $(foreach p,$(USER_PROGS),/bin/$(p) $(USER_BUILD)/$(p).elf) \
             $(SRC_FILES)
 
 $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin \
-                 $(USER_ELFS) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) $(SRC_DEPS) tools/fsadd.py
+                 $(USER_ELFS) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) $(SRC_DEPS) $(ETC_FILES) \
+                 tools/fsadd.py
 	@# 기존 이미지는 파일 시스템을 보존하고, 작으면 IMG_SIZE까지만 늘림 (truncate '>' = 최소 크기)
 	truncate -s '>$(IMG_SIZE)' $@
 	dd if=$(BUILD)/stage1.bin of=$@ conv=notrunc

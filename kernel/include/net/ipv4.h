@@ -58,6 +58,14 @@ int ipv4_route(uint32_t dst, netdev_t **dev, uint32_t *next_hop);
  */
 int ipv4_output(uint32_t src, uint32_t dst, uint8_t protocol, uint8_t ttl, netbuf_t *nb);
 
+/*
+ * Sends payload nb straight out of dev to dst, without routing: for the
+ * DHCP client, which broadcasts from 0.0.0.0 before the interface has an
+ * address. dst is normally 255.255.255.255 (no ARP); a unicast dst needs
+ * dev to have an address. Always consumes nb. Returns 0 or -errno.
+ */
+int ipv4_output_dev(netdev_t *dev, uint32_t src, uint32_t dst, uint8_t protocol, netbuf_t *nb);
+
 /* Is addr one of our interface addresses (or 127/8)? */
 int ipv4_is_local(uint32_t addr);
 

@@ -2,6 +2,7 @@
 #define NET_UDP_H
 
 #include "../types.h"
+#include "netbuf.h"
 
 /* UDP (RFC 768) for SOCK_DGRAM sockets. */
 
@@ -10,6 +11,13 @@
 #define UDP_EPHEMERAL_LAST  65535
 
 void udp_init(void);
+
+/*
+ * Prepends a UDP header (length and checksum over the pseudo header) to
+ * payload nb; the caller sends it with ipv4_output. For the DHCP client,
+ * which sends from 0.0.0.0 and so cannot use a socket.
+ */
+void udp_push_header(netbuf_t *nb, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport);
 
 /*
  * An ICMP error about a datagram we sent (inner = the quoted IP header,

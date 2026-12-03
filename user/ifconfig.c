@@ -4,7 +4,9 @@
 
 /*
  * ifconfig [name]: network interfaces, their addresses, link state and counters.
- * ifconfig name [up|down] [address] [netmask m] [gateway g]: changes them.
+ * ifconfig name [up|down] [address] [netmask m] [gateway g]: changes them
+ * (an address set by hand stops DHCP on that interface).
+ * ifconfig name dhcp: gets the address from a DHCP server again.
  */
 
 static void print_flags(unsigned int flags)
@@ -37,6 +39,13 @@ static void show(const struct netinfo *n)
             printf("  gateway %u.%u.%u.%u", g[0], g[1], g[2], g[3]);
 
         printf("\n");
+
+        if (n->dhcp_lease)
+        {
+            unsigned int s = n->dhcp_lease;
+
+            printf("        dhcp  lease %uh %02um %02us left\n", s / 3600, s / 60 % 60, s % 60);
+        }
     }
 
     if (n->type == NETIF_ETHERNET)
@@ -82,7 +91,8 @@ static int usage(void)
 {
     fprintf(stderr,
             "usage: ifconfig [interface]\n"
-            "       ifconfig interface [up|down] [address] [netmask mask] [gateway addr]\n");
+            "       ifconfig interface [up|down] [address] [netmask mask] [gateway addr]\n"
+            "       ifconfig interface [up] dhcp\n");
     return 2;
 }
 
@@ -101,6 +111,8 @@ static int configure(const char *name, int argc, char **argv)
             cfg.set |= NETCONF_UP;
         else if (strcmp(a, "down") == 0)
             cfg.set |= NETCONF_DOWN;
+        else if (strcmp(a, "dhcp") == 0)
+            cfg.set |= NETCONF_DHCP;
         else if (strcmp(a, "netmask") == 0 && i + 1 < argc)
         {
             if (parse_ipv4(argv[++i], cfg.netmask) != 0)

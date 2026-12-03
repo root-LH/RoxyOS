@@ -1,0 +1,4 @@
+# Fixed names, looked up before DNS (address name [aliases...]).
+127.0.0.1   localhost localhost.localdomain
+10.0.2.2    gateway
+10.0.2.3    dns

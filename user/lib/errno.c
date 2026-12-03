@@ -43,6 +43,7 @@ static const char *const messages[] =
     [ENAMETOOLONG] = "File name too long",
     [ENOSYS]       = "Function not implemented",
     [ENOTEMPTY]    = "Directory not empty",
+    [EBADMSG]      = "Bad message",
     [ENOTSOCK]        = "Socket operation on non-socket",
     [EDESTADDRREQ]    = "Destination address required",
     [EMSGSIZE]        = "Message too long",

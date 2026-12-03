@@ -36,6 +36,23 @@ static uint16_t udp_checksum(uint32_t src, uint32_t dst, const uint8_t *udp, uin
     return inet_csum_fold(inet_csum_add(inet_csum_add(0, pseudo, sizeof(pseudo)), udp, len));
 }
 
+void udp_push_header(netbuf_t *nb, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport)
+{
+    uint8_t *h = netbuf_push(nb, UDP_HLEN);
+    uint16_t len = (uint16_t)nb->len;
+
+    put_be16(h, sport);
+    put_be16(h + 2, dport);
+    put_be16(h + 4, len);
+    put_be16(h + 6, 0);
+
+    /* 0 means "no checksum", so a computed 0 is sent as 0xFFFF. */
+    uint16_t sum = udp_checksum(src, dst, h, len);
+    put_be16(h + 6, sum ? sum : 0xFFFF);
+
+    count(&stats.sent);
+}
+
 static socket_t *find_port(uint16_t port)
 {
     for (socket_t *s = bound; s; s = s->next)
@@ -157,19 +174,7 @@ static int udp_send(socket_t *so, netbuf_t *nb, uint32_t addr, uint16_t port)
         return -ENETUNREACH;
     }
 
-    uint8_t *h = netbuf_push(nb, UDP_HLEN);
-    uint16_t len = (uint16_t)nb->len;
-
-    put_be16(h, so->local_port);
-    put_be16(h + 2, port);
-    put_be16(h + 4, len);
-    put_be16(h + 6, 0);
-
-    /* 0 means "no checksum", so a computed 0 is sent as 0xFFFF. */
-    uint16_t sum = udp_checksum(src, addr, h, len);
-    put_be16(h + 6, sum ? sum : 0xFFFF);
-
-    count(&stats.sent);
+    udp_push_header(nb, src, so->local_port, addr, port);
 
     return ipv4_output(src, addr, IPPROTO_UDP, so->ttl, nb);
 }

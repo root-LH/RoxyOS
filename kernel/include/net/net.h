@@ -17,7 +17,7 @@
 /* Registers the loopback interface and ARP, starts netd. After scheduler_init. */
 void net_init(void);
 
-/* Gives lo 127.0.0.1/8 and eth0 (if any) QEMU's 10.0.2.15/24 via 10.0.2.2. After the drivers. */
+/* Gives lo 127.0.0.1/8 and starts DHCP on eth0 (if any). After the drivers. */
 void net_setup_interfaces(void);
 
 /* netd runs its housekeeping (ARP aging and retries) this often. */

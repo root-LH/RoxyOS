@@ -21,6 +21,7 @@
 #include "include/net/arp.h"
 #include "include/net/byteorder.h"
 #include "include/net/socket.h"
+#include "include/net/dhcp.h"
 
 /* Largest transfer of one read/write call; callers loop for more. */
 #define IO_CHUNK 4096
@@ -821,6 +822,7 @@ static int32_t sys_netinfo(registers_t *r)
     put_be32(info.inet, d->ipv4_addr);
     put_be32(info.netmask, d->ipv4_netmask);
     put_be32(info.gateway, d->ipv4_gateway);
+    info.dhcp_lease = dhcp_lease_left(d);
 
     return to_caller(r->ecx, &info, sizeof(info));
 }
@@ -854,6 +856,13 @@ static int32_t sys_netconfig(registers_t *r)
     if ((cfg.set & NETCONF_UP) && (cfg.set & NETCONF_DOWN))
         return -EINVAL;
 
+    /* DHCP picks the address itself: it cannot be given one too. */
+    if ((cfg.set & NETCONF_DHCP) && (cfg.set & (NETCONF_INET | NETCONF_NETMASK | NETCONF_GATEWAY)))
+        return -EINVAL;
+
+    if ((cfg.set & NETCONF_DHCP) && dev->type != NETDEV_ETHERNET)
+        return -EOPNOTSUPP;
+
     uint32_t addr = (cfg.set & NETCONF_INET) ? get_be32(cfg.inet) : dev->ipv4_addr;
     uint32_t mask = (cfg.set & NETCONF_NETMASK) ? get_be32(cfg.netmask) : dev->ipv4_netmask;
     uint32_t gw = (cfg.set & NETCONF_GATEWAY) ? get_be32(cfg.gateway) : dev->ipv4_gateway;
@@ -867,6 +876,9 @@ static int32_t sys_netconfig(registers_t *r)
         if (gw && (!addr || (gw & mask) != (addr & mask) || gw == addr))
             return -EINVAL;
 
+        /* Set by hand: DHCP must not change it back at the next renewal. */
+        dhcp_stop(dev);
+
         if (addr != dev->ipv4_addr || mask != dev->ipv4_netmask || gw != dev->ipv4_gateway)
             netdev_set_ipv4(dev, addr, mask, gw);
     }
@@ -875,6 +887,9 @@ static int32_t sys_netconfig(registers_t *r)
         netdev_set_up(dev, 1);
     else if (cfg.set & NETCONF_DOWN)
         netdev_set_up(dev, 0);
+
+    if (cfg.set & NETCONF_DHCP)
+        dhcp_start(dev);
 
     return 0;
 }

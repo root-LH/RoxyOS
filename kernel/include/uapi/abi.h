@@ -109,11 +109,14 @@
 #define EADDRNOTAVAIL   99  /* Cannot assign requested address */
 #define ENETDOWN       100  /* Network is down */
 #define ENETUNREACH    101  /* Network is unreachable */
+#define ECONNABORTED   103  /* Software caused connection abort */
+#define ECONNRESET     104  /* Connection reset by peer */
 #define EISCONN        106  /* Transport endpoint is already connected */
 #define ENOTCONN       107  /* Transport endpoint is not connected */
 #define ETIMEDOUT      110  /* Connection timed out */
 #define ECONNREFUSED   111  /* Connection refused */
 #define EHOSTUNREACH   113  /* No route to host */
+#define EALREADY       114  /* Operation already in progress */
 
 /* Largest code; results in [-ERRNO_MAX, -1] are errors. */
 #define ERRNO_MAX     4095
@@ -288,10 +291,13 @@ struct netconfig
 #define SOCKOP_SOCKET       1   /* domain, type, protocol -> fd */
 #define SOCKOP_BIND         2   /* fd, &addr, addrlen */
 #define SOCKOP_CONNECT      3   /* fd, &addr, addrlen */
+#define SOCKOP_LISTEN       4   /* fd, backlog */
+#define SOCKOP_ACCEPT       5   /* fd, &addr (0 = don't care), &addrlen -> new fd */
 #define SOCKOP_GETSOCKNAME  6   /* fd, &addr, &addrlen */
 #define SOCKOP_GETPEERNAME  7   /* fd, &addr, &addrlen */
 #define SOCKOP_SENDTO      11   /* fd, buf, len, flags, &addr (0 = connected), addrlen */
 #define SOCKOP_RECVFROM    12   /* fd, buf, len, flags, &addr (0 = don't care), &addrlen */
+#define SOCKOP_SHUTDOWN    13   /* fd, SHUT_* */
 #define SOCKOP_SETSOCKOPT  14   /* fd, level, name, &value, len */
 #define SOCKOP_GETSOCKOPT  15   /* fd, level, name, &value, &len */
 
@@ -299,7 +305,7 @@ struct netconfig
 #define AF_INET          2
 #define PF_INET          AF_INET
 
-#define SOCK_STREAM      1      /* TCP (not yet) */
+#define SOCK_STREAM      1      /* TCP */
 #define SOCK_DGRAM       2      /* UDP */
 #define SOCK_RAW         3      /* IPPROTO_ICMP only: whole ICMP datagrams (ping) */
 
@@ -321,6 +327,12 @@ struct netconfig
 #define SO_RCVTIMEO      20     /* struct timeval: recv gives up with EAGAIN after this */
 #define SO_SNDTIMEO      21     /* accepted; sends never block yet */
 #define IP_TTL           2      /* level IPPROTO_IP, int 1~255: TTL of what we send */
+#define TCP_NODELAY      1      /* level IPPROTO_TCP, int: accepted; segments are never delayed */
+
+/* shutdown(): which direction to close */
+#define SHUT_RD          0      /* reads return end of file */
+#define SHUT_WR          1      /* send FIN after the data already written */
+#define SHUT_RDWR        2
 
 #define INADDR_ANY       0x00000000u
 #define INADDR_BROADCAST 0xFFFFFFFFu

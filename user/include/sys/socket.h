@@ -5,7 +5,7 @@
 #include "abi.h"    /* AF_INET, SOCK_*, SOL_SOCKET, SO_*, MSG_*, struct sockaddr */
 
 /*
- * BSD sockets, IPv4: SOCK_DGRAM (UDP) and SOCK_RAW with IPPROTO_ICMP.
+ * BSD sockets, IPv4: SOCK_STREAM (TCP), SOCK_DGRAM (UDP) and SOCK_RAW with IPPROTO_ICMP.
  * A socket is a file descriptor: read/write/close/dup work on it.
  * All calls return -1 and set errno on failure.
  */
@@ -20,7 +20,16 @@ typedef unsigned short sa_family_t;
 
 int socket(int domain, int type, int protocol);
 int bind(int fd, const struct sockaddr *addr, socklen_t len);
+
+/* TCP: waits until the connection is made (ECONNREFUSED, ETIMEDOUT after ~31 s). */
 int connect(int fd, const struct sockaddr *addr, socklen_t len);
+
+/* TCP server: listen (backlog up to 16), then accept each connection as a new descriptor. */
+int listen(int fd, int backlog);
+int accept(int fd, struct sockaddr *addr, socklen_t *len);
+
+/* TCP: SHUT_WR sends FIN after what was written (the peer reads end of file), SHUT_RD, SHUT_RDWR. */
+int shutdown(int fd, int how);
 
 ssize_t sendto(int fd, const void *buf, size_t len, int flags,
                const struct sockaddr *to, socklen_t tolen);

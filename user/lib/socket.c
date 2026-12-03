@@ -50,6 +50,24 @@ ssize_t recv(int fd, void *buf, size_t len, int flags)
     return recvfrom(fd, buf, len, flags, 0, 0);
 }
 
+int listen(int fd, int backlog)
+{
+    unsigned int a[2] = { ARG(fd), ARG(backlog) };
+    return socketcall(SOCKOP_LISTEN, a);
+}
+
+int accept(int fd, struct sockaddr *addr, socklen_t *len)
+{
+    unsigned int a[3] = { ARG(fd), ARG(addr), ARG(len) };
+    return socketcall(SOCKOP_ACCEPT, a);
+}
+
+int shutdown(int fd, int how)
+{
+    unsigned int a[2] = { ARG(fd), ARG(how) };
+    return socketcall(SOCKOP_SHUTDOWN, a);
+}
+
 int getsockname(int fd, struct sockaddr *addr, socklen_t *len)
 {
     unsigned int a[3] = { ARG(fd), ARG(addr), ARG(len) };

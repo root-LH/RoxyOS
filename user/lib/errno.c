@@ -56,11 +56,14 @@ static const char *const messages[] =
     [EADDRNOTAVAIL]   = "Cannot assign requested address",
     [ENETDOWN]        = "Network is down",
     [ENETUNREACH]     = "Network is unreachable",
+    [ECONNABORTED]    = "Software caused connection abort",
+    [ECONNRESET]      = "Connection reset by peer",
     [EISCONN]         = "Transport endpoint is already connected",
     [ENOTCONN]        = "Transport endpoint is not connected",
     [ETIMEDOUT]       = "Connection timed out",
     [ECONNREFUSED]    = "Connection refused",
     [EHOSTUNREACH]    = "No route to host",
+    [EALREADY]        = "Operation already in progress",
 };
 
 char *strerror(int code)

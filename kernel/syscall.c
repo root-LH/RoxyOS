@@ -124,7 +124,9 @@ static int32_t sys_write(registers_t *r)
     if (!buf)
         return -ENOMEM;
 
-    int whole = transfers_in_full(file);
+    /* A stream socket takes all of a write, waiting for room as it goes, like a pipe would. */
+    int whole = transfers_in_full(file) ||
+                (file->type == FILE_SOCKET && file->socket->type == SOCK_STREAM);
 
     while (done < len)
     {
@@ -978,11 +980,52 @@ static int32_t sock_new(uint32_t *a)
     return fd;
 }
 
+/* accept(fd, &addr, &addrlen): a new descriptor for the next connection. */
+static int32_t sock_accept_call(socket_t *so, uint32_t *a)
+{
+    socket_t *nso;
+    file_t *file;
+    int err = sock_accept(so, &nso);
+
+    if (err)
+        return err;
+
+    err = file_socket(nso, &file);
+
+    if (err)
+    {
+        sock_close(nso);
+        return err;
+    }
+
+    int fd = fd_install(process_current(), file);
+
+    if (fd < 0)
+    {
+        file_close(file);
+        return fd;
+    }
+
+    if (a[1])
+    {
+        err = sockaddr_to_caller(a[1], a[2], nso->remote_addr, nso->remote_port);
+
+        if (err)
+            return err;                 /* like Linux, the connection is still on fd */
+    }
+
+    return fd;
+}
+
 static int32_t sock_send_call(socket_t *so, uint32_t *a)
 {
     uint32_t len = a[2];
     uint32_t addr;
     uint16_t port;
+
+    /* A stream takes what it can in one call; the caller sends the rest. */
+    if (so->type == SOCK_STREAM && len > SOCK_IO_MAX)
+        len = SOCK_IO_MAX;
 
     if (len > SOCK_IO_MAX)
         return -EMSGSIZE;
@@ -1047,8 +1090,9 @@ static int32_t sys_socketcall(registers_t *r)
     static const uint8_t nargs[] =
     {
         [SOCKOP_SOCKET] = 3, [SOCKOP_BIND] = 3, [SOCKOP_CONNECT] = 3,
+        [SOCKOP_LISTEN] = 2, [SOCKOP_ACCEPT] = 3,
         [SOCKOP_GETSOCKNAME] = 3, [SOCKOP_GETPEERNAME] = 3,
-        [SOCKOP_SENDTO] = 6, [SOCKOP_RECVFROM] = 6,
+        [SOCKOP_SENDTO] = 6, [SOCKOP_RECVFROM] = 6, [SOCKOP_SHUTDOWN] = 2,
         [SOCKOP_SETSOCKOPT] = 5, [SOCKOP_GETSOCKOPT] = 5,
     };
 
@@ -1088,6 +1132,15 @@ static int32_t sys_socketcall(registers_t *r)
         case SOCKOP_GETPEERNAME:
             err = sock_getname(so, op == SOCKOP_GETPEERNAME, &addr, &port);
             return err ? err : sockaddr_to_caller(a[1], a[2], addr, port);
+
+        case SOCKOP_LISTEN:
+            return sock_listen(so, (int)a[1]);
+
+        case SOCKOP_ACCEPT:
+            return sock_accept_call(so, a);
+
+        case SOCKOP_SHUTDOWN:
+            return sock_shutdown(so, (int)a[1]);
 
         case SOCKOP_SENDTO:
             return sock_send_call(so, a);

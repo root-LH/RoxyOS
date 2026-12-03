@@ -34,6 +34,18 @@ typedef struct
 
     /* Detaches the socket from the protocol (before it is freed). */
     void (*close)(struct socket *so);
+
+    /*
+     * Stream sockets (TCP) only; 0 for datagram protocols. send/recv move
+     * bytes (blocking as the flags and SO_RCVTIMEO say); recv returns 0 at
+     * end of stream. accept gives a new, already connected socket.
+     */
+    int (*listen)(struct socket *so, int backlog);
+    int (*accept)(struct socket *so, struct socket **out);
+    int (*shutdown)(struct socket *so, int how);
+    int (*stream_send)(struct socket *so, const void *buf, uint32_t len, int flags);
+    int (*stream_recv)(struct socket *so, void *buf, uint32_t len, int flags);
+    uint32_t (*pending)(struct socket *so);
 } sock_proto_t;
 
 typedef struct socket
@@ -58,9 +70,13 @@ typedef struct socket
     wait_queue_t readable;
 
     struct socket *next;            /* the protocol's list */
+    void *pcb;                      /* TCP: the connection (struct tcb) */
 } socket_t;
 
 int sock_create(int domain, int type, int protocol, socket_t **out);
+
+/* For protocols: a zeroed socket_t (accept makes its new sockets with this). 0 if no memory. */
+socket_t *sock_alloc(int type, int protocol, const sock_proto_t *proto);
 
 /* Detaches from the protocol, drops queued data and frees so. */
 void sock_close(socket_t *so);
@@ -81,6 +97,11 @@ int sock_recvfrom(socket_t *so, void *buf, uint32_t len, int flags,
                   uint32_t *from_addr, uint16_t *from_port);
 
 int sock_getname(socket_t *so, int peer, uint32_t *addr, uint16_t *port);
+
+/* Stream sockets: -EOPNOTSUPP on others. accept waits for a connection (SO_RCVTIMEO: -EAGAIN). */
+int sock_listen(socket_t *so, int backlog);
+int sock_accept(socket_t *so, socket_t **out);
+int sock_shutdown(socket_t *so, int how);
 
 /* Options take and return ints, except SO_RCVTIMEO/SO_SNDTIMEO (two ints: seconds, microseconds). */
 int sock_setsockopt(socket_t *so, int level, int name, const void *value, uint32_t len);

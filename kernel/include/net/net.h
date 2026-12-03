@@ -20,7 +20,7 @@ void net_init(void);
 /* Gives lo 127.0.0.1/8 and starts DHCP on eth0 (if any). After the drivers. */
 void net_setup_interfaces(void);
 
-/* netd runs its housekeeping (ARP aging and retries) this often. */
+/* netd runs its housekeeping (ARP aging and retries, TCP timers) this often. */
 #define NET_TIMER_TICKS (PIT_HZ / 10)       /* 100 ms */
 
 /* Passes nb (payload, nb->protocol set) to the handler for its EtherType. netd only. */

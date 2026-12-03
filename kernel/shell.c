@@ -24,6 +24,7 @@
 #include "include/net/icmp.h"
 #include "include/net/udp.h"
 #include "include/net/dhcp.h"
+#include "include/net/tcp.h"
 
 static void cmd_help(int argc, char **argv);
 static void cmd_clear(int argc, char **argv);
@@ -410,6 +411,7 @@ static void cmd_help(int argc, char **argv)
     printk("  diskread / diskwrite  - Test sector 1536\n");
     printk("  net [test]            - Network interfaces / network self test\n");
     printk("  net dhcp [renew|restart] - DHCP lease, renew it now, or start over\n");
+    printk("  net tcp [drop <n>]    - TCP connections / drop every n-th segment (loss test)\n");
     printk("  ping <a.b.c.d> [n]    - ICMP echo (e.g. ping 10.0.2.2)\n");
     printk("Keys: Up/Down history, Home/End/Del, Ctrl+A/E/U/L, Ctrl+C stops the\n");
     printk("      running program, Ctrl+Alt+Del reboots\n");
@@ -891,6 +893,57 @@ static void cmd_ping(int argc, char **argv)
     kprintf("\n");
 }
 
+/* "a.b.c.d:port" ("*" for address 0 / port 0) into out (24 bytes). */
+static void ksnprint_endpoint(char *out, uint32_t a, uint16_t port)
+{
+    char *p = out;
+
+    if (a == 0)
+    {
+        *p++ = '*';
+    }
+    else
+    {
+        for (int i = 3; i >= 0; i--)
+        {
+            uint32_t v = (a >> (i * 8)) & 0xFF;
+
+            if (v >= 100)
+                *p++ = (char)('0' + v / 100);
+            if (v >= 10)
+                *p++ = (char)('0' + v / 10 % 10);
+
+            *p++ = (char)('0' + v % 10);
+
+            if (i)
+                *p++ = '.';
+        }
+    }
+
+    *p++ = ':';
+
+    if (port == 0)
+    {
+        *p++ = '*';
+    }
+    else
+    {
+        char d[6];
+        int n = 0;
+
+        while (port)
+        {
+            d[n++] = (char)('0' + port % 10);
+            port /= 10;
+        }
+
+        while (n)
+            *p++ = d[--n];
+    }
+
+    *p = '\0';
+}
+
 static void print_ip(const char *label, uint32_t a)
 {
     kprintf("%s%u.%u.%u.%u", label, a >> 24, (a >> 16) & 0xFF, (a >> 8) & 0xFF, a & 0xFF);
@@ -953,6 +1006,62 @@ static void cmd_net_dhcp(int argc, char **argv)
     printk("usage: net dhcp [renew|restart]\n");
 }
 
+static void print_tcp_stats(void)
+{
+    tcp_stats_t ts;
+
+    tcp_get_stats(&ts);
+    kprintf("tcp:  %u active / %u passive opens, %u established, %u timed out\n"
+            "      segments %u received / %u sent, %u bad, %u out of order, %u backlog drops\n"
+            "      retransmits %u (+%u fast), resets %u sent / %u received, %u dropped on purpose\n",
+            ts.active_opens, ts.passive_opens, ts.established, ts.timeouts,
+            ts.segments_received, ts.segments_sent, ts.bad, ts.out_of_order, ts.backlog_drops,
+            ts.retransmits, ts.fast_retransmits, ts.resets_sent, ts.resets_received,
+            ts.debug_drops);
+}
+
+static void cmd_net_tcp(int argc, char **argv)
+{
+    if (argc == 4 && strcmp(argv[2], "drop") == 0)
+    {
+        uint32_t n = 0;
+
+        for (const char *p = argv[3]; *p >= '0' && *p <= '9'; p++)
+            n = n * 10 + (uint32_t)(*p - '0');
+
+        tcp_set_drop(n);
+
+        if (n)
+            kprintf("dropping every %u. TCP segment received\n", n);
+        else
+            kprintf("not dropping TCP segments\n");
+        return;
+    }
+
+    if (argc != 2)
+    {
+        printk("usage: net tcp [drop <n>]   (n = 0: stop dropping)\n");
+        return;
+    }
+
+    tcp_conn_info_t c;
+
+    kprintf("%-21s %-21s %-11s %6s %6s %5s\n", "local", "remote", "state", "sendq", "recvq", "rto");
+
+    for (int i = 0; tcp_get_conn(i, &c); i++)
+    {
+        char l[24], r[24];
+        uint32_t a = c.local_addr, b = c.remote_addr;
+
+        ksnprint_endpoint(l, a, c.local_port);
+        ksnprint_endpoint(r, b, c.remote_port);
+        kprintf("%-21s %-21s %-11s %6u %6u %5u%s\n", l, r, tcp_state_name(c.state),
+                c.send_queued, c.recv_queued, c.rto_ms, c.orphan ? " (closed)" : "");
+    }
+
+    print_tcp_stats();
+}
+
 static void cmd_net(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "test") == 0)
@@ -967,9 +1076,15 @@ static void cmd_net(int argc, char **argv)
         return;
     }
 
+    if (argc > 1 && strcmp(argv[1], "tcp") == 0)
+    {
+        cmd_net_tcp(argc, argv);
+        return;
+    }
+
     if (argc > 1)
     {
-        printk("usage: net [test | dhcp [renew|restart]]\n");
+        printk("usage: net [test | dhcp [renew|restart] | tcp [drop <n>]]\n");
         return;
     }
 
@@ -1047,6 +1162,7 @@ static void cmd_net(int argc, char **argv)
     udp_get_stats(&us);
     kprintf("udp:  %u received, %u delivered, %u sent; dropped: %u bad, %u no port, %u queue full\n",
             us.received, us.delivered, us.sent, us.bad, us.no_port, us.queue_full);
+    print_tcp_stats();
     print_dhcp();
     kprintf("mmio window: %u KB used\n", mmio_window_used() / 1024);
 }

@@ -11,6 +11,7 @@
 #include "../include/net/icmp.h"
 #include "../include/net/udp.h"
 #include "../include/net/dhcp.h"
+#include "../include/net/tcp.h"
 
 netdev_t *loopback_init(void);
 
@@ -139,10 +140,11 @@ static void net_input(netbuf_t *nb)
         net_deliver(dev, nb);
 }
 
-/* Housekeeping that netd runs every NET_TIMER_TICKS (ARP aging and retries). */
+/* Housekeeping that netd runs every NET_TIMER_TICKS (ARP aging and retries, TCP timers). */
 static void net_timer(void)
 {
     arp_timer();
+    tcp_timer();
 }
 
 static void netd_task(void)
@@ -209,6 +211,7 @@ void net_init(void)
     ipv4_init();
     icmp_init();
     udp_init();
+    tcp_init();
     dhcp_init();
 
     process_t *netd = process_create_kernel(netd_task);

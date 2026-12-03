@@ -2,6 +2,7 @@
 #include "../include/net/byteorder.h"
 #include "../include/net/checksum.h"
 #include "../include/net/udp.h"
+#include "../include/net/tcp.h"
 #include "../include/uapi/abi.h"
 #include "../include/wait.h"
 #include "../include/cpu.h"
@@ -261,6 +262,8 @@ static void error_received(netbuf_t *nb, const ipv4_meta_t *ip)
 
     if (inner[9] == IPPROTO_UDP)
         udp_icmp_error(inner, quoted, m[0], m[1]);
+    else if (inner[9] == IPPROTO_TCP)
+        tcp_icmp_error(inner, quoted, m[0], m[1]);
 
     /* About our ping? */
     if (ping.active && !ping.done && inner[9] == IPPROTO_ICMP &&

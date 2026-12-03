@@ -78,8 +78,8 @@ static void test_create(void)
 {
     check("socket(AF_UNIX) -> EAFNOSUPPORT",
           socket(1, SOCK_DGRAM, 0) == -1 && errno == EAFNOSUPPORT);
-    check("socket(SOCK_STREAM) -> EPROTONOSUPPORT (no TCP yet)",
-          socket(AF_INET, SOCK_STREAM, 0) == -1 && errno == EPROTONOSUPPORT);
+    check("socket(SOCK_STREAM, IPPROTO_UDP) -> EPROTONOSUPPORT",
+          socket(AF_INET, SOCK_STREAM, IPPROTO_UDP) == -1 && errno == EPROTONOSUPPORT);
     check("socket(SOCK_RAW, IPPROTO_UDP) -> EPROTONOSUPPORT",
           socket(AF_INET, SOCK_RAW, IPPROTO_UDP) == -1 && errno == EPROTONOSUPPORT);
 

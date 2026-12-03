@@ -1,5 +1,6 @@
 #include "../include/net/socket.h"
 #include "../include/net/ipv4.h"
+#include "../include/net/tcp.h"
 #include "../include/uapi/abi.h"
 #include "../include/memory.h"
 #include "../include/string.h"
@@ -8,6 +9,22 @@
 
 extern const sock_proto_t udp_proto;
 extern const sock_proto_t raw_icmp_proto;
+extern const sock_proto_t tcp_proto;
+
+socket_t *sock_alloc(int type, int protocol, const sock_proto_t *proto)
+{
+    socket_t *so = kmalloc(sizeof(socket_t));
+
+    if (!so)
+        return 0;
+
+    memset(so, 0, sizeof(*so));
+    so->type = type;
+    so->protocol = protocol;
+    so->proto = proto;
+
+    return so;
+}
 
 int sock_create(int domain, int type, int protocol, socket_t **out)
 {
@@ -34,24 +51,31 @@ int sock_create(int domain, int type, int protocol, socket_t **out)
             break;
 
         case SOCK_STREAM:
-            return -EPROTONOSUPPORT;    /* TCP: ROADMAP N6 */
+            if (protocol != 0 && protocol != IPPROTO_TCP)
+                return -EPROTONOSUPPORT;
+
+            protocol = IPPROTO_TCP;
+            proto = &tcp_proto;
+            break;
 
         default:
             return -EINVAL;
     }
 
-    socket_t *so = kmalloc(sizeof(socket_t));
+    socket_t *so = sock_alloc(type, protocol, proto);
 
     if (!so)
         return -ENOMEM;
 
-    memset(so, 0, sizeof(*so));
-    so->type = type;
-    so->protocol = protocol;
-    so->proto = proto;
-
     if (proto->attach)
         proto->attach(so);
+
+    /* TCP: the connection block could not be allocated. */
+    if (type == SOCK_STREAM && !so->pcb)
+    {
+        kfree(so);
+        return -ENOMEM;
+    }
 
     *out = so;
     return 0;
@@ -85,7 +109,8 @@ int sock_connect(socket_t *so, uint32_t addr, uint16_t port)
 int sock_sendto(socket_t *so, const void *buf, uint32_t len, int flags,
                 const uint32_t *to_addr, const uint16_t *to_port)
 {
-    (void)flags;                        /* sends never block */
+    if (so->proto->stream_send)
+        return so->proto->stream_send(so, buf, len, flags);
 
     uint32_t addr;
     uint16_t port;
@@ -126,6 +151,19 @@ int sock_sendto(socket_t *so, const void *buf, uint32_t len, int flags,
 int sock_recvfrom(socket_t *so, void *buf, uint32_t len, int flags,
                   uint32_t *from_addr, uint16_t *from_port)
 {
+    if (so->proto->stream_recv)
+    {
+        int n = so->proto->stream_recv(so, buf, len, flags);
+
+        if (from_addr)
+            *from_addr = so->remote_addr;
+
+        if (from_port)
+            *from_port = so->remote_port;
+
+        return n;
+    }
+
     uint32_t irq = irq_save();
     uint32_t deadline = pit_get_ticks() + so->rcv_timeout;
 
@@ -246,7 +284,25 @@ void sock_set_error(socket_t *so, int err)
 
 uint32_t sock_pending(socket_t *so)
 {
-    return so->rx_bytes;
+    return so->proto->pending ? so->proto->pending(so) : so->rx_bytes;
+}
+
+int sock_listen(socket_t *so, int backlog)
+{
+    return so->proto->listen ? so->proto->listen(so, backlog) : -EOPNOTSUPP;
+}
+
+int sock_accept(socket_t *so, socket_t **out)
+{
+    return so->proto->accept ? so->proto->accept(so, out) : -EOPNOTSUPP;
+}
+
+int sock_shutdown(socket_t *so, int how)
+{
+    if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR)
+        return -EINVAL;
+
+    return so->proto->shutdown ? so->proto->shutdown(so, how) : -EOPNOTSUPP;
 }
 
 /* struct timeval as two 32-bit words. */
@@ -309,6 +365,10 @@ int sock_setsockopt(socket_t *so, int level, int name, const void *value, uint32
         return 0;
     }
 
+    /* Segments are sent as soon as there is data (no Nagle), so this changes nothing. */
+    if (level == IPPROTO_TCP && name == TCP_NODELAY && so->type == SOCK_STREAM)
+        return len < sizeof(int32_t) ? -EINVAL : 0;
+
     return -ENOPROTOOPT;
 }
 
@@ -335,7 +395,7 @@ int sock_getsockopt(socket_t *so, int level, int name, void *value, uint32_t *le
         {
             case SO_TYPE:      v = so->type; break;
             case SO_BROADCAST: v = so->broadcast; break;
-            case SO_RCVBUF:    v = SOCK_RCVBUF; break;
+            case SO_RCVBUF:    v = so->type == SOCK_STREAM ? TCP_RCVBUF : SOCK_RCVBUF; break;
 
             case SO_ERROR:
             {
@@ -353,6 +413,10 @@ int sock_getsockopt(socket_t *so, int level, int name, void *value, uint32_t *le
     else if (level == IPPROTO_IP && name == IP_TTL)
     {
         v = so->ttl ? so->ttl : IPV4_DEFAULT_TTL;
+    }
+    else if (level == IPPROTO_TCP && name == TCP_NODELAY && so->type == SOCK_STREAM)
+    {
+        v = 1;
     }
     else
     {

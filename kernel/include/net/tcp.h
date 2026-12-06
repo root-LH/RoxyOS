@@ -66,6 +66,7 @@ typedef struct
     uint32_t recv_queued;           /* bytes received, not yet read */
     uint32_t rto_ms;
     int orphan;                     /* its socket is closed */
+    const void *so;                 /* its socket (only to compare), 0 = none */
 } tcp_conn_info_t;
 
 int tcp_get_conn(int index, tcp_conn_info_t *out);

@@ -90,3 +90,4 @@ SYSCALL(netinfo,    39)     /* index, &info */
 SYSCALL(arpinfo,    40)     /* slot, &info -> 1 / 0 free / -1 past the end */
 SYSCALL(netconfig,  41)     /* ifname, &config */
 SYSCALL(socketcall, 42)     /* SOCKOP_*, args[] (lib/socket.c) */
+SYSCALL(sockinfo,   43)     /* index, &info -> 0 / -1 past the end */

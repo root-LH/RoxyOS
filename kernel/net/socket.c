@@ -11,6 +11,25 @@ extern const sock_proto_t udp_proto;
 extern const sock_proto_t raw_icmp_proto;
 extern const sock_proto_t tcp_proto;
 
+/* Every socket, for sock_get_info. Changed with interrupts off. */
+static socket_t *all_sockets;
+
+static void sock_unlink(socket_t *so)
+{
+    uint32_t flags = irq_save();
+
+    for (socket_t **link = &all_sockets; *link; link = &(*link)->all_next)
+    {
+        if (*link == so)
+        {
+            *link = so->all_next;
+            break;
+        }
+    }
+
+    irq_restore(flags);
+}
+
 socket_t *sock_alloc(int type, int protocol, const sock_proto_t *proto)
 {
     socket_t *so = kmalloc(sizeof(socket_t));
@@ -22,6 +41,11 @@ socket_t *sock_alloc(int type, int protocol, const sock_proto_t *proto)
     so->type = type;
     so->protocol = protocol;
     so->proto = proto;
+
+    uint32_t flags = irq_save();
+    so->all_next = all_sockets;
+    all_sockets = so;
+    irq_restore(flags);
 
     return so;
 }
@@ -73,6 +97,7 @@ int sock_create(int domain, int type, int protocol, socket_t **out)
     /* TCP: the connection block could not be allocated. */
     if (type == SOCK_STREAM && !so->pcb)
     {
+        sock_unlink(so);
         kfree(so);
         return -ENOMEM;
     }
@@ -90,6 +115,7 @@ void sock_close(socket_t *so)
     so->rx_bytes = 0;
     irq_restore(flags);
 
+    sock_unlink(so);
     kfree(so);
 }
 
@@ -429,4 +455,71 @@ int sock_getsockopt(socket_t *so, int level, int name, void *value, uint32_t *le
     memcpy(value, &v, sizeof(v));
     *len = sizeof(v);
     return 0;
+}
+
+int sock_get_info(int index, sock_info_t *out)
+{
+    if (index < 0)
+        return 0;
+
+    memset(out, 0, sizeof(*out));
+
+    /* TCP: from the connection blocks, which outlive their sockets. */
+    tcp_conn_info_t c;
+    int i = 0;
+
+    while (tcp_get_conn(i, &c))
+    {
+        if (i == index)
+        {
+            out->type = SOCK_STREAM;
+            out->protocol = IPPROTO_TCP;
+            out->local_addr = c.local_addr;
+            out->local_port = c.local_port;
+            out->remote_addr = c.remote_addr;
+            out->remote_port = c.remote_port;
+            out->state = tcp_state_name(c.state);
+            out->recv_queued = c.recv_queued;
+            out->send_queued = c.send_queued;
+            out->so = c.so;
+            return 1;
+        }
+
+        i++;
+    }
+
+    index -= i;
+    out->state = "";
+
+    uint32_t flags = irq_save();
+    socket_t *so = all_sockets;
+
+    for (;; so = so->all_next)
+    {
+        while (so && so->type == SOCK_STREAM)
+            so = so->all_next;
+
+        if (!so || index-- == 0)
+            break;
+    }
+
+    if (so)
+    {
+        out->type = so->type;
+        out->protocol = so->protocol;
+        out->local_addr = so->local_addr;
+        out->local_port = so->local_port;
+
+        if (so->connected)
+        {
+            out->remote_addr = so->remote_addr;
+            out->remote_port = so->remote_port;
+        }
+
+        out->recv_queued = so->rx_bytes;
+        out->so = so;
+    }
+
+    irq_restore(flags);
+    return so != 0;
 }

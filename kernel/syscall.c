@@ -1215,6 +1215,60 @@ static int32_t sys_arpinfo(registers_t *r)
     return to_caller(r->ecx, &info, sizeof(info)) == 0 ? 1 : -EFAULT;
 }
 
+/* A process that has socket so open (the first found), 0 if none. */
+static uint32_t socket_owner(const void *so)
+{
+    uint32_t pid = 0;
+    uint32_t flags = irq_save();
+
+    for (int i = 0; i < MAX_PROCESS && !pid && so; i++)
+    {
+        process_t *proc = process_get_slot(i);
+
+        if (proc->state == PROCESS_UNUSED || proc->state == PROCESS_EXITED)
+            continue;
+
+        for (int fd = 0; fd < PROCESS_MAX_FD; fd++)
+        {
+            file_t *f = proc->files[fd];
+
+            if (f && f->type == FILE_SOCKET && f->socket == so)
+            {
+                pid = proc->pid;
+                break;
+            }
+        }
+    }
+
+    irq_restore(flags);
+    return pid;
+}
+
+/* sockinfo(index, &info): one socket or TCP connection (netstat). */
+static int32_t sys_sockinfo(registers_t *r)
+{
+    sock_info_t s;
+
+    if (!sock_get_info((int)r->ebx, &s))
+        return -ENOENT;
+
+    struct sockinfo info;
+
+    memset(&info, 0, sizeof(info));
+    info.type = (uint32_t)s.type;
+    info.protocol = (uint32_t)s.protocol;
+    put_be32(info.local_addr, s.local_addr);
+    put_be32(info.remote_addr, s.remote_addr);
+    info.local_port = s.local_port;
+    info.remote_port = s.remote_port;
+    copy_name(info.state, s.state, sizeof(info.state));
+    info.recv_queued = s.recv_queued;
+    info.send_queued = s.send_queued;
+    info.pid = socket_owner(s.so);
+
+    return to_caller(r->ecx, &info, sizeof(info)) == 0 ? 0 : -EFAULT;
+}
+
 static const syscall_fn syscall_table[SYSCALL_COUNT] =
 {
     [SYS_WRITE]   = sys_write,
@@ -1260,6 +1314,7 @@ static const syscall_fn syscall_table[SYSCALL_COUNT] =
     [SYS_ARPINFO]   = sys_arpinfo,
     [SYS_NETCONFIG] = sys_netconfig,
     [SYS_SOCKETCALL] = sys_socketcall,
+    [SYS_SOCKINFO]  = sys_sockinfo,
 };
 
 void syscall_handler(registers_t *r)

@@ -1,7 +1,7 @@
 #ifndef _ROXY_H
 #define _ROXY_H
 
-#include "abi.h"    /* struct procinfo, meminfo, statfs, pciinfo, netinfo, arpinfo, netconfig, REBOOT_* */
+#include "abi.h"    /* struct procinfo, meminfo, statfs, pciinfo, netinfo, arpinfo, netconfig, sockinfo, REBOOT_* */
 
 /* RoxyOS system information calls (user/lib/syscall.S). -1 = failure. */
 
@@ -24,6 +24,9 @@ int arpinfo(int slot, struct arpinfo *out);
 
 /* Changes what config->set names on interface ifname (address, netmask, gateway, up/down). */
 int netconfig(const char *ifname, const struct netconfig *config);
+
+/* Socket or TCP connection index (0, 1, ...): 0, or -1 past the last one (ENOENT). */
+int sockinfo(int index, struct sockinfo *out);
 
 /* REBOOT_RESTART or REBOOT_POWEROFF. Returns only on failure. */
 int reboot(int how);

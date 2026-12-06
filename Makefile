@@ -66,10 +66,12 @@ QEMU_FLAGS = -drive format=raw,file=$(BUILD)/os.img \
 
 # 네트워크: e1000 NIC + QEMU user 네트워크(SLIRP: 게스트 10.0.2.15, 게이트웨이 10.0.2.2, DNS 10.0.2.3)
 # 오가는 프레임은 build/net.pcap에 기록 (Wireshark로 열기). NIC 없이 실행하려면 make run NET=0
-# hostfwd: 호스트의 TCP 8080 → OS 안의 80 (예: OS에서 tcptest serve 80, 호스트에서 nc localhost 8080)
+# hostfwd: 호스트의 TCP 8080 → OS 안의 80 (예: OS에서 httpd, 호스트 브라우저에서 http://localhost:8080)
+# tftp: SLIRP 내장 TFTP 서버(10.0.2.2)가 build/tftp를 보여줌 (OS에서 tftp get 파일이름)
 NET ?= 1
+TFTP_DIR = $(BUILD)/tftp
 ifeq ($(NET),1)
-QEMU_FLAGS += -netdev user,id=n0,hostfwd=tcp::8080-:80 -device e1000,netdev=n0 \
+QEMU_FLAGS += -netdev user,id=n0,hostfwd=tcp::8080-:80,tftp=$(TFTP_DIR) -device e1000,netdev=n0 \
               -object filter-dump,id=f0,netdev=n0,file=$(BUILD)/net.pcap
 else
 # 지정하지 않으면 QEMU가 기본 NIC(e1000)를 붙이므로 명시적으로 끔
@@ -238,12 +240,14 @@ $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin \
 QEMU_LOG ?= cpu_reset
 
 run: all
+	@mkdir -p $(TFTP_DIR)
 	$(QEMU) $(QEMU_FLAGS) \
 	-d $(QEMU_LOG) \
 	-D $(BUILD)/qemu.log
 
 # QEMU가 첫 명령에서 멈추고 :$(GDB_PORT)에서 gdb를 기다림. 다른 터미널에서 `make gdb`
 debug: all
+	@mkdir -p $(TFTP_DIR)
 	$(QEMU) $(QEMU_FLAGS) -gdb tcp::$(GDB_PORT) -S
 
 gdb:

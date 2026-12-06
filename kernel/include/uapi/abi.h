@@ -54,8 +54,9 @@
 #define SYS_ARPINFO   40  /* arpinfo(slot, &info) -> 1, 0 if free, -ENOENT past the end */
 #define SYS_NETCONFIG 41  /* netconfig(ifname, &config): address, up/down    */
 #define SYS_SOCKETCALL 42 /* socketcall(SOCKOP_*, args[]): the socket calls  */
+#define SYS_SOCKINFO  43  /* sockinfo(index, &info) -> 0, -ENOENT past the end */
 
-#define SYSCALL_COUNT 43
+#define SYSCALL_COUNT 44
 
 /*
  * Error codes (errno). Numbered as on Linux so ported code that prints
@@ -370,6 +371,26 @@ struct arpinfo
     char ifname[8];
     unsigned int expires;           /* seconds left (reachable) */
     unsigned int pending;           /* frames waiting for the answer */
+};
+
+/*
+ * sockinfo(): one socket or TCP connection (netstat). TCP connections come
+ * first, listeners and connections whose socket is closed included, then
+ * the UDP and raw sockets.
+ */
+struct sockinfo
+{
+    unsigned int type;              /* SOCK_STREAM, SOCK_DGRAM, SOCK_RAW */
+    unsigned int protocol;          /* IPPROTO_TCP, IPPROTO_UDP, IPPROTO_ICMP */
+    unsigned char local_addr[4];    /* 0.0.0.0 = any */
+    unsigned char remote_addr[4];   /* 0.0.0.0 = none */
+    unsigned short local_port;      /* host byte order, 0 = not bound */
+    unsigned short remote_port;     /* 0 = not connected */
+    char state[12];                 /* TCP: "LISTEN", "ESTABLISHED", ...; others: "" */
+    unsigned int recv_queued;       /* bytes received, not yet read */
+    unsigned int send_queued;       /* TCP: bytes written, not yet acknowledged */
+    unsigned int pid;               /* a process that has it open, 0 = none (kernel socket,
+                                       or a closed TCP connection still finishing) */
 };
 
 /*

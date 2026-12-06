@@ -70,6 +70,7 @@ typedef struct socket
     wait_queue_t readable;
 
     struct socket *next;            /* the protocol's list */
+    struct socket *all_next;        /* every socket (sock_get_info) */
     void *pcb;                      /* TCP: the connection (struct tcb) */
 } socket_t;
 
@@ -119,5 +120,23 @@ void sock_set_error(socket_t *so, int err);
 
 /* Bytes waiting (fstat st_size). */
 uint32_t sock_pending(socket_t *so);
+
+/* One socket or TCP connection, for listing (netstat). */
+typedef struct
+{
+    int type;                       /* SOCK_* */
+    int protocol;                   /* IPPROTO_* */
+    uint32_t local_addr, remote_addr;
+    uint16_t local_port, remote_port;
+    const char *state;              /* TCP state name, "" for others */
+    uint32_t recv_queued, send_queued;
+    const void *so;                 /* the socket (only to compare with open files), 0 = none */
+} sock_info_t;
+
+/*
+ * index 0, 1, ...: TCP connections (tcp_get_conn) first, then the other
+ * sockets. Returns 1 filled, 0 past the end.
+ */
+int sock_get_info(int index, sock_info_t *out);
 
 #endif

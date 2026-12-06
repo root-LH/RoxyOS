@@ -1907,6 +1907,7 @@ int tcp_get_conn(int index, tcp_conn_info_t *out)
         out->recv_queued = t->r_len;
         out->rto_ms = t->rto_ms;
         out->orphan = !t->so && !t->listener;
+        out->so = t->so;
     }
 
     kmutex_unlock(&tcp_lock);

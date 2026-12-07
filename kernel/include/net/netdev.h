@@ -4,7 +4,7 @@
 #include "../types.h"
 #include "netbuf.h"
 
-#define NETDEV_MAX      4
+#define NETDEV_MAX      8
 #define NETDEV_NAME_MAX 8
 
 /* netdev_t::type */
@@ -62,6 +62,9 @@ typedef struct netdev
 
 /* Returns the new interface's index, or -1 if the table is full. */
 int netdev_register(netdev_t *dev);
+
+/* The next Ethernet name, "eth0", "eth1", ... (in the order drivers register them). */
+void netdev_ethernet_name(char name[NETDEV_NAME_MAX]);
 
 int netdev_count(void);
 netdev_t *netdev_get(int index);

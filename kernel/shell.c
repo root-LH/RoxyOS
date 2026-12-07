@@ -410,7 +410,7 @@ static void cmd_help(int argc, char **argv)
     printk("  mkfs                  - Format the disk file system\n");
     printk("  diskread / diskwrite  - Test sector 1536\n");
     printk("  net [test]            - Network interfaces / network self test\n");
-    printk("  net dhcp [renew|restart] - DHCP lease, renew it now, or start over\n");
+    printk("  net dhcp [renew|restart [if]] - DHCP leases, renew now, or start over\n");
     printk("  net tcp [drop <n>]    - TCP connections / drop every n-th segment (loss test)\n");
     printk("  ping <a.b.c.d> [n]    - ICMP echo (e.g. ping 10.0.2.2)\n");
     printk("Keys: Up/Down history, Home/End/Del, Ctrl+A/E/U/L, Ctrl+C stops the\n");
@@ -951,29 +951,42 @@ static void print_ip(const char *label, uint32_t a)
 
 static void print_dhcp(void)
 {
-    dhcp_info_t di;
     dhcp_stats_t ds;
+    int any = 0;
 
-    dhcp_get_info(&di);
     dhcp_get_stats(&ds);
 
-    kprintf("dhcp: %s %s", di.ifname[0] ? di.ifname : "-", dhcp_state_name(di.state));
-
-    if (di.addr)
+    for (int n = 0; n < netdev_count(); n++)
     {
-        print_ip(" ", di.addr);
-        print_ip(" from ", di.server);
+        dhcp_info_t di;
 
-        if (di.lease == 0xFFFFFFFF)
-            kprintf(", lease forever");
-        else
-            kprintf(", lease %us, %us left, renew in %us", di.lease, di.lease_left, di.renew_left);
+        if (dhcp_get_info(netdev_get(n), &di) != 0)
+            continue;
 
-        for (uint32_t i = 0; i < di.dns_count; i++)
-            print_ip(i ? ", " : "\n      dns ", di.dns[i]);
+        kprintf("%s %s %s", any ? "     " : "dhcp:", di.ifname, dhcp_state_name(di.state));
+        any = 1;
+
+        if (di.addr)
+        {
+            print_ip(" ", di.addr);
+            print_ip(" from ", di.server);
+
+            if (di.lease == 0xFFFFFFFF)
+                kprintf(", lease forever");
+            else
+                kprintf(", lease %us, %us left, renew in %us", di.lease, di.lease_left, di.renew_left);
+
+            for (uint32_t i = 0; i < di.dns_count; i++)
+                print_ip(i ? ", " : "\n      dns ", di.dns[i]);
+        }
+
+        kprintf("\n");
     }
 
-    kprintf("\n      discover %u, offer %u, request %u, ack %u, nak %u, bad %u\n",
+    if (!any)
+        kprintf("dhcp: off\n");
+
+    kprintf("      discover %u, offer %u, request %u, ack %u, nak %u, bad %u\n",
             ds.discovers, ds.offers, ds.requests, ds.acks, ds.naks, ds.bad);
 }
 
@@ -985,25 +998,32 @@ static void cmd_net_dhcp(int argc, char **argv)
         return;
     }
 
-    if (argc == 3 && strcmp(argv[2], "renew") == 0)
+    netdev_t *dev = 0;
+
+    if (argc == 4 && !(dev = netdev_find(argv[3])))
     {
-        if (dhcp_renew() != 0)
+        kprintf("net dhcp: no interface %s\n", argv[3]);
+        return;
+    }
+
+    if ((argc == 3 || argc == 4) && strcmp(argv[2], "renew") == 0)
+    {
+        if (dhcp_renew(dev) != 0)
             printk("net dhcp: no lease to renew\n");
         return;
     }
 
-    if (argc == 3 && strcmp(argv[2], "restart") == 0)
+    if ((argc == 3 || argc == 4) && strcmp(argv[2], "restart") == 0)
     {
-        netdev_t *eth0 = netdev_find("eth0");
+        if (!dev)
+            dev = netdev_find("eth0");
 
-        if (!eth0)
-            printk("net dhcp: no eth0\n");
-        else
-            dhcp_start(eth0);
+        if (!dev || dhcp_start(dev) != 0)
+            printk("net dhcp: cannot start DHCP there\n");
         return;
     }
 
-    printk("usage: net dhcp [renew|restart]\n");
+    printk("usage: net dhcp [renew|restart [interface]]\n");
 }
 
 static void print_tcp_stats(void)
@@ -1012,10 +1032,12 @@ static void print_tcp_stats(void)
 
     tcp_get_stats(&ts);
     kprintf("tcp:  %u active / %u passive opens, %u established, %u timed out\n"
-            "      segments %u received / %u sent, %u bad, %u out of order, %u backlog drops\n"
+            "      segments %u received / %u sent, %u bad, %u backlog drops\n"
+            "      out of order %u (%u not kept)\n"
             "      retransmits %u (+%u fast), resets %u sent / %u received, %u dropped on purpose\n",
             ts.active_opens, ts.passive_opens, ts.established, ts.timeouts,
-            ts.segments_received, ts.segments_sent, ts.bad, ts.out_of_order, ts.backlog_drops,
+            ts.segments_received, ts.segments_sent, ts.bad, ts.backlog_drops,
+            ts.out_of_order, ts.ooo_dropped,
             ts.retransmits, ts.fast_retransmits, ts.resets_sent, ts.resets_received,
             ts.debug_drops);
 }
@@ -1149,9 +1171,11 @@ static void cmd_net(int argc, char **argv)
     icmp_get_stats(&cs);
 
     kprintf("ipv4: %u received, %u delivered, %u sent; dropped: %u bad header, %u checksum,\n"
-            "      %u not for us, %u fragments, %u unknown protocol, %u no route, %u too big\n",
+            "      %u not for us, %u unknown protocol, %u no route, %u too big\n"
+            "      fragments %u received / %u sent, %u reassembled, %u reassembly failed\n",
             is.received, is.delivered, is.sent, is.bad_header, is.bad_checksum, is.not_for_us,
-            is.fragments, is.unknown_protocol, is.no_route, is.too_big);
+            is.unknown_protocol, is.no_route, is.too_big, is.fragments, is.fragments_sent,
+            is.reassembled, is.reass_failed);
     kprintf("icmp: %u received (%u bad), echo %u requests / %u replies sent / %u replies,\n"
             "      errors %u received / %u sent\n",
             cs.received, cs.bad, cs.echo_requests, cs.echo_replies_sent, cs.echo_replies,

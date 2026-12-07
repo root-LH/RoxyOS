@@ -176,10 +176,14 @@ static void test_datagrams(void)
     check("SO_RCVTIMEO 200 ms -> EAGAIN after ~200 ms",
           n == -1 && errno == EAGAIN && waited >= 190 && waited <= 400);
 
-    char big[2000];
-    memset(big, 'x', sizeof(big));
-    check("2000-byte datagram -> EMSGSIZE",
-          sendto(b, big, sizeof(big), 0, SA(to), sizeof(to)) == -1 && errno == EMSGSIZE);
+    /* 65507 bytes: UDP header and data in the largest IP datagram; past that, EMSGSIZE. */
+    char *big = malloc(65508), *back = malloc(65508);
+
+    for (int i = 0; i < 65508; i++)
+        big[i] = (char)(i * 7 + i / 251);
+
+    check("65508-byte datagram -> EMSGSIZE",
+          sendto(b, big, 65508, 0, SA(to), sizeof(to)) == -1 && errno == EMSGSIZE);
 
     check("write on an unconnected socket -> EDESTADDRREQ",
           write(b, "x", 1) == -1 && errno == EDESTADDRREQ);
@@ -191,8 +195,22 @@ static void test_datagrams(void)
     /* 1472 bytes: the most that fits in one 1500-byte IP datagram. */
     n = sendto(b, big, 1472, 0, SA(to), sizeof(to));
     set_timeout_ms(a, 1000);
-    n2 = recv(a, big, sizeof(big), 0);
+    n2 = recv(a, back, 65508, 0);
     check("1472-byte datagram arrives whole", n == 1472 && n2 == 1472);
+
+    /* Larger ones go out in IP fragments (loopback MTU 1500) and are put back together. */
+    n = sendto(b, big, 3000, 0, SA(to), sizeof(to));
+    n2 = recv(a, back, 65508, 0);
+    check("3000-byte datagram: 3 fragments, arrives whole",
+          n == 3000 && n2 == 3000 && memcmp(big, back, 3000) == 0);
+
+    n = sendto(b, big, 65507, 0, SA(to), sizeof(to));
+    n2 = recv(a, back, 65508, 0);
+    check("65507-byte datagram: 45 fragments, arrives whole",
+          n == 65507 && n2 == 65507 && memcmp(big, back, 65507) == 0);
+
+    free(big);
+    free(back);
 
     close(a);
     close(b);

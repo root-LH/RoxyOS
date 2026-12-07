@@ -84,29 +84,39 @@ typedef struct
 } reply_t;
 
 /*
- * The client's state. start/stop change dev and bump gen; the thread
- * notices a new gen at its next wait and starts over (or goes idle).
- * Applying an address happens under `lock` with gen checked, so an
- * address the user just set by hand is never overwritten.
+ * One client per Ethernet interface (slot = the interface's index), each
+ * with its own thread and its own socket on UDP port 68, tied to that
+ * interface. start/stop set `enabled` and bump gen; the thread notices a
+ * new gen at its next wait and starts over (or goes idle). Applying an
+ * address happens under `lock` with gen checked, so an address the user
+ * just set by hand is never overwritten.
  */
-static struct
+typedef struct
 {
-    netdev_t *dev;
+    netdev_t *dev;                  /* 0 = slot never used */
+    process_t *thread;
+    socket_t *sock;                 /* UDP port 68 on dev: everything servers send us */
+    wait_queue_t wake;
     uint32_t gen;
+    int enabled;
     int state;
     int renew_now;
-    char ifname[NETDEV_NAME_MAX];
 
     reply_t lease;                  /* the current one (BOUND and later) */
     uint32_t bound_tick;            /* when it started */
-} st;
 
+    uint32_t dns[DHCP_DNS_MAX];     /* name servers it got (its part of resolv.conf) */
+    uint32_t dns_count;
+    int dns_fallback;
+
+    uint8_t rx_buf[1500];
+} client_t;
+
+static client_t clients[NETDEV_MAX];
 static kmutex_t lock = KMUTEX_INIT;
-static wait_queue_t wake = WAIT_QUEUE_INIT;
-static socket_t *sock;              /* UDP port 68: everything servers send us */
+static kmutex_t resolv_lock = KMUTEX_INIT;
 static dhcp_stats_t stats;
 static uint32_t xid_seed;
-static uint8_t rx_buf[1500];
 
 static void count(uint32_t *counter)
 {
@@ -134,18 +144,18 @@ const char *dhcp_state_name(int state)
     }
 }
 
-static int cancelled(uint32_t gen)
+static int cancelled(client_t *c, uint32_t gen)
 {
-    return st.gen != gen;
+    return c->gen != gen;
 }
 
 /* Wakes the thread out of a socket wait (start, stop, renew). */
-static void poke(void)
+static void poke(client_t *c)
 {
-    wait_queue_wake_all(&wake);
+    wait_queue_wake_all(&c->wake);
 
-    if (sock)
-        sock_set_error(sock, -EINTR);
+    if (c->sock)
+        sock_set_error(c->sock, -EINTR);
 }
 
 /* A transaction id nobody else is likely to use (xorshift over ticks and the MAC). */
@@ -373,12 +383,12 @@ static int parse(const netdev_t *dev, const uint8_t *m, uint32_t len, uint32_t x
  * want_b (-1: none, just wait). Returns 1 with *r filled, 0 at the
  * deadline or when asked to renew, -1 if start/stop cancelled the run.
  */
-static int wait_reply(netdev_t *dev, uint32_t gen, uint32_t xid, int want_a, int want_b,
+static int wait_reply(client_t *c, uint32_t gen, uint32_t xid, int want_a, int want_b,
                       uint32_t deadline, reply_t *r)
 {
     for (;;)
     {
-        if (cancelled(gen))
+        if (cancelled(c, gen))
             return -1;
 
         int32_t left = (int32_t)(deadline - pit_get_ticks());
@@ -389,20 +399,20 @@ static int wait_reply(netdev_t *dev, uint32_t gen, uint32_t xid, int want_a, int
         uint32_t from;
         uint16_t port;
 
-        sock->rcv_timeout = (uint32_t)left;
+        c->sock->rcv_timeout = (uint32_t)left;
 
-        int n = sock_recvfrom(sock, rx_buf, sizeof(rx_buf), 0, &from, &port);
+        int n = sock_recvfrom(c->sock, c->rx_buf, sizeof(c->rx_buf), 0, &from, &port);
 
         if (n < 0)
         {
             /* -EAGAIN: the deadline; -EINTR: poked (cancel or renew). */
-            if (n == -EINTR && st.renew_now && !cancelled(gen))
+            if (n == -EINTR && c->renew_now && !cancelled(c, gen))
                 return 0;
 
             continue;
         }
 
-        if (port != DHCP_SERVER_PORT || parse(dev, rx_buf, (uint32_t)n, xid, r) != 0)
+        if (port != DHCP_SERVER_PORT || parse(c->dev, c->rx_buf, (uint32_t)n, xid, r) != 0)
         {
             count(&stats.bad);
             continue;
@@ -423,11 +433,13 @@ static int wait_reply(netdev_t *dev, uint32_t gen, uint32_t xid, int want_a, int
 /* ---- Applying ---- */
 
 /* Configures dev unless the run was cancelled. Returns 0, or -1 if cancelled. */
-static int apply(netdev_t *dev, uint32_t gen, uint32_t addr, uint32_t mask, uint32_t gw)
+static int apply(client_t *c, uint32_t gen, uint32_t addr, uint32_t mask, uint32_t gw)
 {
+    netdev_t *dev = c->dev;
+
     kmutex_lock(&lock);
 
-    if (cancelled(gen))
+    if (cancelled(c, gen))
     {
         kmutex_unlock(&lock);
         return -1;
@@ -469,16 +481,52 @@ static void append_dec(char *buf, uint32_t *len, uint32_t v)
     append(buf, len, s);
 }
 
-/* Writes /etc/resolv.conf with these name servers, unless it already says exactly that. */
-static void write_resolv_conf(const netdev_t *dev, const uint32_t *dns, uint32_t n, int fallback)
+/*
+ * Rewrites /etc/resolv.conf from every interface's name servers (in
+ * interface order, without repeats, at most DHCP_DNS_MAX), unless it
+ * already says exactly that. Nothing is written while no interface has any.
+ */
+static void update_resolv_conf(void)
 {
+    uint32_t dns[DHCP_DNS_MAX];
+    uint32_t n = 0;
     char text[256];
     uint32_t len = 0;
 
-    append(text, &len, fallback ? "# Fallback written" : "# Written");
-    append(text, &len, " by the kernel DHCP client (");
-    append(text, &len, dev->name);
+    kmutex_lock(&resolv_lock);
+
+    append(text, &len, "# Written by the kernel DHCP client (");
+
+    for (int i = 0; i < NETDEV_MAX; i++)
+    {
+        client_t *c = &clients[i];
+
+        if (!c->dev || !c->dns_count)
+            continue;
+
+        append(text, &len, n ? ", " : "");
+        append(text, &len, c->dev->name);
+        append(text, &len, c->dns_fallback ? " fallback" : "");
+
+        for (uint32_t k = 0; k < c->dns_count && n < DHCP_DNS_MAX; k++)
+        {
+            int seen = 0;
+
+            for (uint32_t m = 0; m < n; m++)
+                seen |= dns[m] == c->dns[k];
+
+            if (!seen)
+                dns[n++] = c->dns[k];
+        }
+    }
+
     append(text, &len, ")\n");
+
+    if (n == 0)
+    {
+        kmutex_unlock(&resolv_lock);
+        return;
+    }
 
     for (uint32_t i = 0; i < n; i++)
     {
@@ -493,31 +541,48 @@ static void write_resolv_conf(const netdev_t *dev, const uint32_t *dns, uint32_t
 
     uint8_t *old;
     uint32_t old_len;
+    int same = 0;
 
     if (vfs_read_all(RESOLV_CONF, &old, &old_len) == 0)
     {
-        int same = old_len == len && memcmp(old, text, len) == 0;
-
+        same = old_len == len && memcmp(old, text, len) == 0;
         kfree(old);
-
-        if (same)
-            return;
     }
 
-    vfs_mkdir("/etc");      /* fails harmlessly if it exists */
-
-    file_t *f = file_open(RESOLV_CONF, O_WRONLY | O_CREAT | O_TRUNC);
-
-    if (!f)
+    if (!same)
     {
-        klog("[dhcp] cannot write " RESOLV_CONF "\n");
-        return;
+        vfs_mkdir("/etc");      /* fails harmlessly if it exists */
+
+        file_t *f = file_open(RESOLV_CONF, O_WRONLY | O_CREAT | O_TRUNC);
+
+        if (!f)
+        {
+            klog("[dhcp] cannot write " RESOLV_CONF "\n");
+        }
+        else
+        {
+            if (file_write(f, text, len) != (int)len)
+                klog("[dhcp] writing " RESOLV_CONF " failed\n");
+
+            file_close(f);
+        }
     }
 
-    if (file_write(f, text, len) != (int)len)
-        klog("[dhcp] writing " RESOLV_CONF " failed\n");
+    kmutex_unlock(&resolv_lock);
+}
 
-    file_close(f);
+/* Sets c's part of resolv.conf and rewrites the file. */
+static void set_dns(client_t *c, const uint32_t *dns, uint32_t n, int fallback)
+{
+    if (n > DHCP_DNS_MAX)
+        n = DHCP_DNS_MAX;
+
+    for (uint32_t i = 0; i < n; i++)
+        c->dns[i] = dns[i];
+
+    c->dns_count = n;
+    c->dns_fallback = fallback;
+    update_resolv_conf();
 }
 
 static void log_lease(const netdev_t *dev, const reply_t *r)
@@ -541,8 +606,9 @@ static void log_lease(const netdev_t *dev, const reply_t *r)
 }
 
 /* Starts using an acknowledged lease. Returns 0, or -1 if cancelled. */
-static int bind_lease(netdev_t *dev, uint32_t gen, const reply_t *ack, uint32_t started)
+static int bind_lease(client_t *c, uint32_t gen, const reply_t *ack, uint32_t started)
 {
+    netdev_t *dev = c->dev;
     reply_t r = *ack;
 
     if (r.lease != LEASE_FOREVER)
@@ -559,19 +625,19 @@ static int bind_lease(netdev_t *dev, uint32_t gen, const reply_t *ack, uint32_t 
         r.lease = lease;
     }
 
-    if (apply(dev, gen, r.yiaddr, r.netmask, r.router) != 0)
+    if (apply(c, gen, r.yiaddr, r.netmask, r.router) != 0)
         return -1;
 
     uint32_t flags = irq_save();
-    st.lease = r;
-    st.bound_tick = started;
-    st.state = DHCP_BOUND;
+    c->lease = r;
+    c->bound_tick = started;
+    c->state = DHCP_BOUND;
     irq_restore(flags);
 
     log_lease(dev, ack);
 
     if (r.dns_count)
-        write_resolv_conf(dev, r.dns, r.dns_count, 0);
+        set_dns(c, r.dns, r.dns_count, 0);
 
     return 0;
 }
@@ -583,8 +649,9 @@ static int bind_lease(netdev_t *dev, uint32_t gen, const reply_t *ack, uint32_t 
  * offer, asks for it. Returns 1 with *ack filled, 0 if no server agreed,
  * -1 if cancelled. *started = when the accepted request went out.
  */
-static int acquire(netdev_t *dev, uint32_t gen, reply_t *ack, uint32_t *started)
+static int acquire(client_t *c, uint32_t gen, reply_t *ack, uint32_t *started)
 {
+    netdev_t *dev = c->dev;
     uint32_t begin = pit_get_ticks();
 
     for (int round = 0; round < ROUNDS; round++)
@@ -593,7 +660,7 @@ static int acquire(netdev_t *dev, uint32_t gen, reply_t *ack, uint32_t *started)
         reply_t offer;
         int r = 0;
 
-        st.state = DHCP_SELECTING;
+        c->state = DHCP_SELECTING;
 
         for (int t = 0; t < TRIES && r == 0; t++)
         {
@@ -602,7 +669,7 @@ static int acquire(netdev_t *dev, uint32_t gen, reply_t *ack, uint32_t *started)
             /* Ask for the address we have (after a restart, or a reboot with one set). */
             send_msg(dev, DHCPDISCOVER, xid, secs, 0, dev->ipv4_addr, 0, IPV4_BROADCAST);
 
-            r = wait_reply(dev, gen, xid, DHCPOFFER, -1,
+            r = wait_reply(c, gen, xid, DHCPOFFER, -1,
                            pit_get_ticks() + ms_to_ticks(FIRST_WAIT_MS << t), &offer);
 
             if (r < 0)
@@ -612,7 +679,7 @@ static int acquire(netdev_t *dev, uint32_t gen, reply_t *ack, uint32_t *started)
         if (r == 0)
             return 0;                   /* nobody offered anything */
 
-        st.state = DHCP_REQUESTING;
+        c->state = DHCP_REQUESTING;
         r = 0;
 
         for (int t = 0; t < TRIES && r == 0; t++)
@@ -622,7 +689,7 @@ static int acquire(netdev_t *dev, uint32_t gen, reply_t *ack, uint32_t *started)
             *started = pit_get_ticks();
             send_msg(dev, DHCPREQUEST, xid, secs, 0, offer.yiaddr, offer.server, IPV4_BROADCAST);
 
-            r = wait_reply(dev, gen, xid, DHCPACK, DHCPNAK,
+            r = wait_reply(c, gen, xid, DHCPACK, DHCPNAK,
                            pit_get_ticks() + ms_to_ticks(FIRST_WAIT_MS << t), ack);
 
             if (r < 0)
@@ -643,17 +710,19 @@ static int acquire(netdev_t *dev, uint32_t gen, reply_t *ack, uint32_t *started)
  * BOUND -> RENEWING -> REBINDING until the lease is lost. Returns 0 when
  * it expires or a server refuses it, -1 if cancelled.
  */
-static int keep_lease(netdev_t *dev, uint32_t gen)
+static int keep_lease(client_t *c, uint32_t gen)
 {
+    netdev_t *dev = c->dev;
+
     for (;;)
     {
-        reply_t cur = st.lease;
-        uint32_t base = st.bound_tick;
+        reply_t cur = c->lease;
+        uint32_t base = c->bound_tick;
 
         if (cur.lease == LEASE_FOREVER)
         {
             /* Nothing to renew: sleep until start/stop. */
-            while (wait_reply(dev, gen, 0, -1, -1, pit_get_ticks() + 3600 * PIT_HZ, &cur) >= 0)
+            while (wait_reply(c, gen, 0, -1, -1, pit_get_ticks() + 3600 * PIT_HZ, &cur) >= 0)
                 ;
             return -1;
         }
@@ -663,15 +732,15 @@ static int keep_lease(netdev_t *dev, uint32_t gen)
         uint32_t end = base + cur.lease * PIT_HZ;
 
         /* BOUND: until T1, or until "net dhcp renew". */
-        while ((int32_t)(t1 - pit_get_ticks()) > 0 && !st.renew_now)
+        while ((int32_t)(t1 - pit_get_ticks()) > 0 && !c->renew_now)
         {
-            if (wait_reply(dev, gen, 0, -1, -1, t1, &cur) < 0)
+            if (wait_reply(c, gen, 0, -1, -1, t1, &cur) < 0)
                 return -1;
         }
 
-        if (st.renew_now)
+        if (c->renew_now)
         {
-            st.renew_now = 0;
+            c->renew_now = 0;
             t1 = pit_get_ticks();
 
             /* A forced renew counts the time left from now, so it gets its full tries. */
@@ -700,14 +769,14 @@ static int keep_lease(netdev_t *dev, uint32_t gen)
             if ((int32_t)(limit - (now + wait)) < 0)
                 wait = limit - now;
 
-            st.state = rebinding ? DHCP_REBINDING : DHCP_RENEWING;
+            c->state = rebinding ? DHCP_REBINDING : DHCP_RENEWING;
 
             uint32_t sent = pit_get_ticks();
 
             send_msg(dev, DHCPREQUEST, xid, 0, cur.yiaddr, 0, 0,
                      rebinding || !cur.server ? IPV4_BROADCAST : cur.server);
 
-            r = wait_reply(dev, gen, xid, DHCPACK, DHCPNAK, now + wait, &ack);
+            r = wait_reply(c, gen, xid, DHCPACK, DHCPNAK, now + wait, &ack);
 
             if (r < 0)
                 return -1;
@@ -715,7 +784,7 @@ static int keep_lease(netdev_t *dev, uint32_t gen)
             if (r == 1 && ack.type == DHCPACK)
             {
                 /* A renewal that changes the address is a new lease all the same. */
-                if (bind_lease(dev, gen, &ack, sent) != 0)
+                if (bind_lease(c, gen, &ack, sent) != 0)
                     return -1;
                 break;
             }
@@ -735,70 +804,109 @@ static int keep_lease(netdev_t *dev, uint32_t gen)
     }
 }
 
-/* No server: QEMU's fixed setup, if the interface has no address of its own. */
-static void fall_back(netdev_t *dev, uint32_t gen)
+/* The first Ethernet interface: the one QEMU's fixed setup is for. */
+static int first_ethernet(const netdev_t *dev)
 {
-    if (dev->ipv4_addr)
+    for (int i = 0; i < netdev_count(); i++)
+    {
+        netdev_t *d = netdev_get(i);
+
+        if (d->type == NETDEV_ETHERNET)
+            return d == dev;
+    }
+
+    return 0;
+}
+
+/*
+ * No server: QEMU's fixed setup, if this is the first Ethernet interface
+ * and it has no address of its own. Others keep what they have.
+ */
+static void fall_back(client_t *c, uint32_t gen)
+{
+    netdev_t *dev = c->dev;
+
+    if (dev->ipv4_addr || !first_ethernet(dev))
     {
         klog("[dhcp] %s: no DHCP server answered, keeping the current address\n", dev->name);
-        st.state = dev->ipv4_addr == FALLBACK_ADDR && dev->ipv4_netmask == FALLBACK_MASK
+        c->state = dev->ipv4_addr == FALLBACK_ADDR && dev->ipv4_netmask == FALLBACK_MASK
                    ? DHCP_FALLBACK : DHCP_OFF;
         return;
     }
 
-    if (apply(dev, gen, FALLBACK_ADDR, FALLBACK_MASK, FALLBACK_GATEWAY) != 0)
+    if (apply(c, gen, FALLBACK_ADDR, FALLBACK_MASK, FALLBACK_GATEWAY) != 0)
         return;
 
     uint32_t dns = FALLBACK_DNS;
 
-    st.state = DHCP_FALLBACK;
+    c->state = DHCP_FALLBACK;
     klog("[dhcp] %s: no DHCP server answered, using the static fallback\n", dev->name);
-    write_resolv_conf(dev, &dns, 1, 1);
+    set_dns(c, &dns, 1, 1);
 }
 
-static void run(netdev_t *dev, uint32_t gen)
+static void run(client_t *c, uint32_t gen)
 {
     for (;;)
     {
         reply_t ack;
         uint32_t started = 0;
-        int r = acquire(dev, gen, &ack, &started);
+        int r = acquire(c, gen, &ack, &started);
 
         if (r < 0)
             return;
 
         if (r == 0)
         {
-            fall_back(dev, gen);
+            fall_back(c, gen);
             return;
         }
 
-        if (bind_lease(dev, gen, &ack, started) != 0 || keep_lease(dev, gen) != 0)
+        if (bind_lease(c, gen, &ack, started) != 0 || keep_lease(c, gen) != 0)
             return;
 
-        /* The lease is gone: stop using the address, then look for a new one. */
-        if (apply(dev, gen, 0, 0, 0) != 0)
+        /* The lease is gone: stop using the address and its name servers, then look again. */
+        set_dns(c, 0, 0, 0);
+
+        if (apply(c, gen, 0, 0, 0) != 0)
             return;
     }
 }
 
+/* The thread of one client: it finds its slot by its own process. */
 static void dhcp_task(void)
 {
-    int err = sock_create(AF_INET, SOCK_DGRAM, IPPROTO_UDP, &sock);
+    client_t *c = 0;
+
+    for (int i = 0; i < NETDEV_MAX && !c; i++)
+    {
+        if (clients[i].thread == process_current())
+            c = &clients[i];
+    }
+
+    socket_t *so = 0;
+    int err = c ? sock_create(AF_INET, SOCK_DGRAM, IPPROTO_UDP, &so) : -EINVAL;
 
     if (err == 0)
-        err = sock_bind(sock, 0, DHCP_CLIENT_PORT);
+    {
+        so->bound_dev = c->dev;
+        err = sock_bind(so, 0, DHCP_CLIENT_PORT);
+    }
 
     if (err)
     {
-        klog("[dhcp] cannot open UDP port %u (%d)\n", DHCP_CLIENT_PORT, err);
+        klog("[dhcp] %s: cannot open UDP port %u (%d)\n", c ? c->dev->name : "?",
+             DHCP_CLIENT_PORT, err);
 
-        if (sock)
-            sock_close(sock);
+        if (so)
+            sock_close(so);
 
-        sock = 0;
+        if (c)
+            c->thread = 0;
+
         process_exit(1);
     }
+
+    c->sock = so;
 
     uint32_t done = 0;              /* the gen we last ran (or stopped) for */
 
@@ -806,19 +914,19 @@ static void dhcp_task(void)
     {
         uint32_t flags = irq_save();
 
-        while (st.gen == done)
-            wait_queue_sleep(&wake, 0);
+        while (c->gen == done)
+            wait_queue_sleep(&c->wake, 0);
 
-        uint32_t gen = st.gen;
-        netdev_t *dev = st.dev;
+        uint32_t gen = c->gen;
+        int enabled = c->enabled;
 
         irq_restore(flags);
 
         /* A stale wake-up (from a poke while idle) must not cancel the next wait. */
-        sock->error = 0;
+        so->error = 0;
 
-        if (dev)
-            run(dev, gen);
+        if (enabled)
+            run(c, gen);
 
         done = gen;
     }
@@ -826,36 +934,58 @@ static void dhcp_task(void)
 
 int dhcp_start(netdev_t *dev)
 {
-    if (dev->type != NETDEV_ETHERNET)
+    if (dev->type != NETDEV_ETHERNET || dev->index < 0 || dev->index >= NETDEV_MAX)
         return -EOPNOTSUPP;
+
+    client_t *c = &clients[dev->index];
 
     kmutex_lock(&lock);
 
-    st.dev = dev;
-    st.gen++;
-    st.state = DHCP_SELECTING;
-    st.renew_now = 0;
-    memset(&st.lease, 0, sizeof(st.lease));
-    memcpy(st.ifname, dev->name, NETDEV_NAME_MAX);
+    if (!c->thread)
+    {
+        c->dev = dev;
+        c->thread = process_create_kernel(dhcp_task);
+
+        if (!c->thread)
+        {
+            kmutex_unlock(&lock);
+            klog("[dhcp] %s: cannot start a thread\n", dev->name);
+            return -ENOMEM;
+        }
+
+        process_set_name(c->thread, "dhcp");
+        scheduler_add(c->thread);
+    }
+
+    c->enabled = 1;
+    c->gen++;
+    c->state = DHCP_SELECTING;
+    c->renew_now = 0;
+    memset(&c->lease, 0, sizeof(c->lease));
 
     kmutex_unlock(&lock);
 
     klog("[dhcp] %s: starting\n", dev->name);
-    poke();
+    poke(c);
     return 0;
 }
 
 void dhcp_stop(netdev_t *dev)
 {
+    if (dev->index < 0 || dev->index >= NETDEV_MAX)
+        return;
+
+    client_t *c = &clients[dev->index];
+
     kmutex_lock(&lock);
 
-    int was = st.dev == dev;
+    int was = c->dev == dev && c->enabled;
 
     if (was)
     {
-        st.dev = 0;
-        st.gen++;
-        st.state = DHCP_OFF;
+        c->enabled = 0;
+        c->gen++;
+        c->state = DHCP_OFF;
     }
 
     kmutex_unlock(&lock);
@@ -863,18 +993,31 @@ void dhcp_stop(netdev_t *dev)
     if (was)
     {
         klog("[dhcp] %s: stopped (address set by hand)\n", dev->name);
-        poke();
+        poke(c);
+
+        /* Its name servers no longer apply. */
+        if (c->dns_count)
+            set_dns(c, 0, 0, 0);
     }
 }
 
-int dhcp_renew(void)
+int dhcp_renew(netdev_t *dev)
 {
-    if (st.state != DHCP_BOUND)
-        return -EINVAL;
+    int renewed = 0;
 
-    st.renew_now = 1;
-    poke();
-    return 0;
+    for (int i = 0; i < NETDEV_MAX; i++)
+    {
+        client_t *c = &clients[i];
+
+        if (!c->dev || (dev && c->dev != dev) || c->state != DHCP_BOUND)
+            continue;
+
+        c->renew_now = 1;
+        poke(c);
+        renewed++;
+    }
+
+    return renewed ? 0 : -EINVAL;
 }
 
 static int has_lease(int state)
@@ -882,18 +1025,23 @@ static int has_lease(int state)
     return state == DHCP_BOUND || state == DHCP_RENEWING || state == DHCP_REBINDING;
 }
 
-void dhcp_get_info(dhcp_info_t *out)
+int dhcp_get_info(const netdev_t *dev, dhcp_info_t *out)
 {
+    memset(out, 0, sizeof(*out));
+
+    if (dev->index < 0 || dev->index >= NETDEV_MAX || clients[dev->index].dev != dev)
+        return -1;
+
+    client_t *c = &clients[dev->index];
     uint32_t flags = irq_save();
 
-    memset(out, 0, sizeof(*out));
-    out->state = st.state;
-    memcpy(out->ifname, st.ifname, NETDEV_NAME_MAX);
+    out->state = c->state;
+    memcpy(out->ifname, dev->name, NETDEV_NAME_MAX);
 
-    if (has_lease(st.state))
+    if (has_lease(c->state))
     {
-        const reply_t *r = &st.lease;
-        uint32_t elapsed = (pit_get_ticks() - st.bound_tick) / PIT_HZ;
+        const reply_t *r = &c->lease;
+        uint32_t elapsed = (pit_get_ticks() - c->bound_tick) / PIT_HZ;
 
         out->addr = r->yiaddr;
         out->netmask = r->netmask;
@@ -915,16 +1063,15 @@ void dhcp_get_info(dhcp_info_t *out)
     }
 
     irq_restore(flags);
+    return 0;
 }
 
 uint32_t dhcp_lease_left(const netdev_t *dev)
 {
     dhcp_info_t info;
 
-    if (st.dev != dev)
+    if (dhcp_get_info(dev, &info) != 0)
         return 0;
-
-    dhcp_get_info(&info);
 
     if (!has_lease(info.state) || dev->ipv4_addr != info.addr)
         return 0;
@@ -941,14 +1088,5 @@ void dhcp_get_stats(dhcp_stats_t *out)
 
 void dhcp_init(void)
 {
-    process_t *p = process_create_kernel(dhcp_task);
-
-    if (!p)
-    {
-        klog("[dhcp] cannot start the thread\n");
-        return;
-    }
-
-    process_set_name(p, "dhcp");
-    scheduler_add(p);
+    /* Threads are made by dhcp_start, one per interface that uses DHCP. */
 }

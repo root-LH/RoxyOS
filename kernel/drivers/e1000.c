@@ -116,25 +116,28 @@ typedef struct
     netdev_t dev;
 } e1000_t;
 
-static e1000_t nic;
+#define E1000_MAX 4                 /* cards driven at once (eth0, eth1, ...) */
 
-static uint32_t rd(uint32_t reg)
+static e1000_t nics[E1000_MAX];
+static int nic_count;
+
+static uint32_t rd(e1000_t *nic, uint32_t reg)
 {
-    return mmio_read32(nic.regs, reg);
+    return mmio_read32(nic->regs, reg);
 }
 
-static void wr(uint32_t reg, uint32_t value)
+static void wr(e1000_t *nic, uint32_t reg, uint32_t value)
 {
-    mmio_write32(nic.regs, reg, value);
+    mmio_write32(nic->regs, reg, value);
 }
 
-static int eeprom_read(uint8_t addr, uint16_t *out)
+static int eeprom_read(e1000_t *nic, uint8_t addr, uint16_t *out)
 {
-    wr(REG_EERD, ((uint32_t)addr << 8) | EERD_START);
+    wr(nic, REG_EERD, ((uint32_t)addr << 8) | EERD_START);
 
     for (int i = 0; i < 100000; i++)
     {
-        uint32_t v = rd(REG_EERD);
+        uint32_t v = rd(nic, REG_EERD);
 
         if (v & EERD_DONE)
         {
@@ -146,13 +149,13 @@ static int eeprom_read(uint8_t addr, uint16_t *out)
     return -1;
 }
 
-static int read_mac(uint8_t mac[6])
+static int read_mac(e1000_t *nic, uint8_t mac[6])
 {
-    uint32_t rah = rd(REG_RAH0);
+    uint32_t rah = rd(nic, REG_RAH0);
 
     if (rah & RAH_AV)
     {
-        uint32_t ral = rd(REG_RAL0);
+        uint32_t ral = rd(nic, REG_RAL0);
 
         for (int i = 0; i < 4; i++)
             mac[i] = (uint8_t)(ral >> (i * 8));
@@ -167,7 +170,7 @@ static int read_mac(uint8_t mac[6])
     {
         uint16_t w;
 
-        if (eeprom_read((uint8_t)i, &w) != 0)
+        if (eeprom_read(nic, (uint8_t)i, &w) != 0)
             return -1;
 
         mac[i * 2] = (uint8_t)w;
@@ -177,30 +180,30 @@ static int read_mac(uint8_t mac[6])
     return 0;
 }
 
-static void update_link(void)
+static void update_link(e1000_t *nic)
 {
     static const uint32_t speeds[4] = { 10, 100, 1000, 1000 };
-    uint32_t status = rd(REG_STATUS);
+    uint32_t status = rd(nic, REG_STATUS);
 
     if (status & STATUS_LU)
     {
-        nic.dev.flags |= NETDEV_RUNNING;
-        nic.dev.speed = speeds[STATUS_SPEED(status)];
+        nic->dev.flags |= NETDEV_RUNNING;
+        nic->dev.speed = speeds[STATUS_SPEED(status)];
     }
     else
     {
-        nic.dev.flags &= ~NETDEV_RUNNING;
-        nic.dev.speed = 0;
+        nic->dev.flags &= ~NETDEV_RUNNING;
+        nic->dev.speed = 0;
     }
 }
 
 /* Takes every finished receive descriptor and gives it back to the card. */
-static void receive(void)
+static void receive(e1000_t *nic)
 {
     for (;;)
     {
-        uint32_t i = nic.rx_next;
-        volatile rx_desc_t *d = &nic.rx[i];
+        uint32_t i = nic->rx_next;
+        volatile rx_desc_t *d = &nic->rx[i];
 
         if (!(d->status & DESC_DD))
             break;
@@ -210,7 +213,7 @@ static void receive(void)
         /* Frames never span buffers (2KB > 1518), so a frame without EOP is bad. */
         if (d->errors || !(d->status & RX_EOP) || len == 0 || len > BUF_SIZE)
         {
-            nic.dev.stats.rx_errors++;
+            nic->dev.stats.rx_errors++;
         }
         else
         {
@@ -218,29 +221,28 @@ static void receive(void)
 
             if (nb && netbuf_put(nb, len))
             {
-                memcpy(nb->data, nic.rx_buf + i * BUF_SIZE, len);
-                netdev_receive(&nic.dev, nb);
+                memcpy(nb->data, nic->rx_buf + i * BUF_SIZE, len);
+                netdev_receive(&nic->dev, nb);
             }
             else
             {
-                nic.dev.stats.rx_dropped++;
+                nic->dev.stats.rx_dropped++;
                 netbuf_free(nb);
             }
         }
 
         d->status = 0;
-        nic.rx_next = (i + 1) % RX_DESCS;
+        nic->rx_next = (i + 1) % RX_DESCS;
 
         /* RDT = the last descriptor the card may fill. */
-        wr(REG_RDT, i);
+        wr(nic, REG_RDT, i);
     }
 }
 
 static void e1000_irq(void *ctx)
 {
-    (void)ctx;
-
-    uint32_t icr = rd(REG_ICR);
+    e1000_t *nic = ctx;
+    uint32_t icr = rd(nic, REG_ICR);
 
     /* Shared line: nothing set means it was another device. */
     if (!icr)
@@ -248,20 +250,21 @@ static void e1000_irq(void *ctx)
 
     if (icr & ICR_LSC)
     {
-        update_link();
-        klog("[e1000] link %s\n", (nic.dev.flags & NETDEV_RUNNING) ? "up" : "down");
+        update_link(nic);
+        klog("[e1000] %s: link %s\n", nic->dev.name,
+             (nic->dev.flags & NETDEV_RUNNING) ? "up" : "down");
     }
 
     if (icr & ICR_RXO)
-        nic.dev.stats.rx_dropped++;
+        nic->dev.stats.rx_dropped++;
 
     if (icr & (ICR_RXT0 | ICR_RXDMT0 | ICR_RXO))
-        receive();
+        receive(nic);
 }
 
 static int e1000_transmit(netdev_t *dev, netbuf_t *nb)
 {
-    (void)dev;
+    e1000_t *nic = dev->priv;
 
     if (nb->len > BUF_SIZE)
     {
@@ -270,8 +273,8 @@ static int e1000_transmit(netdev_t *dev, netbuf_t *nb)
     }
 
     uint32_t flags = irq_save();
-    uint32_t i = nic.tx_tail;
-    volatile tx_desc_t *d = &nic.tx[i];
+    uint32_t i = nic->tx_tail;
+    volatile tx_desc_t *d = &nic->tx[i];
 
     /* Still owned by the card: the ring is full. */
     if (!(d->status & DESC_DD))
@@ -281,7 +284,7 @@ static int e1000_transmit(netdev_t *dev, netbuf_t *nb)
         return -1;
     }
 
-    memcpy(nic.tx_buf + i * BUF_SIZE, nb->data, nb->len);
+    memcpy(nic->tx_buf + i * BUF_SIZE, nb->data, nb->len);
 
     d->length = (uint16_t)nb->len;
     d->cso = 0;
@@ -290,8 +293,8 @@ static int e1000_transmit(netdev_t *dev, netbuf_t *nb)
     d->css = 0;
     d->special = 0;
 
-    nic.tx_tail = (i + 1) % TX_DESCS;
-    wr(REG_TDT, nic.tx_tail);
+    nic->tx_tail = (i + 1) % TX_DESCS;
+    wr(nic, REG_TDT, nic->tx_tail);
 
     irq_restore(flags);
 
@@ -299,137 +302,151 @@ static int e1000_transmit(netdev_t *dev, netbuf_t *nb)
     return 0;
 }
 
-static int setup_rings(void)
+static int setup_rings(e1000_t *nic)
 {
     uint32_t rx_ring_phys, tx_ring_phys, rx_buf_phys, tx_buf_phys;
 
-    nic.rx = dma_alloc(RX_DESCS * sizeof(rx_desc_t), &rx_ring_phys);
-    nic.tx = dma_alloc(TX_DESCS * sizeof(tx_desc_t), &tx_ring_phys);
-    nic.rx_buf = dma_alloc(RX_DESCS * BUF_SIZE, &rx_buf_phys);
-    nic.tx_buf = dma_alloc(TX_DESCS * BUF_SIZE, &tx_buf_phys);
+    nic->rx = dma_alloc(RX_DESCS * sizeof(rx_desc_t), &rx_ring_phys);
+    nic->tx = dma_alloc(TX_DESCS * sizeof(tx_desc_t), &tx_ring_phys);
+    nic->rx_buf = dma_alloc(RX_DESCS * BUF_SIZE, &rx_buf_phys);
+    nic->tx_buf = dma_alloc(TX_DESCS * BUF_SIZE, &tx_buf_phys);
 
-    if (!nic.rx || !nic.tx || !nic.rx_buf || !nic.tx_buf)
+    if (!nic->rx || !nic->tx || !nic->rx_buf || !nic->tx_buf)
         return -1;
 
     for (uint32_t i = 0; i < RX_DESCS; i++)
-        nic.rx[i].addr = rx_buf_phys + i * BUF_SIZE;
+        nic->rx[i].addr = rx_buf_phys + i * BUF_SIZE;
 
     /* Every transmit descriptor starts out free (DD set). */
     for (uint32_t i = 0; i < TX_DESCS; i++)
     {
-        nic.tx[i].addr = tx_buf_phys + i * BUF_SIZE;
-        nic.tx[i].status = DESC_DD;
+        nic->tx[i].addr = tx_buf_phys + i * BUF_SIZE;
+        nic->tx[i].status = DESC_DD;
     }
 
-    wr(REG_RDBAL, rx_ring_phys);
-    wr(REG_RDBAH, 0);
-    wr(REG_RDLEN, RX_DESCS * sizeof(rx_desc_t));
-    wr(REG_RDH, 0);
-    wr(REG_RDT, RX_DESCS - 1);
-    wr(REG_RDTR, 0);
-    nic.rx_next = 0;
+    wr(nic, REG_RDBAL, rx_ring_phys);
+    wr(nic, REG_RDBAH, 0);
+    wr(nic, REG_RDLEN, RX_DESCS * sizeof(rx_desc_t));
+    wr(nic, REG_RDH, 0);
+    wr(nic, REG_RDT, RX_DESCS - 1);
+    wr(nic, REG_RDTR, 0);
+    nic->rx_next = 0;
 
-    wr(REG_TDBAL, tx_ring_phys);
-    wr(REG_TDBAH, 0);
-    wr(REG_TDLEN, TX_DESCS * sizeof(tx_desc_t));
-    wr(REG_TDH, 0);
-    wr(REG_TDT, 0);
-    nic.tx_tail = 0;
+    wr(nic, REG_TDBAL, tx_ring_phys);
+    wr(nic, REG_TDBAH, 0);
+    wr(nic, REG_TDLEN, TX_DESCS * sizeof(tx_desc_t));
+    wr(nic, REG_TDH, 0);
+    wr(nic, REG_TDT, 0);
+    nic->tx_tail = 0;
 
-    wr(REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
-    wr(REG_TCTL, TCTL_EN | TCTL_PSP | TCTL_CT(0x10) | TCTL_COLD(0x40));
-    wr(REG_TIPG, TIPG_DEFAULT);
+    wr(nic, REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
+    wr(nic, REG_TCTL, TCTL_EN | TCTL_PSP | TCTL_CT(0x10) | TCTL_COLD(0x40));
+    wr(nic, REG_TIPG, TIPG_DEFAULT);
 
     return 0;
 }
 
-void e1000_init(void)
+/* Brings up one card. Returns 0, or -1 if it cannot be used. */
+static int e1000_probe(e1000_t *nic, const pci_device_t *pci)
 {
-    const pci_device_t *pci = pci_find_device(0x8086, 0x100E);
-
-    if (!pci)
-        pci = pci_find_device(0x8086, 0x100F);
-
-    if (!pci)
-        return;
-
     pci_bar_t bar;
 
     if (pci_bar(pci, 0, &bar) != 0 || bar.is_io)
     {
         klog("[e1000] BAR0 is not a memory BAR\n");
-        return;
+        return -1;
     }
 
     if (pci->irq_line == 0 || pci->irq_line >= 16)
     {
         klog("[e1000] no usable IRQ line (%u)\n", pci->irq_line);
-        return;
+        return -1;
     }
 
-    nic.pci = pci;
-    nic.regs = ioremap(bar.base, bar.size);
+    nic->pci = pci;
+    nic->regs = ioremap(bar.base, bar.size);
 
-    if (!nic.regs)
-        return;
+    if (!nic->regs)
+        return -1;
 
     pci_enable(pci, PCI_CMD_MEMORY | PCI_CMD_BUS_MASTER);
 
     /* Quiet the card, reset it, quiet it again (reset re-enables nothing, but be sure). */
-    wr(REG_IMC, 0xFFFFFFFF);
-    wr(REG_CTRL, rd(REG_CTRL) | CTRL_RST);
+    wr(nic, REG_IMC, 0xFFFFFFFF);
+    wr(nic, REG_CTRL, rd(nic, REG_CTRL) | CTRL_RST);
 
-    for (int i = 0; i < 100000 && (rd(REG_CTRL) & CTRL_RST); i++)
+    for (int i = 0; i < 100000 && (rd(nic, REG_CTRL) & CTRL_RST); i++)
         ;
 
-    wr(REG_IMC, 0xFFFFFFFF);
-    rd(REG_ICR);
+    wr(nic, REG_IMC, 0xFFFFFFFF);
+    rd(nic, REG_ICR);
 
-    uint32_t ctrl = rd(REG_CTRL);
+    uint32_t ctrl = rd(nic, REG_CTRL);
     ctrl &= ~(CTRL_LRST | CTRL_ILOS | CTRL_VME | CTRL_PHY_RST);
     ctrl |= CTRL_SLU | CTRL_ASDE;
-    wr(REG_CTRL, ctrl);
+    wr(nic, REG_CTRL, ctrl);
 
-    netdev_t *dev = &nic.dev;
+    netdev_t *dev = &nic->dev;
 
-    if (read_mac(dev->mac) != 0)
+    if (read_mac(nic, dev->mac) != 0)
     {
         klog("[e1000] cannot read the MAC address\n");
-        return;
+        return -1;
     }
 
     /* Receive our own address (and broadcast); no multicast for now. */
-    wr(REG_RAL0, dev->mac[0] | (dev->mac[1] << 8) | (dev->mac[2] << 16) |
-                 ((uint32_t)dev->mac[3] << 24));
-    wr(REG_RAH0, dev->mac[4] | (dev->mac[5] << 8) | RAH_AV);
+    wr(nic, REG_RAL0, dev->mac[0] | (dev->mac[1] << 8) | (dev->mac[2] << 16) |
+                      ((uint32_t)dev->mac[3] << 24));
+    wr(nic, REG_RAH0, dev->mac[4] | (dev->mac[5] << 8) | RAH_AV);
 
     for (int i = 0; i < 128; i++)
-        wr(REG_MTA + i * 4, 0);
+        wr(nic, REG_MTA + i * 4, 0);
 
-    if (setup_rings() != 0)
+    if (setup_rings(nic) != 0)
     {
         klog("[e1000] out of memory for the rings\n");
-        return;
+        return -1;
     }
 
-    strcpy(dev->name, "eth0");
+    netdev_ethernet_name(dev->name);
     strcpy(dev->driver, "e1000");
     dev->type = NETDEV_ETHERNET;
     dev->flags = NETDEV_UP;
     dev->mtu = 1500;
     dev->hard_header_len = 14;
     dev->transmit = e1000_transmit;
-    dev->priv = &nic;
+    dev->priv = nic;
 
-    update_link();
+    update_link(nic);
 
     if (netdev_register(dev) < 0)
-        return;
+        return -1;
 
-    irq_register(pci->irq_line, e1000_irq, &nic);
-    wr(REG_IMS, ICR_LSC | ICR_RXT0 | ICR_RXDMT0 | ICR_RXO);
+    irq_register(pci->irq_line, e1000_irq, nic);
+    wr(nic, REG_IMS, ICR_LSC | ICR_RXT0 | ICR_RXDMT0 | ICR_RXO);
 
-    klog("[e1000] %02x:%02x.%u BAR0 %p IRQ %u, link %s %u Mb/s\n",
+    klog("[e1000] %s: %02x:%02x.%u BAR0 %p IRQ %u, link %s %u Mb/s\n", dev->name,
          pci->bus, pci->slot, pci->func, (void *)bar.base, pci->irq_line,
          (dev->flags & NETDEV_RUNNING) ? "up" : "down", dev->speed);
+
+    return 0;
+}
+
+int e1000_attach(const pci_device_t *pci)
+{
+    if (pci->vendor_id != 0x8086 || (pci->device_id != 0x100E && pci->device_id != 0x100F))
+        return 0;
+
+    if (nic_count == E1000_MAX)
+    {
+        klog("[e1000] more than %d cards, %02x:%02x.%u ignored\n", E1000_MAX,
+             pci->bus, pci->slot, pci->func);
+        return 0;
+    }
+
+    if (e1000_probe(&nics[nic_count], pci) != 0)
+        return 0;
+
+    nic_count++;
+    return 1;
 }

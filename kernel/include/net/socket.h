@@ -27,7 +27,9 @@ typedef struct
     void (*attach)(struct socket *so);
 
     int (*bind)(struct socket *so, uint32_t addr, uint16_t port);
-    int (*connect)(struct socket *so, uint32_t addr, uint16_t port);
+
+    /* nonblock (TCP): start connecting and return -EINPROGRESS instead of waiting. */
+    int (*connect)(struct socket *so, uint32_t addr, uint16_t port, int nonblock);
 
     /* Sends payload nb (consumed) to addr:port. */
     int (*send)(struct socket *so, netbuf_t *nb, uint32_t addr, uint16_t port);
@@ -41,11 +43,14 @@ typedef struct
      * end of stream. accept gives a new, already connected socket.
      */
     int (*listen)(struct socket *so, int backlog);
-    int (*accept)(struct socket *so, struct socket **out);
+    int (*accept)(struct socket *so, struct socket **out, int nonblock);
     int (*shutdown)(struct socket *so, int how);
     int (*stream_send)(struct socket *so, const void *buf, uint32_t len, int flags);
     int (*stream_recv)(struct socket *so, void *buf, uint32_t len, int flags);
     uint32_t (*pending)(struct socket *so);
+
+    /* POLLIN / POLLOUT / POLLERR / POLLHUP now; 0 = the datagram rule (sock_poll). */
+    int (*poll)(struct socket *so);
 } sock_proto_t;
 
 typedef struct socket
@@ -69,6 +74,8 @@ typedef struct socket
     uint32_t rx_bytes;
     wait_queue_t readable;
 
+    struct netdev *bound_dev;       /* kernel sockets (DHCP): only this interface's datagrams */
+
     struct socket *next;            /* the protocol's list */
     struct socket *all_next;        /* every socket (sock_get_info) */
     void *pcb;                      /* TCP: the connection (struct tcb) */
@@ -83,7 +90,9 @@ socket_t *sock_alloc(int type, int protocol, const sock_proto_t *proto);
 void sock_close(socket_t *so);
 
 int sock_bind(socket_t *so, uint32_t addr, uint16_t port);
-int sock_connect(socket_t *so, uint32_t addr, uint16_t port);
+
+/* nonblock: a TCP connect returns -EINPROGRESS at once; poll for POLLOUT, then SO_ERROR. */
+int sock_connect(socket_t *so, uint32_t addr, uint16_t port, int nonblock);
 
 /* to = 0: the connected peer. Returns len. */
 int sock_sendto(socket_t *so, const void *buf, uint32_t len, int flags,
@@ -99,9 +108,12 @@ int sock_recvfrom(socket_t *so, void *buf, uint32_t len, int flags,
 
 int sock_getname(socket_t *so, int peer, uint32_t *addr, uint16_t *port);
 
-/* Stream sockets: -EOPNOTSUPP on others. accept waits for a connection (SO_RCVTIMEO: -EAGAIN). */
+/*
+ * Stream sockets: -EOPNOTSUPP on others. accept waits for a connection
+ * (SO_RCVTIMEO or nonblock: -EAGAIN).
+ */
 int sock_listen(socket_t *so, int backlog);
-int sock_accept(socket_t *so, socket_t **out);
+int sock_accept(socket_t *so, socket_t **out, int nonblock);
 int sock_shutdown(socket_t *so, int how);
 
 /* Options take and return ints, except SO_RCVTIMEO/SO_SNDTIMEO (two ints: seconds, microseconds). */
@@ -120,6 +132,12 @@ void sock_set_error(socket_t *so, int err);
 
 /* Bytes waiting (fstat st_size). */
 uint32_t sock_pending(socket_t *so);
+
+/*
+ * For poll(): POLLIN (a datagram, an error, end of stream, a connection to
+ * accept), POLLOUT (a send would not wait), POLLERR, POLLHUP.
+ */
+int sock_poll(socket_t *so);
 
 /* One socket or TCP connection, for listing (netstat). */
 typedef struct

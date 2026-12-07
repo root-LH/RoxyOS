@@ -83,6 +83,7 @@ typedef struct process
 
     /* File descriptors (see file.h); closed when the process exits. */
     struct file *files[PROCESS_MAX_FD];
+    uint8_t fd_flags[PROCESS_MAX_FD];  /* FD_CLOEXEC */
 
     /* Working directory: a normalized absolute path (see vfs_abspath). */
     char cwd[PATH_MAX];

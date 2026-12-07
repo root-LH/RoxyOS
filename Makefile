@@ -68,11 +68,23 @@ QEMU_FLAGS = -drive format=raw,file=$(BUILD)/os.img \
 # 오가는 프레임은 build/net.pcap에 기록 (Wireshark로 열기). NIC 없이 실행하려면 make run NET=0
 # hostfwd: 호스트의 TCP 8080 → OS 안의 80 (예: OS에서 httpd, 호스트 브라우저에서 http://localhost:8080)
 # tftp: SLIRP 내장 TFTP 서버(10.0.2.2)가 build/tftp를 보여줌 (OS에서 tftp get 파일이름)
+# hostfwd: 호스트의 TCP 2323 → OS 안의 23 (OS에서 telnetd, 호스트에서 telnet localhost 2323)
+# NIC=virtio: e1000 대신 virtio-net (레거시 PCI 1af4:1000, disable-modern=on)
+# NIC2=e1000|virtio: 두 번째 NIC(eth1)를 별도 SLIRP 네트워크 10.0.3.0/24에 붙임, 프레임은 build/net1.pcap
 NET ?= 1
+NIC ?= e1000
+NIC2 ?=
 TFTP_DIR = $(BUILD)/tftp
+comma := ,
+nic_device = $(if $(filter virtio,$(1)),virtio-net-pci$(comma)disable-modern=on,$(1))
 ifeq ($(NET),1)
-QEMU_FLAGS += -netdev user,id=n0,hostfwd=tcp::8080-:80,tftp=$(TFTP_DIR) -device e1000,netdev=n0 \
+QEMU_FLAGS += -netdev user,id=n0,hostfwd=tcp::8080-:80,hostfwd=tcp::2323-:23,tftp=$(TFTP_DIR) \
+              -device $(call nic_device,$(NIC)),netdev=n0 \
               -object filter-dump,id=f0,netdev=n0,file=$(BUILD)/net.pcap
+ifneq ($(NIC2),)
+QEMU_FLAGS += -netdev user,id=n1,net=10.0.3.0/24 -device $(call nic_device,$(NIC2)),netdev=n1 \
+              -object filter-dump,id=f1,netdev=n1,file=$(BUILD)/net1.pcap
+endif
 else
 # 지정하지 않으면 QEMU가 기본 NIC(e1000)를 붙이므로 명시적으로 끔
 QEMU_FLAGS += -nic none

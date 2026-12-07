@@ -451,12 +451,23 @@ static void test_zero_window(void)
         sent += (unsigned int)n;
     }
 
-    printf("  (%u bytes accepted before EAGAIN)\n", sent);
-    check("MSG_DONTWAIT on full windows -> EAGAIN after ~64 KB",
-          n == -1 && errno == EAGAIN && sent >= 60 * 1024 && sent <= 66 * 1024);
+    /* What fits: our send buffer plus the reader's receive buffer (its advertised window). */
+    int sndbuf = 0, rcvbuf = 0;
+    socklen_t optlen = sizeof(int);
+
+    getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &optlen);
+    optlen = sizeof(int);
+    getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, &optlen);
+
+    unsigned int room = (unsigned int)(sndbuf + rcvbuf);
+
+    printf("  (%u bytes accepted before EAGAIN; buffers %d + %d)\n", sent, sndbuf, rcvbuf);
+    check("MSG_DONTWAIT on full windows -> EAGAIN at send + receive buffer",
+          n == -1 && errno == EAGAIN && room > 0 && sent >= room - room / 16 &&
+          sent <= room + 2048);
 
     /* Blocking writes go on as the reader drains (window updates, probes). */
-    unsigned int target = 200 * 1024;
+    unsigned int target = 2 * room + 7 * 1024;
 
     while (sent < target)
     {
@@ -480,7 +491,7 @@ static void test_zero_window(void)
     if (sent != target || status != (int)(target / 1024 % 250))
         printf("  (sent %u, reader exit %d, last write %d errno %d)\n", sent, status, n, errno);
 
-    check("... then 200 KB arrive whole once the reader reads",
+    check("... then twice that arrives whole once the reader reads",
           sent == target && status == (int)(target / 1024 % 250));
     close(l);
 }

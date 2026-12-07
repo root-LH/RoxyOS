@@ -51,8 +51,40 @@ netbuf_t *netbuf_alloc(void)
     nb->protocol = 0;
     nb->port = 0;
     nb->addr = 0;
+    nb->head = nb->buf;
+    nb->size = NETBUF_SIZE;
+    nb->ext = 0;
     nb->data = nb->buf + NETBUF_HEADROOM;
     nb->len = 0;
+
+    return nb;
+}
+
+netbuf_t *netbuf_alloc_size(uint32_t payload)
+{
+    if (payload <= NETBUF_SIZE - NETBUF_HEADROOM)
+        return netbuf_alloc();
+
+    if (payload > NETBUF_LARGE_MAX - NETBUF_HEADROOM)
+        return 0;
+
+    uint8_t *ext = kmalloc(NETBUF_HEADROOM + payload);
+
+    if (!ext)
+        return 0;
+
+    netbuf_t *nb = netbuf_alloc();
+
+    if (!nb)
+    {
+        kfree(ext);
+        return 0;
+    }
+
+    nb->ext = ext;
+    nb->head = ext;
+    nb->size = NETBUF_HEADROOM + payload;
+    nb->data = ext + NETBUF_HEADROOM;
 
     return nb;
 }
@@ -61,6 +93,12 @@ void netbuf_free(netbuf_t *nb)
 {
     if (!nb)
         return;
+
+    if (nb->ext)
+    {
+        kfree(nb->ext);
+        nb->ext = 0;
+    }
 
     uint32_t flags = irq_save();
 
@@ -82,12 +120,12 @@ void netbuf_free(netbuf_t *nb)
 
 uint32_t netbuf_headroom(const netbuf_t *nb)
 {
-    return (uint32_t)(nb->data - nb->buf);
+    return (uint32_t)(nb->data - nb->head);
 }
 
 uint32_t netbuf_tailroom(const netbuf_t *nb)
 {
-    return NETBUF_SIZE - netbuf_headroom(nb) - nb->len;
+    return nb->size - netbuf_headroom(nb) - nb->len;
 }
 
 void *netbuf_push(netbuf_t *nb, uint32_t n)

@@ -7,6 +7,7 @@
 #include "include/scheduler.h"
 #include "include/cpu.h"
 #include "include/wait.h"
+#include "include/poll.h"
 #include "include/irq.h"
 
 #define KEYBOARD_DATA_PORT   0x60
@@ -123,6 +124,12 @@ static void keyboard_queue_push(char c)
     keyboard_tail = next;
 
     wait_queue_wake_all(&keyboard_wq);
+    poll_wake();
+}
+
+int keyboard_pending(void)
+{
+    return keyboard_head != keyboard_tail;
 }
 
 int keyboard_read(int interruptible)

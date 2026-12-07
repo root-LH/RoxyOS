@@ -31,6 +31,30 @@ int netdev_register(netdev_t *dev)
     return dev->index;
 }
 
+void netdev_ethernet_name(char name[NETDEV_NAME_MAX])
+{
+    int n = 0;
+
+    for (int i = 0; i < device_count; i++)
+        n += devices[i]->type == NETDEV_ETHERNET;
+
+    name[0] = 'e';
+    name[1] = 't';
+    name[2] = 'h';
+
+    if (n >= 10)
+    {
+        name[3] = (char)('0' + n / 10);
+        name[4] = (char)('0' + n % 10);
+        name[5] = '\0';
+    }
+    else
+    {
+        name[3] = (char)('0' + n);
+        name[4] = '\0';
+    }
+}
+
 int netdev_count(void)
 {
     return device_count;

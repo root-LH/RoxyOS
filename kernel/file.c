@@ -5,6 +5,8 @@
 #include "include/cpu.h"
 #include "include/rtc.h"
 #include "include/net/socket.h"
+#include "include/keyboard.h"
+#include "include/devfs.h"
 
 static file_t file_table[MAX_OPEN_FILES];
 
@@ -160,6 +162,11 @@ static int writable(file_t *file)
     return (file->flags & O_ACCMODE) != O_RDONLY;
 }
 
+static int nonblocking(const file_t *file)
+{
+    return (file->flags & O_NONBLOCK) != 0;
+}
+
 int file_read(file_t *file, void *buf, uint32_t len)
 {
     if (!readable(file))
@@ -169,15 +176,19 @@ int file_read(file_t *file, void *buf, uint32_t len)
         return 0;
 
     if (file->type == FILE_PIPE)
-        return pipe_read(file->pipe, buf, len);
+        return pipe_read(file->pipe, buf, len, nonblocking(file));
 
     if (file->type == FILE_SOCKET)
-        return sock_recvfrom(file->socket, buf, len, 0, 0, 0);
+        return sock_recvfrom(file->socket, buf, len, nonblocking(file) ? MSG_DONTWAIT : 0, 0, 0);
 
     inode_t *inode = file->inode;
 
     if (inode->type == INODE_DIR)
         return -EISDIR;
+
+    /* The console reads a whole line once it starts: only "no key yet" can be refused. */
+    if (nonblocking(file) && devfs_is_tty(inode) && !keyboard_pending())
+        return -EAGAIN;
 
     int n = inode->fs->ops->read(inode, file->offset, buf, len);
 
@@ -196,10 +207,10 @@ int file_write(file_t *file, const void *buf, uint32_t len)
         return 0;
 
     if (file->type == FILE_PIPE)
-        return pipe_write(file->pipe, buf, len);
+        return pipe_write(file->pipe, buf, len, nonblocking(file));
 
     if (file->type == FILE_SOCKET)
-        return sock_sendto(file->socket, buf, len, 0, 0, 0);
+        return sock_sendto(file->socket, buf, len, nonblocking(file) ? MSG_DONTWAIT : 0, 0, 0);
 
     inode_t *inode = file->inode;
 
@@ -212,6 +223,27 @@ int file_write(file_t *file, const void *buf, uint32_t len)
         file->offset += n;
 
     return n;
+}
+
+int file_poll(file_t *file)
+{
+    switch (file->type)
+    {
+        case FILE_PIPE:
+            return pipe_poll(file->pipe, (file->flags & O_ACCMODE) != O_RDONLY);
+
+        case FILE_SOCKET:
+            return sock_poll(file->socket);
+
+        case FILE_INODE:
+            if (devfs_is_tty(file->inode))
+                return (keyboard_pending() ? POLLIN : 0) | POLLOUT;
+
+            return POLLIN | POLLOUT;    /* files and the other devices never wait */
+
+        default:
+            return POLLNVAL;
+    }
 }
 
 int file_seek(file_t *file, int32_t offset, int whence)
@@ -283,18 +315,24 @@ int file_stat(file_t *file, struct stat *st)
     return 0;
 }
 
-int fd_install(process_t *proc, file_t *file)
+int fd_install_from(process_t *proc, file_t *file, int min)
 {
-    for (int fd = 0; fd < PROCESS_MAX_FD; fd++)
+    for (int fd = min < 0 ? 0 : min; fd < PROCESS_MAX_FD; fd++)
     {
         if (!proc->files[fd])
         {
             proc->files[fd] = file;
+            proc->fd_flags[fd] = 0;
             return fd;
         }
     }
 
     return -EMFILE;
+}
+
+int fd_install(process_t *proc, file_t *file)
+{
+    return fd_install_from(proc, file, 0);
 }
 
 file_t *fd_get(process_t *proc, int fd)
@@ -313,9 +351,19 @@ int fd_close(process_t *proc, int fd)
         return -EBADF;
 
     proc->files[fd] = 0;
+    proc->fd_flags[fd] = 0;
     file_close(file);
 
     return 0;
+}
+
+void fd_close_on_exec(process_t *proc)
+{
+    for (int fd = 0; fd < PROCESS_MAX_FD; fd++)
+    {
+        if (proc->files[fd] && (proc->fd_flags[fd] & FD_CLOEXEC))
+            fd_close(proc, fd);
+    }
 }
 
 void fd_close_all(process_t *proc)
@@ -327,7 +375,10 @@ void fd_close_all(process_t *proc)
 void fd_copy(process_t *dst, process_t *src)
 {
     for (int fd = 0; fd < PROCESS_MAX_FD; fd++)
+    {
         dst->files[fd] = src->files[fd] ? file_dup(src->files[fd]) : 0;
+        dst->fd_flags[fd] = src->fd_flags[fd];
+    }
 }
 
 int fd_open_stdio(process_t *proc)

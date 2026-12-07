@@ -64,6 +64,7 @@ static const char *const messages[] =
     [ECONNREFUSED]    = "Connection refused",
     [EHOSTUNREACH]    = "No route to host",
     [EALREADY]        = "Operation already in progress",
+    [EINPROGRESS]     = "Operation now in progress",
 };
 
 char *strerror(int code)

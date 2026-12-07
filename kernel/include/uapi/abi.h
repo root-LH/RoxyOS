@@ -55,8 +55,10 @@
 #define SYS_NETCONFIG 41  /* netconfig(ifname, &config): address, up/down    */
 #define SYS_SOCKETCALL 42 /* socketcall(SOCKOP_*, args[]): the socket calls  */
 #define SYS_SOCKINFO  43  /* sockinfo(index, &info) -> 0, -ENOENT past the end */
+#define SYS_POLL      44  /* poll(fds, nfds, timeout_ms) -> descriptors ready, 0 on timeout */
+#define SYS_FCNTL     45  /* fcntl(fd, F_*, arg)                            */
 
-#define SYSCALL_COUNT 44
+#define SYSCALL_COUNT 46
 
 /*
  * Error codes (errno). Numbered as on Linux so ported code that prints
@@ -73,6 +75,7 @@
 #define EBADF            9  /* Bad file descriptor */
 #define ECHILD          10  /* No child processes */
 #define EAGAIN          11  /* Resource temporarily unavailable */
+#define EWOULDBLOCK     EAGAIN
 #define ENOMEM          12  /* Out of memory */
 #define EACCES          13  /* Permission denied */
 #define EFAULT          14  /* Bad address */
@@ -118,6 +121,7 @@
 #define ECONNREFUSED   111  /* Connection refused */
 #define EHOSTUNREACH   113  /* No route to host */
 #define EALREADY       114  /* Operation already in progress */
+#define EINPROGRESS    115  /* Operation now in progress */
 
 /* Largest code; results in [-ERRNO_MAX, -1] are errors. */
 #define ERRNO_MAX     4095
@@ -135,6 +139,38 @@
 #define O_CREAT   0x100
 #define O_TRUNC   0x200
 #define O_APPEND  0x400
+#define O_NONBLOCK 0x800  /* reads/writes/accept/connect fail with EAGAIN (EINPROGRESS) instead of waiting */
+
+/* fcntl() commands */
+#define F_DUPFD    0      /* arg: lowest descriptor to use -> new fd */
+#define F_GETFD    1      /* -> FD_CLOEXEC or 0 */
+#define F_SETFD    2      /* arg: FD_CLOEXEC or 0 */
+#define F_GETFL    3      /* -> O_* the file was opened with (O_NONBLOCK, O_APPEND as set now) */
+#define F_SETFL    4      /* arg: O_NONBLOCK and O_APPEND; other bits are ignored */
+#define FD_CLOEXEC 1      /* the descriptor is closed by execve */
+
+/*
+ * poll(): one descriptor to watch. events says what to wait for (POLLIN,
+ * POLLOUT); revents says what happened. POLLERR, POLLHUP and POLLNVAL
+ * (fd not open) are reported even if not asked for. A negative fd is
+ * skipped (revents 0).
+ */
+#define POLLIN     0x001  /* data to read, end of file, or a connection to accept */
+#define POLLPRI    0x002  /* (never reported) */
+#define POLLOUT    0x004  /* a write would not wait */
+#define POLLERR    0x008  /* an error is pending (socket), or no reader (pipe write end) */
+#define POLLHUP    0x010  /* the other end is gone: pipe without writers, connection closed */
+#define POLLNVAL   0x020  /* fd is not open */
+
+/* Most entries one poll() takes. */
+#define POLL_MAX_FDS 64
+
+struct pollfd
+{
+    int fd;
+    short events;
+    short revents;
+};
 
 /* lseek() whence */
 #define SEEK_SET 0
@@ -309,6 +345,8 @@ struct netconfig
 #define SOCK_STREAM      1      /* TCP */
 #define SOCK_DGRAM       2      /* UDP */
 #define SOCK_RAW         3      /* IPPROTO_ICMP only: whole ICMP datagrams (ping) */
+#define SOCK_NONBLOCK    O_NONBLOCK  /* or-ed into socket()'s type: O_NONBLOCK from the start */
+#define SOCK_CLOEXEC     0x80000     /* or-ed into socket()'s type: FD_CLOEXEC */
 
 #define IPPROTO_IP       0
 #define IPPROTO_ICMP     1
@@ -324,6 +362,7 @@ struct netconfig
 #define SO_TYPE          3      /* get: SOCK_* */
 #define SO_ERROR         4     /* get: pending error (e.g. ECONNREFUSED), then cleared */
 #define SO_BROADCAST     6      /* int: allow sending to broadcast addresses */
+#define SO_SNDBUF        7      /* get: send buffer size in bytes (TCP) */
 #define SO_RCVBUF        8      /* get: receive queue limit in bytes */
 #define SO_RCVTIMEO      20     /* struct timeval: recv gives up with EAGAIN after this */
 #define SO_SNDTIMEO      21     /* accepted; sends never block yet */

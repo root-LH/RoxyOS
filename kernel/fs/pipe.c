@@ -3,6 +3,7 @@
 #include "../include/string.h"
 #include "../include/cpu.h"
 #include "../include/process.h"
+#include "../include/poll.h"
 
 pipe_t *pipe_create(void)
 {
@@ -18,7 +19,7 @@ pipe_t *pipe_create(void)
     return pipe;
 }
 
-int pipe_read(pipe_t *pipe, void *buf, uint32_t len)
+int pipe_read(pipe_t *pipe, void *buf, uint32_t len, int nonblock)
 {
     uint32_t flags = irq_save();
 
@@ -28,6 +29,12 @@ int pipe_read(pipe_t *pipe, void *buf, uint32_t len)
         {
             irq_restore(flags);
             return 0;
+        }
+
+        if (nonblock)
+        {
+            irq_restore(flags);
+            return -EAGAIN;
         }
 
         if (wait_queue_sleep(&pipe->readable, 1) < 0)
@@ -46,13 +53,14 @@ int pipe_read(pipe_t *pipe, void *buf, uint32_t len)
     pipe->count -= n;
 
     wait_queue_wake_all(&pipe->writable);
+    poll_wake();
 
     irq_restore(flags);
 
     return (int)n;
 }
 
-int pipe_write(pipe_t *pipe, const void *buf, uint32_t len)
+int pipe_write(pipe_t *pipe, const void *buf, uint32_t len, int nonblock)
 {
     uint32_t flags = irq_save();
     uint32_t done = 0;
@@ -78,6 +86,9 @@ int pipe_write(pipe_t *pipe, const void *buf, uint32_t len)
 
         if (pipe->count == PIPE_SIZE)
         {
+            if (nonblock)
+                break;
+
             if (wait_queue_sleep(&pipe->writable, 1) < 0)
                 break;
             continue;
@@ -94,6 +105,7 @@ int pipe_write(pipe_t *pipe, const void *buf, uint32_t len)
         done += n;
 
         wait_queue_wake_all(&pipe->readable);
+        poll_wake();
     }
 
     irq_restore(flags);
@@ -101,7 +113,35 @@ int pipe_write(pipe_t *pipe, const void *buf, uint32_t len)
     if (done > 0)
         return (int)done;
 
-    return pipe->readers == 0 ? -EPIPE : -EINTR;
+    if (pipe->readers == 0)
+        return -EPIPE;
+
+    return nonblock ? -EAGAIN : -EINTR;
+}
+
+int pipe_poll(pipe_t *pipe, int write_end)
+{
+    uint32_t flags = irq_save();
+    int r = 0;
+
+    if (write_end)
+    {
+        if (pipe->readers == 0)
+            r = POLLERR;
+        else if (pipe->count < PIPE_SIZE)
+            r = POLLOUT;
+    }
+    else
+    {
+        if (pipe->count > 0)
+            r |= POLLIN;
+
+        if (pipe->writers == 0)
+            r |= POLLIN | POLLHUP;      /* read returns 0 (end of file) */
+    }
+
+    irq_restore(flags);
+    return r;
 }
 
 void pipe_close(pipe_t *pipe, int write_end)
@@ -116,6 +156,7 @@ void pipe_close(pipe_t *pipe, int write_end)
     /* Sleepers re-check: readers see EOF, writers see no readers. */
     wait_queue_wake_all(&pipe->readable);
     wait_queue_wake_all(&pipe->writable);
+    poll_wake();
 
     int unused = pipe->readers == 0 && pipe->writers == 0;
 

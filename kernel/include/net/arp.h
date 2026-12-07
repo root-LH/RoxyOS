@@ -10,7 +10,7 @@
  */
 
 #define ARP_CACHE_SIZE   32
-#define ARP_PENDING_MAX  8          /* frames held per address being resolved */
+#define ARP_PENDING_MAX  48         /* frames held per address being resolved (a 64 KB datagram in fragments) */
 #define ARP_TTL_SECONDS  60         /* a reply is trusted this long */
 #define ARP_RETRIES      3          /* requests before giving up (1 s apart) */
 

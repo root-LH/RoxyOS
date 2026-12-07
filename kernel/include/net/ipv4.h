@@ -6,13 +6,23 @@
 #include "../uapi/abi.h"
 
 /*
- * IPv4 (RFC 791), host only: no forwarding, no fragmentation (frames
- * that are fragments are dropped; we always send with DF). Addresses are
- * host-order uint32_t, as in the rest of the kernel.
+ * IPv4 (RFC 791), host only: no forwarding. Datagrams larger than the
+ * MTU are sent in fragments (TCP never needs to: it sends with DF), and
+ * fragments that arrive are put back together. Addresses are host-order
+ * uint32_t, as in the rest of the kernel.
  */
 
 #define IPV4_HLEN         20        /* header without options */
 #define IPV4_DEFAULT_TTL  64
+
+/* Largest payload of one datagram (65535 less a header without options). */
+#define IPV4_MAX_PAYLOAD  (65535 - IPV4_HLEN)
+
+/* Reassembly: datagrams at once, fragments of one, bytes held over all, time to finish. */
+#define IPV4_REASS_MAX          8
+#define IPV4_REASS_FRAGS_MAX    64
+#define IPV4_REASS_BYTES_MAX    (256 * 1024)
+#define IPV4_REASS_TIMEOUT_MS   30000
 
 /* IPPROTO_ICMP / IPPROTO_TCP / IPPROTO_UDP come from the ABI (sockets use them too). */
 
@@ -52,8 +62,9 @@ int ipv4_route(uint32_t dst, netdev_t **dev, uint32_t *next_hop);
 
 /*
  * Sends payload nb (nb->data at the payload) to dst: prepends the IP
- * header and hands it to ARP. src 0 = the outgoing interface's address,
- * ttl 0 = IPV4_DEFAULT_TTL. Always consumes nb. Returns 0, or
+ * header and hands it to ARP, in fragments if it is larger than the MTU
+ * (TCP: DF, -EMSGSIZE instead). src 0 = the outgoing interface's
+ * address, ttl 0 = IPV4_DEFAULT_TTL. Always consumes nb. Returns 0, or
  * -ENETUNREACH / -ENETDOWN / -EMSGSIZE / -ENOMEM.
  */
 int ipv4_output(uint32_t src, uint32_t dst, uint8_t protocol, uint8_t ttl, netbuf_t *nb);
@@ -75,6 +86,9 @@ int ipv4_is_broadcast(uint32_t addr);
 /* The source address a datagram to dst gets (0 if there is no route). */
 uint32_t ipv4_source_for(uint32_t dst);
 
+/* Gives up on datagrams whose fragments did not all come in time. netd, every NET_TIMER_TICKS. */
+void ipv4_timer(void);
+
 typedef struct
 {
     uint32_t received;
@@ -82,9 +96,12 @@ typedef struct
     uint32_t bad_header;            /* version, lengths */
     uint32_t bad_checksum;
     uint32_t not_for_us;
-    uint32_t fragments;             /* dropped: no reassembly */
+    uint32_t fragments;             /* fragments received */
+    uint32_t reassembled;           /* datagrams put back together */
+    uint32_t reass_failed;          /* given up: timeout, too many, inconsistent */
     uint32_t unknown_protocol;
     uint32_t sent;
+    uint32_t fragments_sent;
     uint32_t no_route;
     uint32_t too_big;
 } ipv4_stats_t;

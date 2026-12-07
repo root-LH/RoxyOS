@@ -57,10 +57,19 @@ void file_close(file_t *file);
 /*
  * Kernel-buffer I/O at the file offset, which advances. read returns 0 at
  * end of file; /dev/tty reads return one line (or len bytes), echoing it.
- * Both return -errno on error (-EINTR when the reader is killed while waiting).
+ * Both return -errno on error (-EINTR when the reader is killed while
+ * waiting). With O_NONBLOCK, pipes, sockets and the console return
+ * -EAGAIN instead of waiting.
  */
 int file_read(file_t *file, void *buf, uint32_t len);
 int file_write(file_t *file, const void *buf, uint32_t len);
+
+/*
+ * What poll() would report for file now: POLLIN / POLLOUT / POLLERR /
+ * POLLHUP (uapi/abi.h). Regular files and devices are always ready; the
+ * console is readable when a key is waiting (a read then takes a line).
+ */
+int file_poll(file_t *file);
 
 /* Returns the new offset, or -ESPIPE (devices and pipes) / -EINVAL. */
 int file_seek(file_t *file, int32_t offset, int whence);
@@ -75,9 +84,13 @@ int file_stat(file_t *file, struct stat *st);
  * one too, but normally leave it empty.
  */
 int fd_install(struct process *proc, file_t *file);  /* lowest free fd, or -EMFILE */
+int fd_install_from(struct process *proc, file_t *file, int min);  /* lowest free fd >= min */
 file_t *fd_get(struct process *proc, int fd);
 int fd_close(struct process *proc, int fd);
 void fd_close_all(struct process *proc);
+
+/* execve: closes the descriptors marked FD_CLOEXEC. */
+void fd_close_on_exec(struct process *proc);
 
 /* Gives dst the same open files as src (each one gains a reference). */
 void fd_copy(struct process *dst, struct process *src);

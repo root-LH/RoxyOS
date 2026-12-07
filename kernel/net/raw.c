@@ -30,9 +30,10 @@ static int raw_bind(socket_t *so, uint32_t addr, uint16_t port)
     return 0;
 }
 
-static int raw_connect(socket_t *so, uint32_t addr, uint16_t port)
+static int raw_connect(socket_t *so, uint32_t addr, uint16_t port, int nonblock)
 {
     (void)port;
+    (void)nonblock;
 
     if (!addr)
         return -EINVAL;
@@ -90,7 +91,7 @@ void raw_icmp_deliver(const ipv4_meta_t *ip, const netbuf_t *nb)
             (so->local_addr && so->local_addr != ip->dst))
             continue;
 
-        netbuf_t *copy = netbuf_alloc();
+        netbuf_t *copy = netbuf_alloc_size(ip->header_len + nb->len);
 
         if (!copy)
             break;

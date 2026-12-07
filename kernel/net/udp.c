@@ -8,7 +8,11 @@
 #include "../include/wait.h"
 #include "../include/cpu.h"
 
-/* Bound sockets. One socket per port (no SO_REUSEADDR). */
+/*
+ * Bound sockets. One socket per port (no SO_REUSEADDR), except that
+ * kernel sockets tied to different interfaces (bound_dev: one DHCP client
+ * per interface) may share one.
+ */
 static socket_t *bound;
 static kmutex_t udp_lock = KMUTEX_INIT;
 static uint16_t next_ephemeral = UDP_EPHEMERAL_FIRST;
@@ -64,6 +68,39 @@ static socket_t *find_port(uint16_t port)
     return 0;
 }
 
+/* Would so on port clash with a socket already there? */
+static int port_taken(const socket_t *so, uint16_t port)
+{
+    for (socket_t *s = bound; s; s = s->next)
+    {
+        if (s->local_port == port &&
+            (!s->bound_dev || !so->bound_dev || s->bound_dev == so->bound_dev))
+            return 1;
+    }
+
+    return 0;
+}
+
+/* The socket for a datagram to port that came in on dev: one tied to dev first. */
+static socket_t *find_receiver(uint16_t port, const netdev_t *dev)
+{
+    socket_t *any = 0;
+
+    for (socket_t *s = bound; s; s = s->next)
+    {
+        if (s->local_port != port)
+            continue;
+
+        if (s->bound_dev == dev)
+            return s;
+
+        if (!s->bound_dev)
+            any = s;
+    }
+
+    return any;
+}
+
 /* Gives so a port: `port`, or a free ephemeral one if 0. Caller holds udp_lock. */
 static int bind_locked(socket_t *so, uint32_t addr, uint16_t port)
 {
@@ -87,7 +124,7 @@ static int bind_locked(socket_t *so, uint32_t addr, uint16_t port)
         if (!port)
             return -EADDRINUSE;
     }
-    else if (find_port(port))
+    else if (port_taken(so, port))
     {
         return -EADDRINUSE;
     }
@@ -124,8 +161,10 @@ static int autobind(socket_t *so)
     return err;
 }
 
-static int udp_connect(socket_t *so, uint32_t addr, uint16_t port)
+static int udp_connect(socket_t *so, uint32_t addr, uint16_t port, int nonblock)
 {
+    (void)nonblock;                     /* nothing to wait for */
+
     if (!addr || !port)
         return -EINVAL;
 
@@ -156,6 +195,13 @@ static int udp_send(socket_t *so, netbuf_t *nb, uint32_t addr, uint16_t port)
     {
         netbuf_free(nb);
         return -EINVAL;
+    }
+
+    /* 65507 bytes: the UDP header and the data must fit in one IPv4 datagram. */
+    if (nb->len + UDP_HLEN > IPV4_MAX_PAYLOAD)
+    {
+        netbuf_free(nb);
+        return -EMSGSIZE;
     }
 
     int err = autobind(so);
@@ -206,8 +252,6 @@ const sock_proto_t udp_proto =
 
 static void udp_input(netdev_t *dev, netbuf_t *nb, const ipv4_meta_t *ip)
 {
-    (void)dev;
-
     const uint8_t *h = nb->data;
 
     count(&stats.received);
@@ -229,7 +273,7 @@ static void udp_input(netdev_t *dev, netbuf_t *nb, const ipv4_meta_t *ip)
 
     kmutex_lock(&udp_lock);
 
-    socket_t *so = find_port(dport);
+    socket_t *so = find_receiver(dport, dev);
 
     /* Bound to another of our addresses, or connected to someone else: not for it. */
     if (so && ((so->local_addr && so->local_addr != ip->dst && !ip->broadcast) ||

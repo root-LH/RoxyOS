@@ -140,10 +140,11 @@ static void net_input(netbuf_t *nb)
         net_deliver(dev, nb);
 }
 
-/* Housekeeping that netd runs every NET_TIMER_TICKS (ARP aging and retries, TCP timers). */
+/* Housekeeping that netd runs every NET_TIMER_TICKS (ARP aging and retries, reassembly, TCP timers). */
 static void net_timer(void)
 {
     arp_timer();
+    ipv4_timer();
     tcp_timer();
 }
 
@@ -194,14 +195,21 @@ void net_get_stats(net_stats_t *stats)
 void net_setup_interfaces(void)
 {
     netdev_t *lo = netdev_find("lo");
-    netdev_t *eth0 = netdev_find("eth0");
 
     if (lo)
         netdev_set_ipv4(lo, IPV4(127, 0, 0, 1), IPV4(255, 0, 0, 0), 0);
 
-    /* eth0 asks a DHCP server (QEMU's gives 10.0.2.15/24); without one it falls back to that. */
-    if (eth0)
-        dhcp_start(eth0);
+    /*
+     * Every Ethernet interface asks a DHCP server (QEMU's gives
+     * 10.0.2.15/24); without one eth0 falls back to that.
+     */
+    for (int i = 0; i < netdev_count(); i++)
+    {
+        netdev_t *dev = netdev_get(i);
+
+        if (dev->type == NETDEV_ETHERNET)
+            dhcp_start(dev);
+    }
 }
 
 void net_init(void)

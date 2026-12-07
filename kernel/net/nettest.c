@@ -640,8 +640,9 @@ static void test_ping_local(void)
     int ok = icmp_ping(IPV4(127, 0, 0, 1), 1, 56, PIT_HZ, &r) == 0 && r.error_type == 0 &&
              r.from == IPV4(127, 0, 0, 1) && r.bytes == 56 && r.ttl == IPV4_DEFAULT_TTL;
 
-    /* Bigger than the MTU: refused before it is sent. */
-    ok = ok && icmp_ping(IPV4(127, 0, 0, 1), 2, 1500, PIT_HZ, &r) == -EMSGSIZE;
+    /* Bigger than the MTU: sent in fragments; bigger than a datagram: refused. */
+    ok = ok && icmp_ping(IPV4(127, 0, 0, 1), 2, 4000, PIT_HZ, &r) == 0 && r.bytes == 4000;
+    ok = ok && icmp_ping(IPV4(127, 0, 0, 1), 2, IPV4_MAX_PAYLOAD - 7, PIT_HZ, &r) == -EMSGSIZE;
 
     netdev_t *eth0 = netdev_find("eth0");
 
@@ -649,7 +650,7 @@ static void test_ping_local(void)
         ok = ok && icmp_ping(eth0->ipv4_addr, 3, 1000, PIT_HZ, &r) == 0 &&
              r.from == eth0->ipv4_addr && r.bytes == 1000;
 
-    check(ok, "icmp: ping 127.0.0.1 and our own address through loopback, too big refused");
+    check(ok, "icmp: ping 127.0.0.1 and our own address through loopback, fragmented, too big refused");
 }
 
 static void test_ping_gateway(netdev_t *eth0)
@@ -689,6 +690,28 @@ static void inject_ip(netdev_t *dev, uint32_t dst, uint8_t protocol, uint16_t fr
     inject(dev, dev->mac, ETH_P_IPV4, d, IPV4_HLEN + len + padding);
 }
 
+/* One fragment from 10.0.2.99: id, flags/offset field, and its slice of the payload. */
+static void inject_fragment(netdev_t *dev, uint32_t dst, uint16_t id, uint16_t frag,
+                            const uint8_t *data, uint32_t len)
+{
+    static uint8_t d[IPV4_HLEN + 1480];
+
+    d[0] = 0x45;
+    d[1] = 0;
+    put_be16(d + 2, (uint16_t)(IPV4_HLEN + len));
+    put_be16(d + 4, id);
+    put_be16(d + 6, frag);
+    d[8] = 64;
+    d[9] = IPPROTO_ICMP;
+    put_be16(d + 10, 0);
+    put_be32(d + 12, IPV4(10, 0, 2, 99));
+    put_be32(d + 16, dst);
+    put_be16(d + 10, inet_checksum(d, IPV4_HLEN));
+    memcpy(d + IPV4_HLEN, data, len);
+
+    inject(dev, dev->mac, ETH_P_IPV4, d, IPV4_HLEN + len);
+}
+
 static void make_echo(uint8_t *m, uint32_t payload)
 {
     m[0] = ICMP_ECHO_REQUEST;
@@ -701,6 +724,54 @@ static void make_echo(uint8_t *m, uint32_t payload)
         m[ICMP_HLEN + i] = (uint8_t)i;
 
     put_be16(m + 2, inet_checksum(m, ICMP_HLEN + payload));
+}
+
+/*
+ * A 3008-byte echo request in three fragments, last one first and the
+ * first one twice: put back together, answered, and the answer (too big
+ * for one frame) goes out in three fragments.
+ */
+static void test_reassembly(netdev_t *dev)
+{
+    static uint8_t echo[ICMP_HLEN + 3000];
+    ipv4_stats_t i0, i1;
+    icmp_stats_t c0, c1;
+    uint32_t me = dev->ipv4_addr;
+
+    make_echo(echo, 3000);
+
+    ipv4_get_stats(&i0);
+    icmp_get_stats(&c0);
+    uint32_t tx0 = dev->stats.tx_packets;
+
+    inject_fragment(dev, me, 0x5678, 2960 / 8, echo + 2960, sizeof(echo) - 2960);
+    inject_fragment(dev, me, 0x5678, 0x2000 | 0, echo, 1480);
+    inject_fragment(dev, me, 0x5678, 0x2000 | 0, echo, 1480);
+    settle();
+    ipv4_get_stats(&i1);
+
+    check(i1.reassembled == i0.reassembled && i1.fragments == i0.fragments + 3 &&
+          dev->stats.tx_packets == tx0,
+          "ipv4: fragments with a hole wait");
+
+    inject_fragment(dev, me, 0x5678, 0x2000 | (1480 / 8), echo + 1480, 1480);
+    settle();
+    ipv4_get_stats(&i1);
+    icmp_get_stats(&c1);
+
+    check(i1.reassembled == i0.reassembled + 1 && i1.reass_failed == i0.reass_failed &&
+          c1.echo_replies_sent == c0.echo_replies_sent + 1 && c1.bad == c0.bad &&
+          i1.fragments_sent == i0.fragments_sent + 3 && dev->stats.tx_packets == tx0 + 3,
+          "ipv4: 3008-byte echo reassembled, reply sent in 3 fragments");
+
+    /* A middle fragment whose length is not a multiple of 8 is refused. */
+    i0 = i1;
+    inject_fragment(dev, me, 0x5679, 0x2000, echo, 100);
+    settle();
+    ipv4_get_stats(&i1);
+
+    check(i1.reass_failed == i0.reass_failed + 1 && i1.reassembled == i0.reassembled,
+          "ipv4: fragment of a bad length dropped");
 }
 
 static void test_ipv4_input(netdev_t *dev)
@@ -780,6 +851,7 @@ static void test_ipv4_icmp(void)
 
     test_ping_gateway(eth0);
     test_ipv4_input(eth0);
+    test_reassembly(eth0);
 }
 
 int net_selftest(void)

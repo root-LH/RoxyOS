@@ -94,7 +94,8 @@ int main(int argc, char **argv)
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
 
-    if (!host || count < 1 || size < 4 || size > 1472 || wait_s < 1)
+    /* Up to the largest ICMP message; above 1472 bytes it goes out in IP fragments. */
+    if (!host || count < 1 || size < 4 || size > 65507 || wait_s < 1)
         return usage();
 
     /* A name: /etc/hosts or DNS. */
@@ -127,7 +128,8 @@ int main(int argc, char **argv)
 
     uint16_t id = (uint16_t)getpid();
     uint8_t *packet = malloc(8 + size);
-    uint8_t *reply = malloc(2048);
+    int reply_size = size + 8 + 60;
+    uint8_t *reply = malloc((size_t)reply_size);
     int received = 0, errors = 0;
     unsigned int rtt_min = ~0u, rtt_max = 0, rtt_sum = 0;
 
@@ -175,7 +177,7 @@ int main(int argc, char **argv)
 
             struct sockaddr_in from;
             socklen_t fromlen = sizeof(from);
-            int n = recvfrom(fd, reply, 2048, 0, (struct sockaddr *)&from, &fromlen);
+            int n = recvfrom(fd, reply, (size_t)reply_size, 0, (struct sockaddr *)&from, &fromlen);
 
             if (n < 0)
                 break;

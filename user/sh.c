@@ -9,7 +9,11 @@
 /*
  * sh: the RoxyOS user shell.
  *
- *   sh                 interactive (line editing, history, job control)
+ *   sh                 interactive (line editing, history, job control);
+ *                      if standard input is not the console, its lines are
+ *                      run as a script
+ *   sh -i              prompt for lines on standard input without line
+ *                      editing or job control (telnetd's remote sessions)
  *   sh <file> [args]   run a script, one command line per line ('#' comments)
  *   sh -c "<line>"     run one command line
  *
@@ -1416,19 +1420,20 @@ static int run_line(const char *line)
 /* Scripts                                                             */
 /* ------------------------------------------------------------------ */
 
-static int run_script(const char *path)
+/*
+ * Runs each line read from fd until its end. prompt: print the prompt
+ * before each line (sh -i, e.g. a remote session through telnetd, whose
+ * input is a pipe and has no line editing). A '\r' before the '\n' is
+ * dropped.
+ */
+static int run_input(int fd, int prompt)
 {
-    int fd = open(path, O_RDONLY);
-
-    if (fd < 0)
-    {
-        fprintf(stderr, "sh: %s: cannot open\n", path);
-        return 127;
-    }
-
     char line[LINE_MAX];
     char buf[512];
     int len = 0, n = 0, too_long = 0;
+
+    if (prompt)
+        print_prompt();
 
     /* Splits the input into lines; the last one need not end in '\n'. */
     for (int i = 0;; i++)
@@ -1451,6 +1456,9 @@ static int run_script(const char *path)
             continue;
         }
 
+        if (len > 0 && line[len - 1] == '\r')
+            len--;
+
         line[len] = '\0';
 
         if (too_long)
@@ -1463,8 +1471,31 @@ static int run_script(const char *path)
 
         if (end)
             break;
+
+        if (prompt)
+        {
+            reap_jobs();
+            print_prompt();
+        }
     }
 
+    if (prompt)
+        printf("\n");
+
+    return last_status;
+}
+
+static int run_script(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+
+    if (fd < 0)
+    {
+        fprintf(stderr, "sh: %s: cannot open\n", path);
+        return 127;
+    }
+
+    run_input(fd, 0);
     close(fd);
 
     return last_status;
@@ -1480,8 +1511,16 @@ int main(int argc, char **argv)
     if (argc > 2 && strcmp(argv[1], "-c") == 0)
         return run_line(argv[2]);
 
+    /* -i: prompt for lines on standard input even though it is not the console. */
+    if (argc == 2 && strcmp(argv[1], "-i") == 0)
+        return run_input(STDIN_FILENO, 1);
+
     if (argc > 1)
         return run_script(argv[1]);
+
+    /* Commands from a pipe or file: no prompt, no job control (the console is not ours). */
+    if (!isatty(STDIN_FILENO))
+        return run_input(STDIN_FILENO, 0);
 
     interactive = 1;
 

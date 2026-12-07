@@ -38,4 +38,7 @@ char keyboard_getchar(void);
  */
 int keyboard_read(int interruptible);
 
+/* Is a key waiting (keyboard_read would not block)? */
+int keyboard_pending(void);
+
 #endif

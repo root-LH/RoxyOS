@@ -62,7 +62,11 @@ static void ping_answer(uint32_t from, uint8_t ttl, uint32_t bytes, uint8_t type
 int icmp_ping(uint32_t dst, uint16_t seq, uint32_t size, uint32_t timeout_ticks,
               icmp_ping_result_t *res)
 {
-    netbuf_t *nb = netbuf_alloc();
+    /* Over the MTU it goes out in fragments; past the largest datagram, refused. */
+    if (size > IPV4_MAX_PAYLOAD - ICMP_HLEN)
+        return -EMSGSIZE;
+
+    netbuf_t *nb = netbuf_alloc_size(ICMP_HLEN + size);
 
     if (!nb)
         return -ENOMEM;
@@ -170,7 +174,8 @@ int icmp_send_error(const ipv4_meta_t *ip, const uint8_t *payload, uint32_t payl
 const char *icmp_error_name(uint8_t type, uint8_t code)
 {
     if (type == ICMP_TIME_EXCEEDED)
-        return "Time to live exceeded";
+        return code == ICMP_FRAG_TIME_EXCEEDED ? "Fragment reassembly time exceeded"
+                                               : "Time to live exceeded";
 
     if (type != ICMP_DEST_UNREACH)
         return "ICMP error";

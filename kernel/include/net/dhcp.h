@@ -5,14 +5,15 @@
 #include "netdev.h"
 
 /*
- * DHCP client (RFC 2131) in the kernel thread "dhcp". It configures one
- * Ethernet interface: DISCOVER -> OFFER -> REQUEST -> ACK, then renews
- * the lease at T1 (unicast to the server) and T2 (broadcast). The DNS
- * servers it is given go to /etc/resolv.conf.
+ * DHCP client (RFC 2131): one kernel thread "dhcp" per Ethernet interface
+ * that uses it. DISCOVER -> OFFER -> REQUEST -> ACK, then the lease is
+ * renewed at T1 (unicast to the server) and T2 (broadcast). The DNS
+ * servers every interface is given go to /etc/resolv.conf together.
  *
- * If nobody answers and the interface has no address, it falls back to
- * QEMU user networking's fixed setup (10.0.2.15/24 via 10.0.2.2, DNS
- * 10.0.2.3) and stops; "ifconfig eth0 dhcp" tries again.
+ * If nobody answers and the first Ethernet interface has no address, it
+ * falls back to QEMU user networking's fixed setup (10.0.2.15/24 via
+ * 10.0.2.2, DNS 10.0.2.3) and stops; "ifconfig eth0 dhcp" tries again.
+ * Other interfaces just stay as they are.
  */
 
 #define DHCP_CLIENT_PORT 68
@@ -28,26 +29,29 @@
 #define DHCP_REBINDING   5      /* past T2: asking any server */
 #define DHCP_FALLBACK    6      /* no server answered: static address */
 
-/* Creates the thread. net_init calls it. */
+/* net_init calls it (the threads start with dhcp_start). */
 void dhcp_init(void);
 
 /*
  * Starts (or restarts) DHCP on dev; the address it has now is kept and
- * asked for until a server answers. Only one interface at a time: another
- * running one stops. Returns 0, or -EOPNOTSUPP if dev is not Ethernet.
+ * asked for until a server answers. Returns 0, or -EOPNOTSUPP if dev is
+ * not Ethernet, -ENOMEM if its thread cannot be made.
  */
 int dhcp_start(netdev_t *dev);
 
 /* Stops DHCP on dev (if it runs there) and keeps its address: the user set one by hand. */
 void dhcp_stop(netdev_t *dev);
 
-/* Renews the lease now instead of at T1 (kernel shell "net dhcp renew"). -EINVAL if not bound. */
-int dhcp_renew(void);
+/*
+ * Renews the lease now instead of at T1 (kernel shell "net dhcp renew"):
+ * on dev, or on every interface if dev is 0. -EINVAL if none is bound.
+ */
+int dhcp_renew(netdev_t *dev);
 
 typedef struct
 {
     int state;                      /* DHCP_* */
-    char ifname[NETDEV_NAME_MAX];   /* "" if DHCP never ran */
+    char ifname[NETDEV_NAME_MAX];
     uint32_t addr;                  /* leased (host order) */
     uint32_t netmask;
     uint32_t router;
@@ -59,7 +63,8 @@ typedef struct
     uint32_t renew_left;            /* seconds until T1 (bound) */
 } dhcp_info_t;
 
-void dhcp_get_info(dhcp_info_t *out);
+/* dev's client. Returns 0, or -1 if DHCP never ran on dev. */
+int dhcp_get_info(const netdev_t *dev, dhcp_info_t *out);
 
 /* Seconds left on dev's lease, 0 if dev's address is not from DHCP. */
 uint32_t dhcp_lease_left(const netdev_t *dev);

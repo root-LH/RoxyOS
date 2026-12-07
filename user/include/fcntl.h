@@ -10,4 +10,12 @@
  */
 int open(const char *path, int flags, ...);
 
+/*
+ * fcntl(fd, F_GETFL) / fcntl(fd, F_SETFL, flags): O_NONBLOCK and O_APPEND
+ * of the open file (shared with its dup()s and fork()ed copies).
+ * F_GETFD / F_SETFD: FD_CLOEXEC of this descriptor. F_DUPFD: a copy on
+ * the lowest free descriptor >= arg. Returns -1 on failure.
+ */
+int fcntl(int fd, int cmd, ...);
+
 #endif

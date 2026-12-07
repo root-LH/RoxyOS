@@ -17,6 +17,10 @@
 #define ICMP_PORT_UNREACH    3
 #define ICMP_FRAG_NEEDED     4
 
+/* Codes for ICMP_TIME_EXCEEDED */
+#define ICMP_TTL_EXCEEDED       0
+#define ICMP_FRAG_TIME_EXCEEDED 1
+
 #define ICMP_HLEN            8
 
 void icmp_init(void);

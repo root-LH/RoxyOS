@@ -17,6 +17,9 @@ struct netdev;
 /* Most buffers that may exist at once (a flood cannot eat the heap). */
 #define NETBUF_MAX      512
 
+/* Largest buffer netbuf_alloc_size gives: a whole IPv4 datagram with headroom. */
+#define NETBUF_LARGE_MAX (65536 + NETBUF_HEADROOM)
+
 typedef struct netbuf
 {
     struct netbuf *next;        /* queue link */
@@ -26,11 +29,21 @@ typedef struct netbuf
     uint32_t addr;
     uint8_t *data;
     uint32_t len;
+    uint8_t *head;              /* start of the storage: buf, or ext for a large buffer */
+    uint32_t size;              /* bytes at head */
+    uint8_t *ext;               /* netbuf_alloc_size: separately allocated storage, else 0 */
     uint8_t buf[NETBUF_SIZE];
 } netbuf_t;
 
 /* An empty buffer with NETBUF_HEADROOM in front, or 0 (no memory / NETBUF_MAX). Any context. */
 netbuf_t *netbuf_alloc(void);
+
+/*
+ * Same, with room for at least `payload` bytes after the headroom (up to
+ * NETBUF_LARGE_MAX in all): reassembled IP datagrams, large UDP datagrams
+ * before they are fragmented. Small sizes give an ordinary buffer.
+ */
+netbuf_t *netbuf_alloc_size(uint32_t payload);
 void netbuf_free(netbuf_t *nb);
 
 /* Prepends n bytes; returns the new start, or 0 if the headroom is too small. */

@@ -6,6 +6,7 @@
 #include "../include/string.h"
 #include "../include/cpu.h"
 #include "../include/pit.h"
+#include "../include/poll.h"
 
 extern const sock_proto_t udp_proto;
 extern const sock_proto_t raw_icmp_proto;
@@ -127,9 +128,9 @@ int sock_bind(socket_t *so, uint32_t addr, uint16_t port)
     return so->proto->bind(so, addr, port);
 }
 
-int sock_connect(socket_t *so, uint32_t addr, uint16_t port)
+int sock_connect(socket_t *so, uint32_t addr, uint16_t port, int nonblock)
 {
-    return so->proto->connect(so, addr, port);
+    return so->proto->connect(so, addr, port, nonblock);
 }
 
 int sock_sendto(socket_t *so, const void *buf, uint32_t len, int flags,
@@ -159,10 +160,11 @@ int sock_sendto(socket_t *so, const void *buf, uint32_t len, int flags,
     if (ipv4_is_broadcast(addr) && !so->broadcast)
         return -EACCES;
 
-    if (len > NETBUF_SIZE - NETBUF_HEADROOM)
+    /* A datagram larger than the MTU is sent in fragments, up to IPv4's limit. */
+    if (len > IPV4_MAX_PAYLOAD)
         return -EMSGSIZE;
 
-    netbuf_t *nb = netbuf_alloc();
+    netbuf_t *nb = netbuf_alloc_size(len);
 
     if (!nb)
         return -ENOMEM;
@@ -293,6 +295,7 @@ int sock_queue_rx(socket_t *so, netbuf_t *nb)
     netbuf_enqueue(&so->rx, nb);
     so->rx_bytes += nb->len;
     wait_queue_wake_all(&so->readable);
+    poll_wake();
 
     irq_restore(flags);
     return 0;
@@ -304,6 +307,7 @@ void sock_set_error(socket_t *so, int err)
 
     so->error = err;
     wait_queue_wake_all(&so->readable);
+    poll_wake();
 
     irq_restore(flags);
 }
@@ -313,14 +317,33 @@ uint32_t sock_pending(socket_t *so)
     return so->proto->pending ? so->proto->pending(so) : so->rx_bytes;
 }
 
+int sock_poll(socket_t *so)
+{
+    if (so->proto->poll)
+        return so->proto->poll(so);
+
+    /* Datagrams: sending never waits; a queued datagram or an error can be read. */
+    uint32_t flags = irq_save();
+    int r = POLLOUT;
+
+    if (so->rx.head)
+        r |= POLLIN;
+
+    if (so->error)
+        r |= POLLIN | POLLERR;
+
+    irq_restore(flags);
+    return r;
+}
+
 int sock_listen(socket_t *so, int backlog)
 {
     return so->proto->listen ? so->proto->listen(so, backlog) : -EOPNOTSUPP;
 }
 
-int sock_accept(socket_t *so, socket_t **out)
+int sock_accept(socket_t *so, socket_t **out, int nonblock)
 {
-    return so->proto->accept ? so->proto->accept(so, out) : -EOPNOTSUPP;
+    return so->proto->accept ? so->proto->accept(so, out, nonblock) : -EOPNOTSUPP;
 }
 
 int sock_shutdown(socket_t *so, int how)
@@ -422,6 +445,7 @@ int sock_getsockopt(socket_t *so, int level, int name, void *value, uint32_t *le
             case SO_TYPE:      v = so->type; break;
             case SO_BROADCAST: v = so->broadcast; break;
             case SO_RCVBUF:    v = so->type == SOCK_STREAM ? TCP_RCVBUF : SOCK_RCVBUF; break;
+            case SO_SNDBUF:    v = so->type == SOCK_STREAM ? TCP_SNDBUF : IPV4_MAX_PAYLOAD; break;
 
             case SO_ERROR:
             {

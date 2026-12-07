@@ -21,7 +21,11 @@ typedef unsigned short sa_family_t;
 int socket(int domain, int type, int protocol);
 int bind(int fd, const struct sockaddr *addr, socklen_t len);
 
-/* TCP: waits until the connection is made (ECONNREFUSED, ETIMEDOUT after ~31 s). */
+/*
+ * TCP: waits until the connection is made (ECONNREFUSED, ETIMEDOUT after
+ * ~31 s). With O_NONBLOCK it fails with EINPROGRESS at once: poll for
+ * POLLOUT, then read the outcome with getsockopt(SO_ERROR).
+ */
 int connect(int fd, const struct sockaddr *addr, socklen_t len);
 
 /* TCP server: listen (backlog up to 16), then accept each connection as a new descriptor. */

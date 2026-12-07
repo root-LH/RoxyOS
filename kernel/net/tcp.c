@@ -11,6 +11,7 @@
 #include "../include/cpu.h"
 #include "../include/pit.h"
 #include "../include/printk.h"
+#include "../include/poll.h"
 
 /* Header flags */
 #define FIN 0x01
@@ -19,9 +20,15 @@
 #define PSH 0x08
 #define ACK 0x10
 
-#define OPT_END 0
-#define OPT_NOP 1
-#define OPT_MSS 2
+#define OPT_END    0
+#define OPT_NOP    1
+#define OPT_MSS    2
+#define OPT_WSCALE 3
+
+#define WSCALE_MAX 14                   /* RFC 7323 2.3 */
+
+_Static_assert((65535u << TCP_WSCALE) >= TCP_RCVBUF, "TCP_WSCALE too small for TCP_RCVBUF");
+_Static_assert(TCP_WSCALE <= WSCALE_MAX, "TCP_WSCALE too large");
 
 /* Sequence number comparisons, modulo 2^32. */
 #define SEQ_LT(a, b)  ((int32_t)((a) - (b)) < 0)
@@ -34,8 +41,10 @@
 /*
  * A connection (transmission control block). The send buffer holds the
  * bytes from sbuf_seq on: sent but unacknowledged, then not yet sent. The
- * receive buffer holds what arrived in order and was not read yet. Both
- * are rings.
+ * receive buffer holds what arrived in order and was not read yet (r_len
+ * bytes from r_start); data that came out of order already sits further
+ * on, where it belongs, and ooo[] says which ranges are there. Both are
+ * rings.
  *
  * Ownership: a tcb with a socket (so) lives until the socket is closed.
  * Without one it is either a child of a listener not accepted yet
@@ -80,6 +89,9 @@ typedef struct tcb
     int recovering;                 /* retransmitting from a hole up to `recover` */
     uint32_t recover;
     int dupacks;
+    uint8_t snd_scale;              /* the peer's window scale (0 if not negotiated) */
+    uint8_t rcv_scale;              /* ours, TCP_WSCALE if the peer agreed, else 0 */
+    int ws_ok;                      /* both sides sent the option */
 
     /* Receiving */
     uint32_t irs;
@@ -91,6 +103,10 @@ typedef struct tcb
     int rd_shut;
     int ack_now;                    /* an ACK is owed */
     int opened;                     /* reached ESTABLISHED (so reads end with EOF, writes with EPIPE) */
+    struct { uint32_t start, end; } ooo[TCP_OOO_MAX];  /* out-of-order ranges, by sequence number */
+    int ooo_count;
+    int ooo_fin;                    /* a FIN came out of order, at ooo_fin_seq */
+    uint32_t ooo_fin_seq;
 
     /* Timers (absolute ticks, 0 = off) */
     uint32_t rtx_at;                /* retransmission or zero window probe */
@@ -154,6 +170,13 @@ static uint32_t new_iss(void)
     x ^= x << 5;
     iss_seed = x;
     return x;
+}
+
+/* Wakes the processes waiting on wq, and poll(). */
+static void wake(wait_queue_t *wq)
+{
+    wait_queue_wake_all(wq);
+    poll_wake();
 }
 
 static int synchronized(int state)
@@ -256,6 +279,10 @@ static void init_connection(tcb_t *t)
     t->dupacks = 0;
     t->ack_now = 0;
     t->opened = 0;
+    t->snd_scale = t->rcv_scale = 0;
+    t->ws_ok = 0;
+    t->ooo_count = 0;
+    t->ooo_fin = 0;
     t->rtx_at = t->end_at = 0;
     t->rtx_count = 0;
     t->rto_ms = TCP_RTO_INITIAL_MS;
@@ -344,12 +371,15 @@ static uint16_t tcp_checksum(uint32_t src, uint32_t dst, const uint8_t *seg, uin
     return inet_csum_fold(inet_csum_add(inet_csum_add(0, pseudo, sizeof(pseudo)), seg, len));
 }
 
-/* Prepends the TCP header (with an MSS option if mss != 0) and sends. Consumes nb. */
+/*
+ * Prepends the TCP header and sends. Options: MSS if mss != 0, window
+ * scale if wscale >= 0 (both only on SYNs). Consumes nb.
+ */
 static int transmit(netbuf_t *nb, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport,
                     uint32_t seq, uint32_t ack, uint8_t flags, uint16_t window, uint16_t mss,
-                    uint8_t ttl)
+                    int wscale, uint8_t ttl)
 {
-    uint32_t hlen = TCP_HLEN + (mss ? 4 : 0);
+    uint32_t hlen = TCP_HLEN + (mss ? 4 : 0) + (wscale >= 0 ? 4 : 0);
     uint8_t *h = netbuf_push(nb, hlen);
 
     if (!h)
@@ -368,11 +398,22 @@ static int transmit(netbuf_t *nb, uint32_t src, uint16_t sport, uint32_t dst, ui
     put_be16(h + 16, 0);
     put_be16(h + 18, 0);                /* urgent pointer */
 
+    uint8_t *o = h + TCP_HLEN;
+
     if (mss)
     {
-        h[20] = OPT_MSS;
-        h[21] = 4;
-        put_be16(h + 22, mss);
+        o[0] = OPT_MSS;
+        o[1] = 4;
+        put_be16(o + 2, mss);
+        o += 4;
+    }
+
+    if (wscale >= 0)
+    {
+        o[0] = OPT_NOP;
+        o[1] = OPT_WSCALE;
+        o[2] = 3;
+        o[3] = (uint8_t)wscale;
     }
 
     put_be16(h + 16, tcp_checksum(src, dst, h, nb->len));
@@ -393,25 +434,28 @@ static void send_control(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dp
     if (flags & RST)
         stats.resets_sent++;
 
-    transmit(nb, src, sport, dst, dport, seq, ack, flags, 0, 0, 0);
+    transmit(nb, src, sport, dst, dport, seq, ack, flags, 0, 0, -1, 0);
 }
 
 /*
- * The window to advertise: free receive space, up to 64 KB. Receiver
- * silly window avoidance (RFC 1122 4.2.3.3): the right edge only moves
- * by at least min(half the buffer, one MSS).
+ * The window to advertise, in bytes: free receive space, up to what the
+ * 16-bit field holds after scaling. Receiver silly window avoidance
+ * (RFC 1122 4.2.3.3): the right edge only moves by at least min(half the
+ * buffer, one MSS).
  */
 static uint32_t rcv_window(const tcb_t *t)
 {
+    uint32_t max = 65535u << t->rcv_scale;
+
     if (!t->rbuf || t->rd_shut)
-        return t->rd_shut ? TCP_RCVBUF : 0;
+        return t->rd_shut ? MIN((uint32_t)TCP_RCVBUF, max) : 0;
 
     uint32_t space = TCP_RCVBUF - t->r_len;
     uint32_t offered = SEQ_GT(t->rcv_adv, t->rcv_nxt) ? t->rcv_adv - t->rcv_nxt : 0;
     uint32_t step = MIN((uint32_t)TCP_RCVBUF / 2, (uint32_t)t->mss);
 
-    if (space > 65535)
-        space = 65535;
+    if (space > max)
+        space = max;
 
     if (space > offered && space - offered < step)
         return offered;
@@ -437,25 +481,39 @@ static int send_segment(tcb_t *t, uint32_t seq, uint8_t flags, uint32_t off, uin
         memcpy(p + first, t->sbuf, len - first);
     }
 
+    /* The window in a SYN is never scaled (RFC 7323 2.2); later ones are, rounded down. */
     uint32_t window = rcv_window(t);
+    uint32_t field = (flags & SYN) ? MIN(window, 65535u) : window >> t->rcv_scale;
+    uint32_t advertised = (flags & SYN) ? field : field << t->rcv_scale;
 
     /* A bare SYN acknowledges nothing: rcv_nxt means nothing yet. */
     if (flags & ACK)
     {
-        if (SEQ_GT(t->rcv_nxt + window, t->rcv_adv))
-            t->rcv_adv = t->rcv_nxt + window;
+        if (SEQ_GT(t->rcv_nxt + advertised, t->rcv_adv))
+            t->rcv_adv = t->rcv_nxt + advertised;
 
         t->ack_now = 0;
     }
 
-    uint16_t mss = (flags & SYN) ? our_mss(t->remote_addr) : 0;
+    uint16_t mss = 0;
+    int wscale = -1;
+
+    /* Our SYN offers window scaling; our SYN+ACK only agrees if the peer offered it. */
+    if (flags & SYN)
+    {
+        mss = our_mss(t->remote_addr);
+
+        if (t->state == TCP_SYN_SENT || t->ws_ok)
+            wscale = TCP_WSCALE;
+    }
+
     uint8_t ttl = t->so ? t->so->ttl : 0;
 
     if (flags & RST)
         stats.resets_sent++;
 
     return transmit(nb, t->local_addr, t->local_port, t->remote_addr, t->remote_port,
-                    seq, t->rcv_nxt, flags, (uint16_t)window, mss, ttl);
+                    seq, t->rcv_nxt, flags, (uint16_t)field, mss, wscale, ttl);
 }
 
 static void arm_rtx(tcb_t *t)
@@ -575,6 +633,7 @@ static void wake_all(tcb_t *t)
     wait_queue_wake_all(&t->rwait);
     wait_queue_wake_all(&t->wwait);
     wait_queue_wake_all(&t->accept_wait);
+    poll_wake();
 }
 
 /* Takes a child out of its listener's books (it was refused, reset, or accepted). */
@@ -790,8 +849,9 @@ typedef struct
     uint16_t sport, dport;
     uint32_t seq, ack;
     uint8_t flags;
-    uint16_t window;
+    uint16_t window;                /* as sent: shift it by snd_scale unless SYN */
     uint16_t mss;                   /* option, 0 if absent */
+    int wscale;                     /* option, -1 if absent */
     const uint8_t *data;
     uint32_t len;                   /* payload bytes */
 } segment_t;
@@ -813,14 +873,30 @@ static void refuse(const segment_t *s)
         send_control(s->dst, s->dport, s->src, s->sport, 0, s->seq + seg_len(s), RST | ACK);
 }
 
-static void copy_in(tcb_t *t, const uint8_t *data, uint32_t n)
+/* Copies n bytes into the receive ring, pos bytes after r_start. */
+static void copy_to(tcb_t *t, uint32_t pos, const uint8_t *data, uint32_t n)
 {
-    uint32_t at = (t->r_start + t->r_len) % TCP_RCVBUF;
+    uint32_t at = (t->r_start + pos) % TCP_RCVBUF;
     uint32_t first = MIN(n, TCP_RCVBUF - at);
 
     memcpy(t->rbuf + at, data, first);
     memcpy(t->rbuf, data + first, n - first);
-    t->r_len += n;
+}
+
+/* Window scale option of a SYN: both sides offered it, or neither uses it (RFC 7323 2.2). */
+static void negotiate_wscale(tcb_t *t, const segment_t *s)
+{
+    if (s->wscale >= 0)
+    {
+        t->ws_ok = 1;
+        t->snd_scale = (uint8_t)(s->wscale > WSCALE_MAX ? WSCALE_MAX : s->wscale);
+        t->rcv_scale = TCP_WSCALE;
+    }
+    else
+    {
+        t->ws_ok = 0;
+        t->snd_scale = t->rcv_scale = 0;
+    }
 }
 
 /* A SYN for a listener: a child in SYN_RCVD answers it. */
@@ -853,6 +929,7 @@ static void passive_open(tcb_t *l, const segment_t *s)
     t->snd_wl1 = s->seq;
     t->snd_wl2 = t->iss;
     t->mss = MIN(s->mss ? s->mss : TCP_MSS_DEFAULT, our_mss(s->src));
+    negotiate_wscale(t, s);
     t->state = TCP_SYN_RCVD;
     t->listener = l;
     l->children++;
@@ -900,6 +977,7 @@ static void input_syn_sent(tcb_t *t, const segment_t *s)
 
     if (ack_ok)
     {
+        negotiate_wscale(t, s);
         if (t->rtt_timing && t->rtx_count == 0)
             update_rtt(t, ticks_to_ms(now() - t->rtt_start));
 
@@ -911,12 +989,19 @@ static void input_syn_sent(tcb_t *t, const segment_t *s)
         t->opened = 1;
         stats.established++;
         t->ack_now = 1;
+
+        if (t->so)
+            t->so->connected = 1;       /* a non-blocking connect learns it from poll */
+
         output(t);
         wake_all(t);
         return;
     }
 
-    /* Simultaneous open: answer with SYN+ACK. */
+    /* Simultaneous open: answer with SYN+ACK (agreeing to scaling only if the peer offered it). */
+    t->ws_ok = s->wscale >= 0;
+    t->snd_scale = t->ws_ok ? (uint8_t)(s->wscale > WSCALE_MAX ? WSCALE_MAX : s->wscale) : 0;
+    t->rcv_scale = t->ws_ok ? TCP_WSCALE : 0;
     t->state = TCP_SYN_RCVD;
     t->snd_nxt = t->iss;
     t->rtx_at = 0;
@@ -981,7 +1066,128 @@ static void new_ack(tcb_t *t, uint32_t ack)
     if (t->snd_una != t->snd_max)
         arm_rtx(t);
 
-    wait_queue_wake_all(&t->wwait);
+    wake(&t->wwait);
+}
+
+/* A FIN in sequence (directly, or once the data before an early one came). */
+static void receive_fin(tcb_t *t)
+{
+    t->fin_received = 1;
+    t->rcv_nxt++;
+    t->ooo_fin = 0;
+    wake(&t->rwait);
+
+    switch (t->state)
+    {
+        case TCP_ESTABLISHED:
+            t->state = TCP_CLOSE_WAIT;
+            break;
+
+        case TCP_FIN_WAIT1:
+            if (fin_acked(t))
+                enter_time_wait(t);
+            else
+                t->state = TCP_CLOSING;
+            break;
+
+        case TCP_FIN_WAIT2:
+            enter_time_wait(t);
+            break;
+    }
+}
+
+/*
+ * Data that starts past rcv_nxt: copied to its place in the receive ring
+ * (if it fits in the window) and its range remembered, so it need not be
+ * sent again once the hole before it is filled.
+ */
+static void keep_out_of_order(tcb_t *t, uint32_t seq, const uint8_t *data, uint32_t len, int fin)
+{
+    uint32_t off = seq - t->rcv_nxt;
+    uint32_t space = TCP_RCVBUF - t->r_len;
+
+    stats.out_of_order++;
+
+    if (off >= space)
+    {
+        stats.ooo_dropped++;
+        return;
+    }
+
+    if (len > space - off)
+    {
+        len = space - off;
+        fin = 0;
+    }
+
+    if (len)
+    {
+        /* Merge with every range it touches; the result replaces them. */
+        uint32_t start = seq, end = seq + len;
+        int n = 0;
+
+        for (int i = 0; i < t->ooo_count; i++)
+        {
+            if (SEQ_LT(end, t->ooo[i].start) || SEQ_GT(start, t->ooo[i].end))
+            {
+                t->ooo[n++] = t->ooo[i];
+                continue;
+            }
+
+            if (SEQ_LT(t->ooo[i].start, start))
+                start = t->ooo[i].start;
+
+            if (SEQ_GT(t->ooo[i].end, end))
+                end = t->ooo[i].end;
+        }
+
+        if (n >= TCP_OOO_MAX)
+        {
+            stats.ooo_dropped++;        /* too many separate holes: let it be sent again */
+            return;
+        }
+
+        copy_to(t, t->r_len + off, data, len);
+        t->ooo[n].start = start;
+        t->ooo[n].end = end;
+        t->ooo_count = n + 1;
+    }
+
+    if (fin)
+    {
+        t->ooo_fin = 1;
+        t->ooo_fin_seq = seq + len;
+    }
+}
+
+/* rcv_nxt moved: ranges kept from before that now follow on become readable. */
+static void absorb_out_of_order(tcb_t *t)
+{
+    int moved = 1;
+
+    while (moved)
+    {
+        moved = 0;
+
+        for (int i = 0; i < t->ooo_count; i++)
+        {
+            if (SEQ_GT(t->ooo[i].start, t->rcv_nxt))
+                continue;
+
+            if (SEQ_GT(t->ooo[i].end, t->rcv_nxt))
+            {
+                t->r_len += t->ooo[i].end - t->rcv_nxt;
+                t->rcv_nxt = t->ooo[i].end;
+            }
+
+            t->ooo[i] = t->ooo[--t->ooo_count];
+            moved = 1;
+            break;
+        }
+    }
+
+    if (t->ooo_fin && !t->fin_received && t->rcv_nxt == t->ooo_fin_seq)
+        receive_fin(t);
 }
 
 /* Synchronized states and SYN_RCVD (RFC 793 3.9, "Otherwise"). Returns 1 if t was freed. */
@@ -1039,9 +1245,12 @@ static int input_synchronized(tcb_t *t, const segment_t *s)
         t->state = TCP_ESTABLISHED;
         t->opened = 1;
         stats.established++;
-        t->snd_wnd = s->window;
+        t->snd_wnd = (uint32_t)s->window << t->snd_scale;
         t->snd_wl1 = s->seq;
         t->snd_wl2 = s->ack;
+
+        if (t->so)
+            t->so->connected = 1;       /* simultaneous open */
 
         if (t->listener)
         {
@@ -1056,7 +1265,7 @@ static int input_synchronized(tcb_t *t, const segment_t *s)
                 l->accept_head = t;
 
             l->accept_tail = t;
-            wait_queue_wake_all(&l->accept_wait);
+            wake(&l->accept_wait);
         }
 
         wake_all(t);
@@ -1069,7 +1278,8 @@ static int input_synchronized(tcb_t *t, const segment_t *s)
         return 0;
     }
 
-    int window_changed = s->window != t->snd_wnd;
+    uint32_t wnd = (uint32_t)s->window << t->snd_scale;
+    int window_changed = wnd != t->snd_wnd;
 
     if (SEQ_GT(s->ack, t->snd_una))
     {
@@ -1095,17 +1305,17 @@ static int input_synchronized(tcb_t *t, const segment_t *s)
     }
 
     /* The peer is alive and still says "window 0": keep probing as long as it takes. */
-    if (s->window == 0 && s->ack == t->snd_una)
+    if (wnd == 0 && s->ack == t->snd_una)
         t->rtx_count = 0;
 
     if (SEQ_LT(t->snd_wl1, s->seq) || (t->snd_wl1 == s->seq && SEQ_LEQ(t->snd_wl2, s->ack)))
     {
-        t->snd_wnd = s->window;
+        t->snd_wnd = wnd;
         t->snd_wl1 = s->seq;
         t->snd_wl2 = s->ack;
 
         if (window_changed)
-            wait_queue_wake_all(&t->wwait);
+            wake(&t->wwait);
     }
 
     switch (t->state)
@@ -1145,7 +1355,10 @@ static int input_synchronized(tcb_t *t, const segment_t *s)
 
         if (SEQ_GT(s->seq, t->rcv_nxt))
         {
-            stats.out_of_order++;       /* not kept: a duplicate ACK asks for the hole */
+            /* Kept for later; the duplicate ACK tells the sender where the hole is. */
+            if (!t->rd_shut)
+                keep_out_of_order(t, s->seq, s->data, s->len, (s->flags & FIN) != 0);
+
             t->ack_now = 1;
             output(t);
             return 0;
@@ -1164,9 +1377,11 @@ static int input_synchronized(tcb_t *t, const segment_t *s)
             else
             {
                 n = MIN(n, TCP_RCVBUF - t->r_len);
-                copy_in(t, s->data + skip, n);
+                copy_to(t, t->r_len, s->data + skip, n);
+                t->r_len += n;
                 t->rcv_nxt += n;
-                wait_queue_wake_all(&t->rwait);
+                absorb_out_of_order(t);
+                wake(&t->rwait);
             }
         }
 
@@ -1178,27 +1393,7 @@ static int input_synchronized(tcb_t *t, const segment_t *s)
     {
         if (!t->fin_received && s->seq + s->len == t->rcv_nxt)
         {
-            t->fin_received = 1;
-            t->rcv_nxt++;
-            wait_queue_wake_all(&t->rwait);
-
-            switch (t->state)
-            {
-                case TCP_ESTABLISHED:
-                    t->state = TCP_CLOSE_WAIT;
-                    break;
-
-                case TCP_FIN_WAIT1:
-                    if (fin_acked(t))
-                        enter_time_wait(t);
-                    else
-                        t->state = TCP_CLOSING;
-                    break;
-
-                case TCP_FIN_WAIT2:
-                    enter_time_wait(t);
-                    break;
-            }
+            receive_fin(t);
         }
         else if (t->state == TCP_TIME_WAIT)
         {
@@ -1251,6 +1446,7 @@ static void tcp_input(netdev_t *dev, netbuf_t *nb, const ipv4_meta_t *ip)
     s.flags = h[13];
     s.window = get_be16(h + 14);
     s.mss = 0;
+    s.wscale = -1;
     s.data = h + hlen;
     s.len = len - hlen;
 
@@ -1272,6 +1468,9 @@ static void tcp_input(netdev_t *dev, netbuf_t *nb, const ipv4_meta_t *ip)
 
         if (kind == OPT_MSS && h[i + 1] == 4)
             s.mss = get_be16(h + i + 2);
+
+        if (kind == OPT_WSCALE && h[i + 1] == 3 && (s.flags & SYN))
+            s.wscale = h[i + 2];
 
         i += h[i + 1];
     }
@@ -1438,7 +1637,7 @@ static int tcp_bind(socket_t *so, uint32_t addr, uint16_t port)
     return err;
 }
 
-static int tcp_connect(socket_t *so, uint32_t addr, uint16_t port)
+static int tcp_connect(socket_t *so, uint32_t addr, uint16_t port, int nonblock)
 {
     if (!addr || !port)
         return -EINVAL;
@@ -1454,6 +1653,9 @@ static int tcp_connect(socket_t *so, uint32_t addr, uint16_t port)
     switch (t->state)
     {
         case TCP_CLOSED:
+            /* A non-blocking attempt that failed: connect again reports why (once). */
+            if (so->error && !t->opened)
+                err = take_error(so);
             break;
 
         case TCP_SYN_SENT:
@@ -1522,6 +1724,12 @@ static int tcp_connect(socket_t *so, uint32_t addr, uint16_t port)
 
     err = 0;
 
+    if (nonblock)
+    {
+        kmutex_unlock(&tcp_lock);
+        return -EINPROGRESS;
+    }
+
     while (t->state == TCP_SYN_SENT || t->state == TCP_SYN_RCVD)
     {
         if (sleep_on(&t->wwait, 0) < 0)
@@ -1576,7 +1784,7 @@ static int tcp_listen(socket_t *so, int backlog)
     return err;
 }
 
-static int tcp_accept(socket_t *so, socket_t **out)
+static int tcp_accept(socket_t *so, socket_t **out, int nonblock)
 {
     kmutex_lock(&tcp_lock);
 
@@ -1586,6 +1794,9 @@ static int tcp_accept(socket_t *so, socket_t **out)
 
     if (deadline == 0 && so->rcv_timeout)
         deadline = 1;
+
+    if (nonblock && l->state == TCP_LISTEN && !l->accept_head)
+        err = -EAGAIN;
 
     while (!err && l->state == TCP_LISTEN && !l->accept_head)
         err = wait_until(&l->accept_wait, deadline);
@@ -1635,7 +1846,8 @@ static int tcp_shutdown(socket_t *so, int how)
         {
             t->rd_shut = 1;
             t->r_start = t->r_len = 0;  /* what was not read is thrown away */
-            wait_queue_wake_all(&t->rwait);
+            t->ooo_count = 0;
+            wake(&t->rwait);
         }
 
         if (how != SHUT_RD && !t->wr_shut)
@@ -1643,7 +1855,7 @@ static int tcp_shutdown(socket_t *so, int how)
             t->wr_shut = 1;
             queue_fin(t);
             output(t);
-            wait_queue_wake_all(&t->wwait);
+            wake(&t->wwait);
         }
     }
 
@@ -1796,6 +2008,49 @@ static uint32_t tcp_pending(socket_t *so)
     return t ? t->r_len : 0;
 }
 
+/*
+ * For poll(). A listener is readable when a connection waits to be
+ * accepted. A connection is readable with data, at end of stream, or with
+ * an error to report; writable when a write would not wait (room in the
+ * send buffer, or a write that fails at once). Like Linux, a socket that
+ * is not connected (never, or no more) reports POLLHUP, and a failed
+ * connect POLLOUT | POLLERR.
+ */
+static int tcp_poll(socket_t *so)
+{
+    kmutex_lock(&tcp_lock);
+
+    tcb_t *t = so->pcb;
+    int r = 0;
+
+    if (t && t->state == TCP_LISTEN)
+    {
+        if (t->accept_head)
+            r |= POLLIN;
+    }
+    else if (t)
+    {
+        int connecting = t->state == TCP_SYN_SENT || t->state == TCP_SYN_RCVD;
+        int sending = (t->state == TCP_ESTABLISHED || t->state == TCP_CLOSE_WAIT) &&
+                      !t->wr_shut && !t->fin_queued && !so->error;
+
+        if (t->r_len > 0 || t->fin_received || t->rd_shut || (t->state == TCP_CLOSED && t->opened))
+            r |= POLLIN;
+
+        if (so->error)
+            r |= POLLIN | POLLERR;
+
+        if (!connecting && (!sending || t->s_len < TCP_SNDBUF))
+            r |= POLLOUT;
+
+        if (t->state == TCP_CLOSED || (t->fin_received && t->fin_queued))
+            r |= POLLHUP;
+    }
+
+    kmutex_unlock(&tcp_lock);
+    return r;
+}
+
 /* The last descriptor is closed: the connection carries on (or ends) on its own. */
 static void tcp_close(socket_t *so)
 {
@@ -1883,6 +2138,7 @@ const sock_proto_t tcp_proto =
     .stream_send = tcp_stream_send,
     .stream_recv = tcp_stream_recv,
     .pending = tcp_pending,
+    .poll = tcp_poll,
 };
 
 /* ---- Information ---- */

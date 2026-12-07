@@ -6,9 +6,10 @@
 
 /*
  * TCP (RFC 793, with RFC 1122 / 5681 / 6298 corrections) for SOCK_STREAM
- * sockets. Kept simple: fixed buffers, window up to 64 KB (no scaling,
- * SACK or timestamps), segments that arrive out of order are dropped and
- * left to the sender to retransmit, no congestion control, no Nagle.
+ * sockets. Kept simple: fixed buffers, window scaling (RFC 7323) but no
+ * SACK or timestamps, no congestion control, no Nagle. Segments that
+ * arrive out of order are kept in the receive buffer (up to
+ * TCP_OOO_MAX separate ranges) until the hole before them is filled.
  *
  * One lock covers all of TCP. netd runs input and, every
  * NET_TIMER_TICKS, the timers (retransmission, zero window probes,
@@ -16,8 +17,10 @@
  */
 
 #define TCP_HLEN            20
-#define TCP_SNDBUF          (32 * 1024)
-#define TCP_RCVBUF          (32 * 1024)
+#define TCP_SNDBUF          (64 * 1024)
+#define TCP_RCVBUF          (128 * 1024)
+#define TCP_WSCALE          2           /* our window scale: 65535 << 2 covers TCP_RCVBUF */
+#define TCP_OOO_MAX         8           /* out-of-order ranges kept per connection */
 #define TCP_MSS_DEFAULT     536         /* when the peer sends no MSS option */
 #define TCP_MAX_CONN        64          /* connection blocks, listeners and TIME_WAIT included */
 #define TCP_BACKLOG_MAX     16
@@ -82,7 +85,8 @@ typedef struct
     uint32_t segments_sent;
     uint32_t retransmits;           /* on timeout */
     uint32_t fast_retransmits;      /* on three duplicate ACKs */
-    uint32_t out_of_order;          /* dropped: not the next byte expected */
+    uint32_t out_of_order;          /* arrived ahead of a hole (kept if there is room) */
+    uint32_t ooo_dropped;           /* out of order and no room to keep it */
     uint32_t bad;                   /* short, checksum */
     uint32_t backlog_drops;         /* SYN to a full listener */
     uint32_t debug_drops;           /* dropped on purpose ("net tcp drop") */

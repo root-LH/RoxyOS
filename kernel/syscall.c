@@ -22,6 +22,7 @@
 #include "include/net/byteorder.h"
 #include "include/net/socket.h"
 #include "include/net/dhcp.h"
+#include "include/poll.h"
 
 /* Largest transfer of one read/write call; callers loop for more. */
 #define IO_CHUNK 4096
@@ -494,6 +495,10 @@ static int32_t sys_exec(registers_t *r)
 
     result = elf_exec(r, path, &args);
 
+    /* The new image runs: descriptors marked close-on-exec go. */
+    if (result == 0)
+        fd_close_on_exec(proc);
+
 out:
     kfree(strings);
     kfree(vecs);
@@ -558,8 +563,141 @@ static int32_t sys_dup2(registers_t *r)
 
     fd_close(proc, newfd);
     proc->files[newfd] = file_dup(file);
+    proc->fd_flags[newfd] = 0;
 
     return newfd;
+}
+
+/* fcntl(fd, cmd, arg) */
+static int32_t sys_fcntl(registers_t *r)
+{
+    process_t *proc = process_current();
+    int fd = (int)r->ebx;
+    file_t *file = fd_get(proc, fd);
+    int arg = (int)r->edx;
+
+    if (!file)
+        return -EBADF;
+
+    switch ((int)r->ecx)
+    {
+        case F_DUPFD:
+        {
+            if (arg < 0 || arg >= PROCESS_MAX_FD)
+                return -EINVAL;
+
+            int nfd = fd_install_from(proc, file_dup(file), arg);
+
+            if (nfd < 0)
+                file_close(file);
+
+            return nfd;
+        }
+
+        case F_GETFD:
+            return proc->fd_flags[fd] & FD_CLOEXEC;
+
+        case F_SETFD:
+            proc->fd_flags[fd] = (uint8_t)(arg & FD_CLOEXEC);
+            return 0;
+
+        case F_GETFL:
+            return file->flags & (O_ACCMODE | O_APPEND | O_NONBLOCK);
+
+        case F_SETFL:
+        {
+            /* Shared by every descriptor of this open file, as in POSIX. */
+            uint32_t flags = irq_save();
+            file->flags = (file->flags & ~(O_APPEND | O_NONBLOCK)) | (arg & (O_APPEND | O_NONBLOCK));
+            irq_restore(flags);
+            return 0;
+        }
+
+        default:
+            return -EINVAL;
+    }
+}
+
+/*
+ * poll(fds, nfds, timeout_ms): waits until one of the descriptors is
+ * ready, timeout_ms passes (< 0: no limit, 0: just look), or the process
+ * is killed (-EINTR). Returns how many entries have revents set.
+ */
+static int32_t sys_poll(registers_t *r)
+{
+    process_t *proc = process_current();
+    uint32_t nfds = r->ecx;
+    int32_t timeout = (int32_t)r->edx;
+
+    if (nfds > POLL_MAX_FDS)
+        return -EINVAL;
+
+    struct pollfd *fds = kmalloc(nfds ? nfds * sizeof(struct pollfd) : 1);
+
+    if (!fds)
+        return -ENOMEM;
+
+    if (nfds && from_caller(fds, r->ebx, nfds * sizeof(struct pollfd)) != 0)
+    {
+        kfree(fds);
+        return -EFAULT;
+    }
+
+    uint32_t deadline = 0;
+
+    if (timeout > 0)
+    {
+        deadline = pit_get_ticks() + ms_to_ticks((uint32_t)timeout);
+
+        if (deadline == 0)
+            deadline = 1;
+    }
+
+    int32_t ready;
+
+    for (;;)
+    {
+        uint32_t seen = poll_generation();
+
+        ready = 0;
+
+        for (uint32_t i = 0; i < nfds; i++)
+        {
+            fds[i].revents = 0;
+
+            if (fds[i].fd < 0)
+                continue;
+
+            file_t *file = fd_get(proc, fds[i].fd);
+            int ev = file ? file_poll(file) : POLLNVAL;
+
+            /* Errors and hang-ups are reported whether asked for or not. */
+            fds[i].revents = (short)(ev & (fds[i].events | POLLERR | POLLHUP | POLLNVAL));
+
+            if (fds[i].revents)
+                ready++;
+        }
+
+        if (ready || timeout == 0)
+            break;
+
+        int err = poll_sleep(seen, deadline);
+
+        if (err == -EAGAIN)
+            break;                      /* timed out: 0 ready */
+
+        if (err < 0)
+        {
+            ready = err;
+            break;
+        }
+    }
+
+    if (ready >= 0 && nfds && to_caller(r->ebx, fds, nfds * sizeof(struct pollfd)) != 0)
+        ready = -EFAULT;
+
+    kfree(fds);
+    return ready;
 }
 
 /* pipe(int fds[2]): fds[0] is the read end, fds[1] the write end. */
@@ -898,10 +1036,11 @@ static int32_t sys_netconfig(registers_t *r)
 
 /* ---- Sockets: socketcall(op, args) ---- */
 
-/* Largest buffer one sendto/recvfrom moves (a UDP datagram is at most 1472 bytes anyway). */
+/* Largest buffer one sendto/recvfrom moves (a UDP datagram is at most 65507 bytes anyway). */
 #define SOCK_IO_MAX 65536
 
-static int socket_of(int fd, socket_t **out)
+/* The socket behind fd; *nonblock = whether its open file has O_NONBLOCK. */
+static int socket_of(int fd, socket_t **out, int *nonblock)
 {
     file_t *file = fd_get(process_current(), fd);
 
@@ -912,6 +1051,7 @@ static int socket_of(int fd, socket_t **out)
         return -ENOTSOCK;
 
     *out = file->socket;
+    *nonblock = (file->flags & O_NONBLOCK) != 0;
     return 0;
 }
 
@@ -955,11 +1095,13 @@ static int sockaddr_to_caller(uint32_t dst, uint32_t len_ptr, uint32_t addr, uin
     return to_caller(len_ptr, &len, sizeof(len)) != 0 ? -EFAULT : 0;
 }
 
+/* socket(domain, type | SOCK_NONBLOCK | SOCK_CLOEXEC, protocol) */
 static int32_t sock_new(uint32_t *a)
 {
     socket_t *so;
     file_t *file;
-    int err = sock_create((int)a[0], (int)a[1], (int)a[2], &so);
+    int type = (int)a[1] & ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
+    int err = sock_create((int)a[0], type, (int)a[2], &so);
 
     if (err)
         return err;
@@ -972,20 +1114,26 @@ static int32_t sock_new(uint32_t *a)
         return err;
     }
 
-    int fd = fd_install(process_current(), file);
+    if (a[1] & SOCK_NONBLOCK)
+        file->flags |= O_NONBLOCK;
+
+    process_t *proc = process_current();
+    int fd = fd_install(proc, file);
 
     if (fd < 0)
         file_close(file);
+    else if (a[1] & SOCK_CLOEXEC)
+        proc->fd_flags[fd] = FD_CLOEXEC;
 
     return fd;
 }
 
 /* accept(fd, &addr, &addrlen): a new descriptor for the next connection. */
-static int32_t sock_accept_call(socket_t *so, uint32_t *a)
+static int32_t sock_accept_call(socket_t *so, uint32_t *a, int nonblock)
 {
     socket_t *nso;
     file_t *file;
-    int err = sock_accept(so, &nso);
+    int err = sock_accept(so, &nso, nonblock);
 
     if (err)
         return err;
@@ -1017,9 +1165,10 @@ static int32_t sock_accept_call(socket_t *so, uint32_t *a)
     return fd;
 }
 
-static int32_t sock_send_call(socket_t *so, uint32_t *a)
+static int32_t sock_send_call(socket_t *so, uint32_t *a, int nonblock)
 {
     uint32_t len = a[2];
+    int flags = (int)a[3] | (nonblock ? MSG_DONTWAIT : 0);
     uint32_t addr;
     uint16_t port;
 
@@ -1044,13 +1193,13 @@ static int32_t sock_send_call(socket_t *so, uint32_t *a)
         return -ENOMEM;
 
     int32_t r = from_caller(buf, a[1], len) != 0 ? -EFAULT
-              : sock_sendto(so, buf, len, (int)a[3], a[4] ? &addr : 0, a[4] ? &port : 0);
+              : sock_sendto(so, buf, len, flags, a[4] ? &addr : 0, a[4] ? &port : 0);
 
     kfree(buf);
     return r;
 }
 
-static int32_t sock_recv_call(socket_t *so, uint32_t *a)
+static int32_t sock_recv_call(socket_t *so, uint32_t *a, int nonblock)
 {
     uint32_t len = a[2] < SOCK_IO_MAX ? a[2] : SOCK_IO_MAX;
     process_t *proc = process_current();
@@ -1066,7 +1215,7 @@ static int32_t sock_recv_call(socket_t *so, uint32_t *a)
 
     uint32_t addr;
     uint16_t port;
-    int32_t n = sock_recvfrom(so, buf, len, (int)a[3], &addr, &port);
+    int32_t n = sock_recvfrom(so, buf, len, (int)a[3] | (nonblock ? MSG_DONTWAIT : 0), &addr, &port);
 
     if (n > 0 && to_caller(a[1], buf, (uint32_t)n) != 0)
         n = -EFAULT;
@@ -1109,7 +1258,8 @@ static int32_t sys_socketcall(registers_t *r)
         return sock_new(a);
 
     socket_t *so;
-    int err = socket_of((int)a[0], &so);
+    int nonblock;
+    int err = socket_of((int)a[0], &so, &nonblock);
 
     if (err)
         return err;
@@ -1126,7 +1276,8 @@ static int32_t sys_socketcall(registers_t *r)
             if (err)
                 return err;
 
-            return op == SOCKOP_BIND ? sock_bind(so, addr, port) : sock_connect(so, addr, port);
+            return op == SOCKOP_BIND ? sock_bind(so, addr, port)
+                                     : sock_connect(so, addr, port, nonblock);
 
         case SOCKOP_GETSOCKNAME:
         case SOCKOP_GETPEERNAME:
@@ -1137,16 +1288,16 @@ static int32_t sys_socketcall(registers_t *r)
             return sock_listen(so, (int)a[1]);
 
         case SOCKOP_ACCEPT:
-            return sock_accept_call(so, a);
+            return sock_accept_call(so, a, nonblock);
 
         case SOCKOP_SHUTDOWN:
             return sock_shutdown(so, (int)a[1]);
 
         case SOCKOP_SENDTO:
-            return sock_send_call(so, a);
+            return sock_send_call(so, a, nonblock);
 
         case SOCKOP_RECVFROM:
-            return sock_recv_call(so, a);
+            return sock_recv_call(so, a, nonblock);
 
         case SOCKOP_SETSOCKOPT:
         {
@@ -1315,6 +1466,8 @@ static const syscall_fn syscall_table[SYSCALL_COUNT] =
     [SYS_NETCONFIG] = sys_netconfig,
     [SYS_SOCKETCALL] = sys_socketcall,
     [SYS_SOCKINFO]  = sys_sockinfo,
+    [SYS_POLL]      = sys_poll,
+    [SYS_FCNTL]     = sys_fcntl,
 };
 
 void syscall_handler(registers_t *r)

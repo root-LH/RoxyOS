@@ -25,6 +25,7 @@
 #include "include/acpi.h"
 #include "include/net/net.h"
 #include "include/e1000.h"
+#include "include/virtio_net.h"
 
 extern uint8_t stack_top;
 
@@ -72,7 +73,16 @@ void kernel_main(void)
 
     /* Network: loopback + the netd thread (needs the scheduler) */
     net_init();
-    e1000_init();
+
+    /* NICs in PCI order, so eth0 is the first card on the bus whatever its kind. */
+    for (int i = 0; i < pci_device_count(); i++)
+    {
+        const pci_device_t *pci = pci_get_device(i);
+
+        if (!e1000_attach(pci))
+            virtio_net_attach(pci);
+    }
+
     net_setup_interfaces();
 
     klog("[boot] init done, starting scheduler\n");

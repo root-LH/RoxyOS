@@ -78,8 +78,21 @@ typedef struct process
 
     /* Set by a kill request; the process exits before returning to user mode. */
     int killed;
-    /* Exit code for that exit: EXIT_KILLED, or EXIT_PIPE (broken pipe). */
+    /* Exit code for that exit: 128 + the signal (EXIT_KILLED, EXIT_PIPE, ...). */
     int kill_code;
+
+    /*
+     * Job control (process_send_signal). A stop signal takes effect at once
+     * if the process is in user mode; inside a system call it is kept in
+     * sig_stop, interruptible sleeps end early (process_interrupted) and the
+     * process stops on its way back to user mode, where a call that failed
+     * with -EINTR is restarted later. A stopped process is not scheduled
+     * until SIGCONT; its kernel state stays as it was (sleeping, ready).
+     */
+    int sig_stop;           /* stop signal not yet taken effect, 0 = none */
+    int stopped;            /* frozen by stop_sig */
+    int stop_sig;
+    int stop_reported;      /* waitpid(WUNTRACED) has returned this stop */
 
     /* File descriptors (see file.h); closed when the process exits. */
     struct file *files[PROCESS_MAX_FD];
@@ -121,32 +134,55 @@ int process_fork(registers_t *frame);
 
 /*
  * Waits for a child of the caller to exit (pid -1 = any child), reaps it
- * and stores its exit code in *status (if not 0). Returns the child's pid,
- * 0 if WNOHANG is set and no child has exited yet, -ECHILD if there is no
- * such child, or -EINTR if the caller is killed while waiting.
+ * and stores its exit code in *status (if not 0). With WUNTRACED a child
+ * that has stopped also counts (once per stop; *status = WSTOP_STATUS(sig),
+ * not reaped). Returns the child's pid, 0 if WNOHANG is set and nothing
+ * has happened yet, -ECHILD if there is no such child, or -EINTR if the
+ * caller is interrupted while waiting.
  */
 int process_waitpid(int pid, int *status, int options);
 
-/* process_waitpid() on one child. Returns its exit code, or -1. */
+/*
+ * process_waitpid() on one child: returns its exit code, or -1. A child
+ * stopped meanwhile (Ctrl+Z) is continued: the kernel shell has no jobs.
+ */
 int process_wait(process_t *child);
 
 /*
- * kill(): ends user process pid with EXIT_KILLED. A process inside a
- * system call finishes or abandons it first (interruptible sleeps are
- * woken). Returns 0, -ESRCH if there is no such process, or -EPERM for a
- * kernel thread.
+ * kill(pid, sig): sends sig to user process pid, to every user process of
+ * group -pid (pid < 0) or of the caller's group (pid 0). sig 0 only checks
+ * that the target exists. Each signal has its default action (abi.h):
+ * ending the process (a process inside a system call finishes or abandons
+ * it first: interruptible sleeps are woken), stopping it, continuing it
+ * (SIGCONT) or nothing. Safe from IRQs. Returns 0, -EINVAL for a bad
+ * signal, -ESRCH if there is no such process, or -EPERM for a kernel
+ * thread.
  */
+int process_send_signal(int pid, int sig);
+
+/* process_send_signal(pid, SIGKILL): the kernel shell's kill. */
 int process_signal_kill(uint32_t pid);
+
+/* An interruptible sleep of proc must end: it was killed or is to stop. */
+int process_interrupted(process_t *proc);
+
+/*
+ * End of a system call from user mode (syscall_handler): a process killed
+ * meanwhile exits, one with a stop pending stops. nr is the call number;
+ * a call that failed with -EINTR because of the stop runs again when the
+ * process continues.
+ */
+void process_syscall_exit(process_t *proc, registers_t *r, uint32_t nr);
 
 /*
  * The process group that owns the console (the job the shell is running),
- * 0 = none. process_interrupt_foreground() (Ctrl+C, safe from IRQs) kills
- * every user process in it and returns how many; with none, Ctrl+C is
- * delivered as a key.
+ * 0 = none. process_signal_foreground() (Ctrl+C / Ctrl+Z / Ctrl+\, safe
+ * from IRQs) sends sig to every user process in it and returns how many;
+ * with none, the key is delivered as a key.
  */
 void process_set_foreground(uint32_t pgid);
 uint32_t process_get_foreground(void);
-int process_interrupt_foreground(void);
+int process_signal_foreground(int sig);
 
 /*
  * setpgid(): moves pid (0 = the caller) into group pgid (0 = its own pid).

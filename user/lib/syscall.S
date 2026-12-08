@@ -61,7 +61,7 @@ SYSCALL_RAW(getpid, 10)
 SYSCALL(sbrk,       11)     /* increment */
 SYSCALL(lseek,      12)     /* fd, offset, whence */
 SYSCALL(stat,       13)     /* path, &st */
-SYSCALL(kill,       14)     /* pid */
+SYSCALL(kill,       14)     /* pid, sig */
 SYSCALL_RAW(yield,  15)
 SYSCALL_RAW(uptime_ms, 16)
 SYSCALL(mkdir,      17)     /* path */

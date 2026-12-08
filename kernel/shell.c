@@ -511,8 +511,8 @@ static void cmd_run(int argc, char **argv)
 
     if (code < 0)
         kprintf("run: cannot execute %s\n", argv[1]);
-    else if (code == EXIT_KILLED)
-        kprintf("[%s killed]\n", argv[1]);
+    else if (code > 128 && code < 128 + NSIG)
+        kprintf("[%s killed by signal %d]\n", argv[1], code - 128);
     else if (code != 0)
         kprintf("[%s exited with code %d]\n", argv[1], code);
 }
@@ -591,7 +591,8 @@ static void cmd_ps(int argc, char **argv)
         kprintf("%-4d  %-4u  %-4u  %-6s  %-7s  %s%s\n",
                 i, proc->pid, proc->parent ? proc->parent->pid : 0,
                 proc->type == PROCESS_USER ? "user" : "kernel",
-                process_state_name(proc->state),
+                proc->stopped && proc->state != PROCESS_EXITED
+                    ? "STOPPED" : process_state_name(proc->state),
                 proc->name,
                 proc == self ? " *" : "");
     }

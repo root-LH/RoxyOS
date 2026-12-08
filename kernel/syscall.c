@@ -529,7 +529,7 @@ static int32_t sys_sbrk(registers_t *r)
 
 static int32_t sys_kill(registers_t *r)
 {
-    return process_signal_kill(r->ebx);
+    return process_send_signal((int)r->ebx, (int)r->ecx);
 }
 
 static int32_t sys_dup(registers_t *r)
@@ -796,7 +796,8 @@ static int32_t sys_procinfo(registers_t *r)
         info.ppid = proc->parent ? proc->parent->pid : 0;
         info.pgid = proc->pgid;
         info.user = proc->type == PROCESS_USER;
-        copy_name(info.state, process_state_name(proc->state), sizeof(info.state));
+        copy_name(info.state, proc->stopped && proc->state != PROCESS_EXITED ? "STOPPED"
+                              : process_state_name(proc->state), sizeof(info.state));
         copy_name(info.name, proc->name, sizeof(info.name));
     }
 
@@ -1485,13 +1486,14 @@ void syscall_handler(registers_t *r)
         return;
     }
 
-    r->eax = (uint32_t)syscall_table[r->eax](r);
+    uint32_t nr = r->eax;
+
+    r->eax = (uint32_t)syscall_table[nr](r);
 
     /*
-     * A process killed while inside the kernel exits here, on its way back
-     * to user mode, once it no longer holds any kernel state.
+     * On the way back to user mode, holding no kernel state: a process
+     * killed meanwhile exits, one told to stop stops.
      */
-    if (is_user(proc) && (r->cs & 3) == 3 && proc->killed &&
-        proc->state != PROCESS_EXITED)
-        process_kill(proc, proc->kill_code ? proc->kill_code : EXIT_KILLED);
+    if (is_user(proc) && (r->cs & 3) == 3 && (proc->killed || proc->sig_stop))
+        process_syscall_exit(proc, r, nr);
 }

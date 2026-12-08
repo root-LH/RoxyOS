@@ -62,7 +62,7 @@ static void test_errno(void)
     check("open dir for writing -> EISDIR", open("/bin", O_WRONLY) == -1 && errno == EISDIR);
     check("lseek on console -> ESPIPE", lseek(1, 0, SEEK_SET) == -1 && errno == ESPIPE);
     check("create in /dev -> EROFS", open("/dev/x", O_WRONLY | O_CREAT) == -1 && errno == EROFS);
-    check("kill missing pid -> ESRCH", kill(12345) == -1 && errno == ESRCH);
+    check("kill missing pid -> ESRCH", kill(12345, SIGKILL) == -1 && errno == ESRCH);
     check("waitpid no child -> ECHILD", waitpid(-1, NULL, 0) == -1 && errno == ECHILD);
     check("exec missing -> ENOENT", exec("/bin/nothing", NULL) == -1 && errno == ENOENT);
     check("name too long -> ENAMETOOLONG",

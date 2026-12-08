@@ -18,7 +18,7 @@ static int sleep_on(wait_queue_t *wq, int interruptible, uint32_t ticks)
         return 0;
     }
 
-    if (interruptible && self->killed)
+    if (interruptible && process_interrupted(self))
     {
         irq_restore(flags);
         return -1;
@@ -43,11 +43,11 @@ static int sleep_on(wait_queue_t *wq, int interruptible, uint32_t ticks)
 
     process_block();
 
-    /* The waker (or process_signal_kill, or the timeout) took us off the queue. */
+    /* The waker (or a signal, or the timeout) took us off the queue. */
     self->wait_deadline = 0;
     irq_restore(flags);
 
-    if (interruptible && self->killed)
+    if (interruptible && process_interrupted(self))
         return -1;
 
     return self->wait_timed_out ? WAIT_TIMEOUT : 0;

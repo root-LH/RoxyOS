@@ -102,7 +102,7 @@ static void kill_below(int shell, int also_shell)
     }
 
     for (int i = count - 1; i >= (also_shell ? 0 : 1); i--)
-        kill(group[i]);
+        kill(group[i], SIGKILL);
 }
 
 /* Relays one connection to a shell. Runs in the session's own process. */

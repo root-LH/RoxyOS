@@ -25,7 +25,7 @@
 #define SYS_SBRK      11  /* sbrk(increment) -> old break                   */
 #define SYS_LSEEK     12  /* lseek(fd, offset, whence) -> new offset        */
 #define SYS_STAT      13  /* stat(path, &st)                                */
-#define SYS_KILL      14  /* kill(pid)                                      */
+#define SYS_KILL      14  /* kill(pid, sig): pid < 0 = group -pid, 0 = own group */
 #define SYS_YIELD     15  /* yield()                                        */
 #define SYS_TIME      16  /* time() -> milliseconds since boot              */
 #define SYS_MKDIR     17  /* mkdir(path)                                    */
@@ -178,7 +178,14 @@ struct pollfd
 #define SEEK_END 2
 
 /* waitpid() options */
-#define WNOHANG 1
+#define WNOHANG   1
+#define WUNTRACED 2     /* also report children stopped by a signal */
+
+/*
+ * waitpid() status: the plain exit code (128 + n for a process ended by
+ * signal n), or, with WUNTRACED, WSTOP_STATUS(sig) for a stopped child.
+ */
+#define WSTOP_STATUS(sig) (0x7F | ((sig) << 8))
 
 /* stat() / dirent types */
 #define S_IFREG 1   /* regular file */
@@ -210,6 +217,45 @@ struct dirent
     char d_name[NAME_MAX + 1];
 };
 
+/*
+ * Signals (Linux i386 numbers). There are no handlers yet: each signal has
+ * its default action. SIGCHLD, SIGURG and SIGWINCH are ignored, SIGSTOP,
+ * SIGTSTP, SIGTTIN and SIGTTOU stop the process until SIGCONT, and the rest
+ * end it with exit code 128 + the signal number.
+ */
+#define SIGHUP    1
+#define SIGINT    2     /* Ctrl+C */
+#define SIGQUIT   3     /* Ctrl+\ */
+#define SIGILL    4
+#define SIGTRAP   5
+#define SIGABRT   6
+#define SIGBUS    7
+#define SIGFPE    8
+#define SIGKILL   9
+#define SIGUSR1   10
+#define SIGSEGV   11
+#define SIGUSR2   12
+#define SIGPIPE   13
+#define SIGALRM   14
+#define SIGTERM   15
+#define SIGSTKFLT 16
+#define SIGCHLD   17
+#define SIGCONT   18
+#define SIGSTOP   19
+#define SIGTSTP   20    /* Ctrl+Z */
+#define SIGTTIN   21
+#define SIGTTOU   22
+#define SIGURG    23
+#define SIGXCPU   24
+#define SIGXFSZ   25
+#define SIGVTALRM 26
+#define SIGPROF   27
+#define SIGWINCH  28
+#define SIGIO     29
+#define SIGPWR    30
+#define SIGSYS    31
+#define NSIG      32    /* signals are 1 .. NSIG - 1 */
+
 /* Exit code of a process ended by kill() (128 + SIGKILL, as in shells) */
 #define EXIT_KILLED 137
 
@@ -237,7 +283,7 @@ struct procinfo
     unsigned int ppid;      /* 0 = no parent waiting for it */
     unsigned int pgid;      /* 0 for kernel threads */
     unsigned int user;      /* 1 = user process, 0 = kernel thread */
-    char state[8];          /* "RUNNING", "READY", "SLEEP", "WAIT", "ZOMBIE" */
+    char state[8];          /* "RUNNING", "READY", "SLEEP", "WAIT", "ZOMBIE", "STOPPED" */
     char name[16];
 };
 

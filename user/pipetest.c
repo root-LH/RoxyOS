@@ -170,7 +170,7 @@ static void kill_blocked_writer(void)
     }
 
     msleep(100);
-    kill(pid);
+    kill(pid, SIGKILL);
 
     int status;
     check("writer blocked on a full pipe killed",

@@ -67,13 +67,18 @@ pid_t getpid(void);
 /* Moves the heap break by increment bytes; returns the old break or (void *)-1. */
 void *sbrk(int increment);
 
-/* Ends process pid (exit code EXIT_KILLED). */
-int kill(pid_t pid);
+/*
+ * Sends signal sig (SIG*, abi.h / <signal.h>) to process pid, to every
+ * process of group -pid (pid < 0) or of the caller's group (pid 0). sig 0
+ * only checks that the target exists.
+ */
+int kill(pid_t pid, int sig);
 
 /*
- * Process groups. Ctrl+C kills every process in the console's foreground
- * group; with none (0) it arrives as a key (KEY_CTRL('C')) instead.
- * setpgid(0, 0) makes the caller lead a group of its own.
+ * Process groups. Ctrl+C (SIGINT), Ctrl+Z (SIGTSTP) and Ctrl+\ (SIGQUIT)
+ * go to every process in the console's foreground group; with none (0)
+ * they arrive as keys (KEY_CTRL('C'), ...) instead. setpgid(0, 0) makes
+ * the caller lead a group of its own.
  */
 int setpgid(pid_t pid, pid_t pgid);
 pid_t getpgid(pid_t pid);

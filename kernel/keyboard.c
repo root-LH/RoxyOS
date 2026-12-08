@@ -310,10 +310,17 @@ void keyboard_handler(void *ctx)
         else if (c > ' ')
             return;     /* nothing to send for Ctrl+digit etc. */
 
-        /* Ctrl+C stops the foreground program instead of being typed. */
-        if (c == KEY_CTRL('C') && process_interrupt_foreground())
+        /*
+         * Ctrl+C (SIGINT), Ctrl+Z (SIGTSTP) and Ctrl+\ (SIGQUIT) go to the
+         * foreground program instead of being typed.
+         */
+        int sig = c == KEY_CTRL('C') ? SIGINT :
+                  c == KEY_CTRL('Z') ? SIGTSTP :
+                  c == KEY_CTRL('\\') ? SIGQUIT : 0;
+
+        if (sig && process_signal_foreground(sig))
         {
-            printk("^C\n");
+            printk(sig == SIGINT ? "^C\n" : sig == SIGTSTP ? "^Z\n" : "^\\\n");
             return;
         }
     }

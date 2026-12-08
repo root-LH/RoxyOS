@@ -28,7 +28,8 @@ typedef struct wait_queue
  *     irq_restore(flags);
  *
  * Returns with interrupts still disabled. An interruptible sleep returns
- * -1 if the process was killed (see process_signal_kill), 0 otherwise.
+ * -1 if the process was killed or is to stop (process_send_signal), 0
+ * otherwise.
  * Before the scheduler starts there is no process to block; the CPU just
  * waits for the next interrupt and the caller re-checks its condition.
  */

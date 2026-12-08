@@ -70,7 +70,7 @@ process_t *scheduler_schedule(void)
         if (proc == current_proc || proc == idle_process)
             continue;
 
-        if (proc->state != PROCESS_READY)
+        if (proc->state != PROCESS_READY || proc->stopped)
             continue;
 
         current = next;
@@ -81,7 +81,7 @@ process_t *scheduler_schedule(void)
         return proc;
     }
 
-    if (current_proc && current_proc->state == PROCESS_RUNNING)
+    if (current_proc && current_proc->state == PROCESS_RUNNING && !current_proc->stopped)
         return current_proc;
 
     return idle_process;

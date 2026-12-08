@@ -252,6 +252,18 @@ int process_waitpid(int pid, int *status, int options)
 
             found = 1;
 
+            if ((options & WUNTRACED) && child->stopped && !child->stop_reported &&
+                child->state != PROCESS_EXITED)
+            {
+                child->stop_reported = 1;
+
+                if (status)
+                    *status = WSTOP_STATUS(child->stop_sig);
+
+                irq_restore(flags);
+                return (int)child->pid;
+            }
+
             if (child->state != PROCESS_EXITED)
                 continue;
 
@@ -276,7 +288,7 @@ int process_waitpid(int pid, int *status, int options)
             return found ? 0 : -ECHILD;
         }
 
-        /* process_kill() wakes us when one of our children exits. */
+        /* process_kill() and stop_now() wake us when one of our children exits or stops. */
         if (wait_queue_sleep(&self->child_wq, 1) < 0)
         {
             irq_restore(flags);
@@ -285,26 +297,19 @@ int process_waitpid(int pid, int *status, int options)
     }
 }
 
-int process_signal_kill(uint32_t pid)
+/* Ends proc with exit code `code` (128 + signal); see process_send_signal. */
+static void terminate(process_t *proc, int code)
 {
-    uint32_t flags = irq_save();
-    process_t *proc = process_find(pid);
-
-    if (!proc || proc->state == PROCESS_EXITED || proc->type != PROCESS_USER)
-    {
-        irq_restore(flags);
-        return !proc || proc->state == PROCESS_EXITED ? -ESRCH : -EPERM;
-    }
-
     proc->killed = 1;
 
     if (!proc->kill_code)
-        proc->kill_code = EXIT_KILLED;
+        proc->kill_code = code;
 
     /*
      * The latest trap frame says where the process is. For the caller of
      * kill() it is the int 0x80 frame (user mode); from an IRQ it is the
-     * interrupted context, which may be in the middle of a syscall.
+     * interrupted context, which may be in the middle of a syscall. A
+     * stopped process always stopped in user mode.
      */
     if ((proc->trapframe->cs & 3) == 3)
     {
@@ -312,7 +317,7 @@ int process_signal_kill(uint32_t pid)
          * Running or preempted in user mode: it holds no kernel state, so
          * it can go right away. (Ourselves: the trap path switches away.)
          */
-        process_kill(proc, EXIT_KILLED);
+        process_kill(proc, proc->kill_code);
     }
     else if (proc->state == PROCESS_WAITING && proc->wait_interruptible)
     {
@@ -322,13 +327,184 @@ int process_signal_kill(uint32_t pid)
         scheduler_request_resched();
     }
     /* Otherwise it exits when its current syscall returns (syscall_handler). */
+}
+
+/* Freezes proc where it is (in user mode) and tells its parent. */
+static void stop_now(process_t *proc, int sig)
+{
+    proc->sig_stop = 0;
+    proc->stopped = 1;
+    proc->stop_sig = sig;
+    proc->stop_reported = 0;
+
+    klog("[proc] pid %u stopped (signal %d)\n", proc->pid, sig);
+
+    if (proc->parent)
+        wait_queue_wake_all(&proc->parent->child_wq);
+
+    if (proc == current_process)
+        scheduler_request_resched();
+}
+
+static int is_stop_signal(int sig)
+{
+    return sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU;
+}
+
+/* The default action of sig on one live user process. Interrupts are off. */
+static void signal_process(process_t *proc, int sig)
+{
+    if (sig == 0)
+        return;
+
+    if (sig == SIGKILL)
+    {
+        terminate(proc, 128 + SIGKILL);
+        return;
+    }
+
+    if (sig == SIGCONT)
+    {
+        proc->sig_stop = 0;
+
+        if (proc->stopped)
+        {
+            proc->stopped = 0;
+            klog("[proc] pid %u continued\n", proc->pid);
+            scheduler_request_resched();
+        }
+        return;
+    }
+
+    if (is_stop_signal(sig))
+    {
+        if (proc->stopped || proc->killed)
+            return;
+
+        if ((proc->trapframe->cs & 3) == 3)
+        {
+            stop_now(proc, sig);
+            return;
+        }
+
+        /* Inside a syscall: it stops on the way out (process_syscall_exit). */
+        proc->sig_stop = sig;
+
+        if (proc->state == PROCESS_WAITING && proc->wait_interruptible)
+        {
+            wait_queue_cancel(proc);
+            proc->state = PROCESS_READY;
+            scheduler_request_resched();
+        }
+        return;
+    }
+
+    if (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH)
+        return;
+
+    terminate(proc, 128 + sig);
+}
+
+int process_send_signal(int pid, int sig)
+{
+    if (sig < 0 || sig >= NSIG)
+        return -EINVAL;
+
+    uint32_t flags = irq_save();
+
+    if (pid > 0)
+    {
+        process_t *proc = process_find((uint32_t)pid);
+        int err = 0;
+
+        if (!proc || proc->state == PROCESS_EXITED)
+            err = -ESRCH;
+        else if (proc->type != PROCESS_USER)
+            err = -EPERM;
+        else
+            signal_process(proc, sig);
+
+        irq_restore(flags);
+        return err;
+    }
+
+    uint32_t pgid = (uint32_t)-pid;
+
+    if (pid == 0)
+        pgid = current_process ? current_process->pgid : 0;
+
+    /* Collect first: ending a process changes the table. */
+    uint32_t members[MAX_PROCESS];
+    int count = 0;
+
+    for (int i = 0; pgid && i < MAX_PROCESS; i++)
+    {
+        process_t *proc = &process_table[i];
+
+        if (proc->state != PROCESS_UNUSED && proc->state != PROCESS_EXITED &&
+            proc->type == PROCESS_USER && proc->pgid == pgid)
+            members[count++] = proc->pid;
+    }
+
+    for (int i = 0; i < count; i++)
+    {
+        process_t *proc = process_find(members[i]);
+
+        if (proc && proc->state != PROCESS_EXITED)
+            signal_process(proc, sig);
+    }
 
     irq_restore(flags);
 
-    return 0;
+    return count ? 0 : -ESRCH;
 }
 
-/* The group the shell is waiting for; Ctrl+C goes to it. */
+int process_signal_kill(uint32_t pid)
+{
+    return process_send_signal((int)pid, SIGKILL);
+}
+
+int process_interrupted(process_t *proc)
+{
+    return proc->killed || proc->sig_stop;
+}
+
+void process_syscall_exit(process_t *proc, registers_t *r, uint32_t nr)
+{
+    if (proc->state == PROCESS_EXITED)
+        return;
+
+    /* A process killed while inside the kernel exits here, holding no kernel state. */
+    if (proc->killed)
+    {
+        process_kill(proc, proc->kill_code ? proc->kill_code : EXIT_KILLED);
+        return;
+    }
+
+    uint32_t flags = irq_save();
+
+    if (proc->sig_stop)
+    {
+        /*
+         * A call cut short by the stop runs again from the start when the
+         * process continues: back to the int 0x80 (2 bytes) with the call
+         * number in eax. The argument registers are unchanged.
+         */
+        if ((int32_t)r->eax == -EINTR)
+        {
+            r->eip -= 2;
+            r->eax = nr;
+        }
+
+        /* Still the frame of this call: a nested sleep may have left another. */
+        proc->trapframe = r;
+        stop_now(proc, proc->sig_stop);
+    }
+
+    irq_restore(flags);
+}
+
+/* The group the shell is waiting for; Ctrl+C, Ctrl+Z and Ctrl+\ go to it. */
 static uint32_t foreground_pgid = 0;
 
 void process_set_foreground(uint32_t pgid)
@@ -341,27 +517,25 @@ uint32_t process_get_foreground(void)
     return foreground_pgid;
 }
 
-int process_interrupt_foreground(void)
+int process_signal_foreground(int sig)
 {
     uint32_t flags = irq_save();
-    uint32_t victims[MAX_PROCESS];
     int count = 0;
 
     if (foreground_pgid)
     {
-        /* Collect first: process_signal_kill() changes the table. */
         for (int i = 0; i < MAX_PROCESS; i++)
         {
             process_t *proc = &process_table[i];
 
             if (proc->state != PROCESS_UNUSED && proc->state != PROCESS_EXITED &&
                 proc->type == PROCESS_USER && proc->pgid == foreground_pgid)
-                victims[count++] = proc->pid;
+                count++;
         }
-    }
 
-    for (int i = 0; i < count; i++)
-        process_signal_kill(victims[i]);
+        if (count)
+            process_send_signal(-(int)foreground_pgid, sig);
+    }
 
     irq_restore(flags);
 
@@ -483,14 +657,27 @@ void process_kill(process_t *proc, int code)
 
     proc->state = PROCESS_EXITED;
     proc->exit_code = code;
+    proc->stopped = 0;
+    proc->sig_stop = 0;
 
     klog("[proc] pid %u exited (code %d)\n", proc->pid, code);
 
-    /* Orphans have nobody to wait for them: reap them automatically. */
+    /*
+     * Orphans have nobody to wait for them: reap them automatically. A
+     * stopped orphan would never be continued (its shell is gone), so it
+     * is hung up (SIGHUP), as in Unix.
+     */
     for (int i = 0; i < MAX_PROCESS; i++)
     {
-        if (process_table[i].parent == proc)
-            process_table[i].parent = 0;
+        process_t *child = &process_table[i];
+
+        if (child->parent != proc)
+            continue;
+
+        child->parent = 0;
+
+        if (child->stopped && child->state != PROCESS_EXITED)
+            terminate(child, 128 + SIGHUP);
     }
 
     if (proc->parent)
@@ -502,12 +689,24 @@ void process_kill(process_t *proc, int code)
 
 int process_wait(process_t *child)
 {
-    int code;
-
-    if (!child || process_waitpid((int)child->pid, &code, 0) < 0)
+    if (!child)
         return -1;
 
-    return code;
+    int pid = (int)child->pid;
+    int code;
+
+    for (;;)
+    {
+        if (process_waitpid(pid, &code, WUNTRACED) < 0)
+            return -1;
+
+        int sig = code >> 8;
+
+        if ((code & 0xFF) != 0x7F || sig <= 0 || sig >= NSIG)
+            return code;
+
+        process_send_signal(pid, SIGCONT);
+    }
 }
 
 void process_exit(int code)

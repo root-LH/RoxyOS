@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <signal.h>
 
 /*
  * sh: the RoxyOS user shell.
@@ -31,8 +32,14 @@
  *   < f   > f   >> f   redirect stdin / stdout (truncate, append)
  *   2> f  2>> f  2>&1  redirect stderr
  *   a ; b   a && b   a || b   a &      sequence, and, or, background
+ *   *  ?  [abc] [a-z] [!a]                 file name patterns (unquoted);
+ *                      sorted matches, the word itself if nothing matches
  *
- * Builtins: cd pwd exit help history jobs wait export unset env
+ * Job control (interactive): Ctrl+Z stops the foreground job, Ctrl+C ends
+ * it; jobs lists them, fg [%n] continues one in the foreground, bg [%n] in
+ * the background.
+ *
+ * Builtins: cd pwd exit help history jobs fg bg wait export unset env
  * Everything else is a program; names without '/' are searched in $PATH
  * (set to /bin at startup if it is not in the environment).
  */
@@ -42,8 +49,10 @@
 #define MAX_TOKENS    64
 #define MAX_ARGS      MAX_TOKENS
 #define MAX_PIPE      8
-#define MAX_JOBS      8
+#define MAX_JOBS      16
 #define WORDS_SIZE    4096
+#define ARGS_POOL     1024      /* argv entries of one pipeline after globbing */
+#define GLOB_POOL     32768     /* bytes of file names from globbing */
 
 static int interactive = 0;
 static int last_status = 0;
@@ -418,6 +427,14 @@ static int word_puts(const char *s)
 #define VAR_MARK    '\002'
 #define VAR_END     '\003'
 
+/*
+ * Unquoted * ? [ are file name patterns; glob_pipeline() expands words
+ * holding them, after the variables.
+ */
+#define GLOB_STAR   '\004'
+#define GLOB_ONE    '\005'
+#define GLOB_SET    '\006'
+
 static int is_name_start(char c)
 {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
@@ -591,6 +608,11 @@ static int tokenize(const char *line)
                 p += r;
                 r = 0;
             }
+            else if (*p == '*' || *p == '?' || *p == '[')
+            {
+                r = word_putc(*p == '*' ? GLOB_STAR : *p == '?' ? GLOB_ONE : GLOB_SET);
+                p++;
+            }
             else
             {
                 r = word_putc(*p++);
@@ -614,7 +636,8 @@ static int tokenize(const char *line)
 
 typedef struct
 {
-    char *argv[MAX_ARGS + 1];
+    char **argv;            /* words, or the globbed list (glob_pipeline) */
+    char *words[MAX_ARGS + 1];
     int argc;
     char *in;               /* < file */
     char *out;              /* > file */
@@ -646,6 +669,9 @@ static int parse_pipeline(int *pos, pipeline_t *p)
 
     memset(p, 0, sizeof(*p));
     p->count = 1;
+
+    for (int c = 0; c < MAX_PIPE; c++)
+        p->cmds[c].argv = p->cmds[c].words;
 
     for (; i < token_count; i++)
     {
@@ -795,6 +821,329 @@ static void expand_pipeline(pipeline_t *p)
 }
 
 /* ------------------------------------------------------------------ */
+/* File name patterns                                                  */
+/* ------------------------------------------------------------------ */
+
+static int has_glob(const char *word)
+{
+    for (; word && *word; word++)
+    {
+        if (*word == GLOB_STAR || *word == GLOB_ONE || *word == GLOB_SET)
+            return 1;
+    }
+
+    return 0;
+}
+
+/* Turns the pattern markers of word back into the characters typed. */
+static void unglob(char *word)
+{
+    for (; word && *word; word++)
+    {
+        if (*word == GLOB_STAR)
+            *word = '*';
+        else if (*word == GLOB_ONE)
+            *word = '?';
+        else if (*word == GLOB_SET)
+            *word = '[';
+    }
+}
+
+/*
+ * Does name match pattern p (one path component)? * any run, ? any one
+ * character, [abc] [a-z] one of them, [!...] or [^...] none of them; a [
+ * without its ] is a plain [.
+ */
+static int glob_match(const char *p, const char *s)
+{
+    for (; *p; p++, s++)
+    {
+        if (*p == GLOB_STAR)
+        {
+            while (p[1] == GLOB_STAR)
+                p++;
+
+            if (!p[1])
+                return 1;
+
+            for (; *s; s++)
+            {
+                if (glob_match(p + 1, s))
+                    return 1;
+            }
+
+            return 0;
+        }
+
+        if (!*s)
+            return 0;
+
+        if (*p == GLOB_ONE)
+            continue;
+
+        if (*p == GLOB_SET)
+        {
+            const char *q = p + 1;
+            int negate = 0, hit = 0;
+
+            if (*q == '!' || *q == '^')
+                negate = 1, q++;
+
+            const char *first = q;
+
+            /* A ] right after [ or [! is part of the set. */
+            while (*q && (*q != ']' || q == first))
+            {
+                if (q[1] == '-' && q[2] && q[2] != ']')
+                {
+                    if (*s >= q[0] && *s <= q[2])
+                        hit = 1;
+                    q += 3;
+                }
+                else
+                {
+                    if (*s == *q)
+                        hit = 1;
+                    q++;
+                }
+            }
+
+            if (*q != ']')
+            {
+                if (*s != '[')
+                    return 0;
+                continue;
+            }
+
+            if (hit == negate)
+                return 0;
+
+            p = q;
+            continue;
+        }
+
+        if (*p != *s)
+            return 0;
+    }
+
+    return *s == '\0';
+}
+
+static char *glob_args[ARGS_POOL];
+static int glob_argc;
+static char glob_pool[GLOB_POOL];
+static int glob_pool_used;
+static int glob_overflow;
+
+static void glob_add(const char *path)
+{
+    int len = (int)strlen(path);
+
+    if (glob_argc >= ARGS_POOL - 1 || glob_pool_used + len + 1 > GLOB_POOL)
+    {
+        glob_overflow = 1;
+        return;
+    }
+
+    char *copy = glob_pool + glob_pool_used;
+
+    memcpy(copy, path, (size_t)len + 1);
+    glob_pool_used += len + 1;
+    glob_args[glob_argc++] = copy;
+}
+
+/*
+ * Matches the components of pat below path (path[0..len), as typed so
+ * far: "", "/", "src/") and adds what exists.
+ */
+static void glob_walk(char *path, int len, const char *pat)
+{
+    const char *slash = strchr(pat, '/');
+    int clen = slash ? (int)(slash - pat) : (int)strlen(pat);
+    char comp[LINE_MAX];
+
+    if (len + clen + 2 >= PATH_MAX)
+        return;
+
+    memcpy(comp, pat, (size_t)clen);
+    comp[clen] = '\0';
+
+    if (!has_glob(comp))
+    {
+        struct stat st;
+
+        memcpy(path + len, comp, (size_t)clen);
+        len += clen;
+
+        if (slash)
+        {
+            path[len++] = '/';
+            path[len] = '\0';
+            glob_walk(path, len, slash + 1);
+        }
+        else
+        {
+            path[len] = '\0';
+
+            if (stat(path, &st) == 0)
+                glob_add(path);
+        }
+        return;
+    }
+
+    path[len] = '\0';
+
+    DIR *dir = opendir(len ? path : ".");
+    struct dirent *e;
+
+    if (!dir)
+        return;
+
+    while ((e = readdir(dir)) != NULL)
+    {
+        /* Hidden names only for a pattern that starts with a dot. */
+        if (e->d_name[0] == '.' && comp[0] != '.')
+            continue;
+
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+
+        if (!glob_match(comp, e->d_name))
+            continue;
+
+        int nlen = (int)strlen(e->d_name);
+
+        if (len + nlen + 2 >= PATH_MAX)
+            continue;
+
+        memcpy(path + len, e->d_name, (size_t)nlen + 1);
+
+        if (!slash)
+            glob_add(path);
+        else if (e->d_type == S_IFDIR)
+        {
+            path[len + nlen] = '/';
+            path[len + nlen + 1] = '\0';
+            glob_walk(path, len + nlen + 1, slash + 1);
+        }
+    }
+
+    closedir(dir);
+    path[len] = '\0';
+}
+
+static int glob_cmp(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Adds the sorted matches of pattern; returns how many. */
+static int glob_word(const char *pattern)
+{
+    char path[PATH_MAX];
+    int first = glob_argc;
+
+    path[0] = '\0';
+
+    if (pattern[0] == '/')
+    {
+        strcpy(path, "/");
+        glob_walk(path, 1, pattern + 1);
+    }
+    else
+    {
+        glob_walk(path, 0, pattern);
+    }
+
+    qsort(glob_args + first, (size_t)(glob_argc - first), sizeof(char *), glob_cmp);
+
+    return glob_argc - first;
+}
+
+static int is_assignment(const char *word);
+
+/* A redirection target: the only match, the word itself, or -1 if ambiguous. */
+static int glob_target(char **target)
+{
+    if (!has_glob(*target))
+        return 0;
+
+    int first = glob_argc;
+    int n = glob_word(*target);
+
+    unglob(*target);
+
+    if (n == 1)
+        *target = glob_args[first];
+    else if (n > 1)
+    {
+        fprintf(stderr, "sh: %s: ambiguous redirect\n", *target);
+        return -1;
+    }
+
+    glob_argc = first;
+    return 0;
+}
+
+/*
+ * Expands the patterns of each command's words into glob_args (leading
+ * NAME=value words stay as typed). Returns 0, or -1 (message printed).
+ */
+static int glob_pipeline(pipeline_t *p)
+{
+    glob_argc = glob_pool_used = glob_overflow = 0;
+
+    for (int c = 0; c < p->count; c++)
+    {
+        command_t *cmd = &p->cmds[c];
+        int any = 0;
+
+        for (int a = 0; a < cmd->argc; a++)
+            any |= has_glob(cmd->argv[a]);
+
+        if (glob_target(&cmd->in) != 0 || glob_target(&cmd->out) != 0 ||
+            glob_target(&cmd->err) != 0)
+            return -1;
+
+        if (!any)
+            continue;
+
+        char **argv = glob_args + glob_argc;
+        int start = glob_argc;
+        int assigning = 1;
+
+        for (int a = 0; a < cmd->argc; a++)
+        {
+            char *word = cmd->argv[a];
+
+            assigning = assigning && is_assignment(word);
+
+            if (!assigning && has_glob(word) && glob_word(word) > 0)
+                continue;
+
+            unglob(word);
+
+            if (glob_argc >= ARGS_POOL - 1)
+                glob_overflow = 1;
+            else
+                glob_args[glob_argc++] = word;
+        }
+
+        if (glob_overflow)
+        {
+            fprintf(stderr, "sh: too many file names\n");
+            return -1;
+        }
+
+        glob_args[glob_argc++] = 0;
+        cmd->argv = argv;
+        cmd->argc = glob_argc - start - 1;
+    }
+
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Redirections                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -841,18 +1190,28 @@ static int apply_redirections(const command_t *cmd)
 /* Jobs                                                                */
 /* ------------------------------------------------------------------ */
 
+/*
+ * A job: the processes of one pipeline, in one process group. Background
+ * jobs (&) and, in an interactive shell, foreground jobs too: Ctrl+Z
+ * leaves a foreground job stopped here for fg / bg.
+ */
 typedef struct
 {
     int used;
     int pgid;
     int pids[MAX_PIPE];
+    int done[MAX_PIPE];     /* this process has exited */
     int count;
-    int remaining;
-    int status;     /* exit code of the last command */
+    int remaining;          /* processes not yet exited */
+    int status;             /* exit code of the last command */
+    int stopped;
+    int foreground;         /* the shell is waiting for it */
     char text[48];
 } job_t;
 
 static job_t jobs[MAX_JOBS];
+static int current_job = -1;    /* the job fg / bg use by default ('+') */
+static int interrupted;         /* the last foreground job ended by Ctrl+C or kill */
 
 static void describe(const pipeline_t *p, char *buf, int size)
 {
@@ -876,8 +1235,52 @@ static void describe(const pipeline_t *p, char *buf, int size)
     }
 }
 
-/* Records an exited background process. Returns 1 if pid belonged to a job. */
-static int job_exited(int pid, int status, int report)
+static int job_new(void)
+{
+    for (int j = 0; j < MAX_JOBS; j++)
+    {
+        if (!jobs[j].used)
+        {
+            memset(&jobs[j], 0, sizeof(jobs[j]));
+            jobs[j].used = 1;
+            return j;
+        }
+    }
+
+    return -1;
+}
+
+static void job_free(int j)
+{
+    jobs[j].used = 0;
+
+    if (current_job != j)
+        return;
+
+    /* The most recent job left becomes the current one. */
+    current_job = -1;
+
+    for (int k = MAX_JOBS - 1; k >= 0; k--)
+    {
+        if (jobs[k].used)
+        {
+            current_job = k;
+            break;
+        }
+    }
+}
+
+static void job_print(int j, const char *state)
+{
+    printf("[%d]%c  %-22s %s\n", j + 1, j == current_job ? '+' : ' ', state, jobs[j].text);
+}
+
+/*
+ * Records what waitpid() said about pid: it stopped, or it exited. A job
+ * not in the foreground is reported when it stops or ends. Returns 1 if
+ * pid belonged to a job.
+ */
+static int job_event(int pid, int status)
 {
     for (int j = 0; j < MAX_JOBS; j++)
     {
@@ -888,23 +1291,40 @@ static int job_exited(int pid, int status, int report)
 
         for (int k = 0; k < job->count; k++)
         {
-            if (job->pids[k] != pid)
+            if (job->pids[k] != pid || job->done[k])
                 continue;
+
+            if (WIFSTOPPED(status))
+            {
+                if (!job->stopped)
+                {
+                    job->stopped = 1;
+                    current_job = j;
+
+                    if (!job->foreground)
+                        job_print(j, "Stopped");
+                }
+                return 1;
+            }
+
+            job->done[k] = 1;
 
             if (k == job->count - 1)
                 job->status = status;
 
-            if (--job->remaining == 0)
+            if (--job->remaining == 0 && !job->foreground)
             {
-                if (report)
-                {
-                    if (job->status == 0)
-                        printf("[%d] Done          %s\n", j + 1, job->text);
-                    else
-                        printf("[%d] Exit %-8d %s\n", j + 1, job->status, job->text);
-                }
+                char state[24];
 
-                job->used = 0;
+                if (job->status == 0)
+                    strcpy(state, "Done");
+                else if (WTERMSIG_CODE(job->status))
+                    snprintf(state, sizeof(state), "%s", strsignal(WTERMSIG_CODE(job->status)));
+                else
+                    snprintf(state, sizeof(state), "Exit %d", job->status);
+
+                job_print(j, state);
+                job_free(j);
             }
 
             return 1;
@@ -914,13 +1334,90 @@ static int job_exited(int pid, int status, int report)
     return 0;
 }
 
-/* Collects background jobs that have finished (without blocking). */
+/* Collects background jobs that have stopped or finished (without blocking). */
 static void reap_jobs(void)
 {
     int pid, status;
 
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
-        job_exited(pid, status, 1);
+    while ((pid = waitpid(-1, &status, WNOHANG | WUNTRACED)) > 0)
+        job_event(pid, status);
+}
+
+/*
+ * Gives job j the console and waits until it exits or stops. Returns the
+ * exit code of its last command, or 128 + the stop signal.
+ */
+static int job_wait(int j)
+{
+    job_t *job = &jobs[j];
+    int stop_sig = 0;
+
+    job->foreground = 1;
+    tcsetpgrp(job->pgid);
+
+    while (job->remaining > 0 && !job->stopped)
+    {
+        int status;
+        int pid = waitpid(-1, &status, WUNTRACED);
+
+        if (pid < 0)
+            break;
+
+        if (WIFSTOPPED(status))
+            stop_sig = WSTOPSIG(status);
+
+        job_event(pid, status);
+    }
+
+    /* While the shell reads input, Ctrl+C and Ctrl+Z come to it as keys. */
+    tcsetpgrp(0);
+    job->foreground = 0;
+
+    if (job->stopped)
+    {
+        job_print(j, "Stopped");
+        return 128 + (stop_sig ? stop_sig : SIGTSTP);
+    }
+
+    int status = job->remaining > 0 ? 1 : job->status;
+    int sig = WTERMSIG_CODE(status);
+
+    interrupted = sig == SIGINT || sig == SIGQUIT || sig == SIGKILL;
+
+    /* Like other shells: say why, except for Ctrl+C and a broken pipe. */
+    if (sig && sig != SIGINT && sig != SIGPIPE)
+        printf("%s\n", strsignal(sig));
+
+    job_free(j);
+
+    return status;
+}
+
+/* A job number from "%n", "n", "%+" / "%%" or nothing (the current job); -1 if none. */
+static int job_find(int argc, char **argv, const char *who)
+{
+    int j = current_job;
+
+    if (argc > 1)
+    {
+        const char *spec = argv[1];
+
+        if (spec[0] == '%')
+            spec++;
+
+        if (strcmp(spec, "+") == 0 || strcmp(spec, "%") == 0 || spec[0] == '\0')
+            j = current_job;
+        else
+            j = atoi(spec) - 1;
+    }
+
+    if (j < 0 || j >= MAX_JOBS || !jobs[j].used)
+    {
+        fprintf(stderr, "%s: %s: no such job\n", who, argc > 1 ? argv[1] : "current");
+        return -1;
+    }
+
+    return j;
 }
 
 /* ------------------------------------------------------------------ */
@@ -959,6 +1456,20 @@ static int builtin_pwd(int argc, char **argv)
 
 static int builtin_exit(int argc, char **argv)
 {
+    static int warned;
+    int stopped = 0;
+
+    for (int j = 0; j < MAX_JOBS; j++)
+        stopped |= jobs[j].used && jobs[j].stopped;
+
+    /* Stopped jobs would be hung up (SIGHUP) when the shell is gone: warn once. */
+    if (stopped && !warned)
+    {
+        warned = 1;
+        fprintf(stderr, "There are stopped jobs.\n");
+        return 1;
+    }
+
     fflush(stdout);
     exit(argc > 1 ? atoi(argv[1]) : last_status);
 }
@@ -976,29 +1487,98 @@ static int builtin_history(int argc, char **argv)
 
 static int builtin_jobs(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    int pgids = argc > 1 && strcmp(argv[1], "-l") == 0;
 
     reap_jobs();
 
     for (int j = 0; j < MAX_JOBS; j++)
     {
-        if (jobs[j].used)
-            printf("[%d] Running       %s (pgid %d)\n", j + 1, jobs[j].text, jobs[j].pgid);
+        if (!jobs[j].used)
+            continue;
+
+        if (pgids)
+            printf("[%d]%c %5d  %-8s %s\n", j + 1, j == current_job ? '+' : ' ',
+                   jobs[j].pgid, jobs[j].stopped ? "Stopped" : "Running", jobs[j].text);
+        else
+            job_print(j, jobs[j].stopped ? "Stopped" : "Running");
     }
 
     return 0;
 }
 
+/* fg [%n]: continues a job in the foreground and waits for it. */
+static int builtin_fg(int argc, char **argv)
+{
+    if (!interactive)
+    {
+        fprintf(stderr, "fg: no job control\n");
+        return 1;
+    }
+
+    int j = job_find(argc, argv, "fg");
+
+    if (j < 0)
+        return 1;
+
+    current_job = j;
+    printf("%s\n", jobs[j].text);
+    fflush(stdout);
+
+    if (jobs[j].stopped)
+    {
+        jobs[j].stopped = 0;
+        kill(-jobs[j].pgid, SIGCONT);
+    }
+
+    return job_wait(j);
+}
+
+/* bg [%n]: continues a stopped job in the background. */
+static int builtin_bg(int argc, char **argv)
+{
+    int j = job_find(argc, argv, "bg");
+
+    if (j < 0)
+        return 1;
+
+    if (!jobs[j].stopped)
+    {
+        fprintf(stderr, "bg: job %d already in background\n", j + 1);
+        return 0;
+    }
+
+    current_job = j;
+    jobs[j].stopped = 0;
+    kill(-jobs[j].pgid, SIGCONT);
+    printf("[%d]+ %s &\n", j + 1, jobs[j].text);
+
+    return 0;
+}
+
+/* wait: until every running background job has ended (stopped ones are skipped). */
 static int builtin_wait(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
 
-    int pid, status;
+    for (;;)
+    {
+        int running = 0;
 
-    while ((pid = waitpid(-1, &status, 0)) > 0)
-        job_exited(pid, status, 1);
+        for (int j = 0; j < MAX_JOBS; j++)
+            running |= jobs[j].used && !jobs[j].stopped;
+
+        if (!running)
+            break;
+
+        int status;
+        int pid = waitpid(-1, &status, WUNTRACED);
+
+        if (pid < 0)
+            break;
+
+        job_event(pid, status);
+    }
 
     return 0;
 }
@@ -1104,18 +1684,20 @@ static int builtin_help(int argc, char **argv)
     (void)argc;
     (void)argv;
 
-    printf("RoxyOS shell. Builtins: cd [dir]  pwd  exit [code]  history  jobs  wait  help\n"
+    printf("RoxyOS shell. Builtins: cd [dir]  pwd  exit [code]  history  help\n"
+           "  jobs [-l]  fg [%%n]  bg [%%n]  wait   (Ctrl+Z stops the foreground job)\n"
            "  export NAME=value  unset NAME  env\n"
            "Programs (ls /bin): ls cat echo cp mv rm mkdir rmdir touch stat hexdump\n"
-           "  wc grep head more cmp edit ps kill free df uptime date lspci clear\n"
+           "  wc grep head tail more cmp edit ps kill free df uptime date lspci clear\n"
            "  sleep reboot shutdown sh ...\n"
            "Develop: edit x.c; tcc x.c -o x; make x; tcc x.c 2>&1 | more\n"
            "         cd /usr/src; make check   (rebuild libc and tcc itself)\n"
            "Syntax: 'quoted' \"quoted $?\" \\c   a | b   < in  > out  >> out  2> err  2>&1\n"
-           "        a ; b   a && b   a || b   a &   $? (last exit code)\n"
+           "        a ; b   a && b   a || b   a &   $? (last exit code)   * ? [a-z] (file names)\n"
            "        $NAME ${NAME}  NAME=value  NAME=value cmd   (commands from $PATH)\n"
            "Keys:   Left/Right Home/End Del, Up/Down history, Tab completes, Ctrl+A/E/U/L,\n"
-           "        Ctrl+C cancels the line or stops the running job, Ctrl+D exits\n");
+           "        Ctrl+C cancels the line or ends the running job, Ctrl+Z stops it,\n"
+           "        Ctrl+D exits\n");
 
     return 0;
 }
@@ -1133,6 +1715,8 @@ static const builtin_t builtins[] =
     { "exit",    builtin_exit    },
     { "history", builtin_history },
     { "jobs",    builtin_jobs    },
+    { "fg",      builtin_fg      },
+    { "bg",      builtin_bg      },
     { "wait",    builtin_wait    },
     { "help",    builtin_help    },
     { "export",  builtin_export  },
@@ -1322,7 +1906,7 @@ static int insert_escaped(line_t *l, const char *name, int from, char quote)
     {
         char c = name[i];
 
-        if (quote == 0 && (is_space(c) || is_special(c) || strchr("'\"\\$#*?", c)))
+        if (quote == 0 && (is_space(c) || is_special(c) || strchr("'\"\\$#*?[", c)))
             buf[n++] = '\\';
         else if (quote == '"' && strchr("\"\\$", c))
             buf[n++] = '\\';
@@ -1668,6 +2252,26 @@ static void child_run(command_t *cmd, int in_fd, int out_fd, int close_fd)
         exit(status);
     }
 
+    /* kill %n: the job's process group (/bin/kill takes -pgid). */
+    if (strcmp(argv[0], "kill") == 0)
+    {
+        static char groups[MAX_ARGS][16];
+
+        for (int i = 1; i < argc && i < MAX_ARGS; i++)
+        {
+            if (argv[i][0] != '%')
+                continue;
+
+            int j = job_find(2, (char *[]){ "kill", argv[i], 0 }, "kill");
+
+            if (j < 0)
+                _exit(1);
+
+            snprintf(groups[i], sizeof(groups[i]), "-%d", jobs[j].pgid);
+            argv[i] = groups[i];
+        }
+    }
+
     argv[argc] = 0;
     execvp(argv[0], argv);
 
@@ -1769,31 +2373,33 @@ static int run_pipeline(pipeline_t *p, int background)
     if (started == 0)
         return 1;
 
+    int j = background || interactive ? job_new() : -1;
+
+    if (j >= 0)
+    {
+        job_t *job = &jobs[j];
+
+        job->pgid = pgid ? pgid : pids[0];
+        job->count = job->remaining = started;
+        memcpy(job->pids, pids, sizeof(int) * (size_t)started);
+        describe(p, job->text, sizeof(job->text));
+
+        if (!background)
+            return job_wait(j);
+
+        current_job = j;
+        printf("[%d] %d\n", j + 1, job->pgid);
+        return 0;
+    }
+
     if (background)
     {
-        for (int j = 0; j < MAX_JOBS; j++)
-        {
-            job_t *job = &jobs[j];
-
-            if (job->used)
-                continue;
-
-            job->used = 1;
-            job->pgid = pgid ? pgid : pids[0];
-            job->count = job->remaining = started;
-            job->status = 0;
-            memcpy(job->pids, pids, sizeof(int) * (size_t)started);
-            describe(p, job->text, sizeof(job->text));
-
-            printf("[%d] %d\n", j + 1, job->pgid);
-            return 0;
-        }
-
         /* No job slot: the processes still run and are reaped as strays. */
         printf("[?] %d\n", pids[0]);
         return 0;
     }
 
+    /* Not interactive, or no job slot: wait here (a stop is continued). */
     if (interactive)
         tcsetpgrp(pgid);
 
@@ -1803,14 +2409,16 @@ static int run_pipeline(pipeline_t *p, int background)
     {
         int code = 0;
 
-        if (waitpid(pids[i], &code, 0) < 0)
-            code = 1;
+        while (waitpid(pids[i], &code, interactive ? WUNTRACED : 0) > 0 && WIFSTOPPED(code))
+        {
+            fprintf(stderr, "sh: no free job slot to stop it in\n");
+            kill(pids[i], SIGCONT);
+        }
 
         if (i == started - 1)
             status = code;
     }
 
-    /* While the shell reads input, Ctrl+C comes to it as a key. */
     if (interactive)
         tcsetpgrp(0);
 
@@ -1851,10 +2459,15 @@ static int run_line(const char *line)
         if (run)
         {
             expand_pipeline(&p);
-            last_status = run_pipeline(&p, sep == T_AMP);
+            interrupted = 0;
 
-            /* Ctrl+C (or kill) stopped a foreground job: drop the rest of the line. */
-            if (last_status == EXIT_KILLED && sep != T_AMP && p.count > 0)
+            if (glob_pipeline(&p) != 0)
+                last_status = 1;
+            else
+                last_status = run_pipeline(&p, sep == T_AMP);
+
+            /* Ctrl+C (or kill) ended a foreground job: drop the rest of the line. */
+            if (interrupted && sep != T_AMP)
                 break;
         }
 

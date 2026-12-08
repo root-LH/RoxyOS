@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 /*
  * sh: the RoxyOS user shell.
@@ -165,11 +167,14 @@ static void set_line(line_t *l, const char *text)
     redraw(l);
 }
 
+static void complete(line_t *l);
+
 /*
  * Reads one line with editing: Left/Right/Home/End, Backspace/Delete,
  * Up/Down history, Ctrl+A/E (start/end), Ctrl+U (erase line), Ctrl+L
- * (clear screen), Ctrl+C (cancel line), Ctrl+D (end of input on an empty
- * line). Returns 0 with the line in out, or -1 at end of input.
+ * (clear screen), Tab (completion), Ctrl+C (cancel line), Ctrl+D (end of
+ * input on an empty line). Returns 0 with the line in out, or -1 at end of
+ * input.
  */
 static int read_line(char *out)
 {
@@ -294,8 +299,8 @@ static int read_line(char *out)
                 return 0;
 
             case '\t':
-                c = ' ';
-                /* fall through */
+                complete(&l);
+                continue;
 
             default:
                 if (c < ' ' || c >= 0x7F || l.len >= LINE_MAX - 1)
@@ -1109,7 +1114,7 @@ static int builtin_help(int argc, char **argv)
            "Syntax: 'quoted' \"quoted $?\" \\c   a | b   < in  > out  >> out  2> err  2>&1\n"
            "        a ; b   a && b   a || b   a &   $? (last exit code)\n"
            "        $NAME ${NAME}  NAME=value  NAME=value cmd   (commands from $PATH)\n"
-           "Keys:   Left/Right Home/End Del, Up/Down history, Ctrl+A/E/U/L,\n"
+           "Keys:   Left/Right Home/End Del, Up/Down history, Tab completes, Ctrl+A/E/U/L,\n"
            "        Ctrl+C cancels the line or stops the running job, Ctrl+D exits\n");
 
     return 0;
@@ -1144,6 +1149,449 @@ static const builtin_t *find_builtin(const char *name)
     }
 
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tab completion                                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Tab completes the word before the cursor:
+ *   - the first word of a command (no '/'): builtins and programs in $PATH
+ *   - $NAME: environment variables
+ *   - anything else: files, relative to the directory part of the word
+ * One match is inserted whole (then ' ', or '/' for a directory); several
+ * are completed as far as they agree, and when that adds nothing they are
+ * listed under the line. Inserted text is escaped for the quoting in
+ * effect at the cursor.
+ */
+
+#define COMP_MAX       512
+#define COMP_POOL      16384
+#define SCREEN_COLS    80
+
+typedef struct
+{
+    const char *name;
+    int dir;
+} cand_t;
+
+static cand_t cands[COMP_MAX];
+static int cand_count;
+static int cand_truncated;
+static char cand_pool[COMP_POOL];
+static int cand_pool_used;
+
+static void cand_add(const char *name, int len, int dir)
+{
+    if (cand_count == COMP_MAX || cand_pool_used + len + 1 > COMP_POOL)
+    {
+        cand_truncated = 1;
+        return;
+    }
+
+    char *copy = cand_pool + cand_pool_used;
+
+    memcpy(copy, name, (size_t)len);
+    copy[len] = '\0';
+    cand_pool_used += len + 1;
+
+    cands[cand_count].name = copy;
+    cands[cand_count].dir = dir;
+    cand_count++;
+}
+
+static int cand_cmp(const void *a, const void *b)
+{
+    return strcmp(((const cand_t *)a)->name, ((const cand_t *)b)->name);
+}
+
+/* Sorts the candidates and drops repeats (a builtin also in $PATH, ...). */
+static void cand_sort(void)
+{
+    int out = 0;
+
+    qsort(cands, (size_t)cand_count, sizeof(cands[0]), cand_cmp);
+
+    for (int i = 0; i < cand_count; i++)
+    {
+        if (out > 0 && strcmp(cands[out - 1].name, cands[i].name) == 0)
+            continue;
+
+        cands[out++] = cands[i];
+    }
+
+    cand_count = out;
+}
+
+/* Entries of dir starting with prefix; dot files only if prefix asks. */
+static void collect_dir(const char *dir, const char *prefix, int files_only)
+{
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    int plen = (int)strlen(prefix);
+
+    if (!d)
+        return;
+
+    while ((e = readdir(d)) != NULL)
+    {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+
+        if (e->d_name[0] == '.' && prefix[0] != '.')
+            continue;
+
+        if (strncmp(e->d_name, prefix, (size_t)plen) != 0)
+            continue;
+
+        if (files_only && e->d_type != S_IFREG)
+            continue;
+
+        cand_add(e->d_name, (int)strlen(e->d_name), e->d_type == S_IFDIR);
+    }
+
+    closedir(d);
+}
+
+static void collect_commands(const char *prefix)
+{
+    int plen = (int)strlen(prefix);
+
+    for (unsigned i = 0; i < sizeof(builtins) / sizeof(builtins[0]); i++)
+    {
+        if (strncmp(builtins[i].name, prefix, (size_t)plen) == 0)
+            cand_add(builtins[i].name, (int)strlen(builtins[i].name), 0);
+    }
+
+    const char *path = getenv("PATH");
+    char dir[PATH_MAX];
+
+    while (path && *path)
+    {
+        const char *end = strchr(path, ':');
+        int len = end ? (int)(end - path) : (int)strlen(path);
+
+        if (len > 0 && len < (int)sizeof(dir))
+        {
+            memcpy(dir, path, (size_t)len);
+            dir[len] = '\0';
+            collect_dir(dir, prefix, 1);
+        }
+
+        path = end ? end + 1 : NULL;
+    }
+}
+
+static void collect_variables(const char *prefix)
+{
+    int plen = (int)strlen(prefix);
+
+    for (char **e = environ; e && *e; e++)
+    {
+        const char *eq = strchr(*e, '=');
+        int len = eq ? (int)(eq - *e) : (int)strlen(*e);
+
+        if (len >= plen && strncmp(*e, prefix, (size_t)plen) == 0)
+            cand_add(*e, len, 0);
+    }
+}
+
+/* Inserts text at the cursor; returns 0 if the line is too full. */
+static int line_insert(line_t *l, const char *text, int len)
+{
+    if (l->len + len > LINE_MAX - 1)
+        return 0;
+
+    memmove(l->buf + l->cursor + len, l->buf + l->cursor,
+            (size_t)(l->len - l->cursor + 1));
+    memcpy(l->buf + l->cursor, text, (size_t)len);
+    l->cursor += len;
+    l->len += len;
+
+    return 1;
+}
+
+/* Inserts name[from..] escaped for the quote the cursor is in (0: none). */
+static int insert_escaped(line_t *l, const char *name, int from, char quote)
+{
+    char buf[LINE_MAX * 2];
+    int n = 0;
+
+    for (int i = from; name[i] && n < (int)sizeof(buf) - 2; i++)
+    {
+        char c = name[i];
+
+        if (quote == 0 && (is_space(c) || is_special(c) || strchr("'\"\\$#*?", c)))
+            buf[n++] = '\\';
+        else if (quote == '"' && strchr("\"\\$", c))
+            buf[n++] = '\\';
+
+        buf[n++] = c;
+    }
+
+    return line_insert(l, buf, n);
+}
+
+/* Lists the candidates in columns under the line, then redraws the prompt. */
+static void list_candidates(line_t *l)
+{
+    int width = 0;
+
+    for (int i = 0; i < cand_count; i++)
+    {
+        int w = (int)strlen(cands[i].name) + cands[i].dir;
+
+        if (w > width)
+            width = w;
+    }
+
+    width += 2;
+
+    int cols = SCREEN_COLS / width;
+
+    if (cols < 1)
+        cols = 1;
+
+    int rows = (cand_count + cols - 1) / cols;
+    int cursor = l->cursor;
+
+    l->cursor = l->len;
+    redraw(l);
+    oputc('\n');
+
+    for (int r = 0; r < rows; r++)
+    {
+        for (int c = 0; c < cols; c++)
+        {
+            int i = c * rows + r;
+
+            if (i >= cand_count)
+                break;
+
+            int w = (int)strlen(cands[i].name) + cands[i].dir;
+
+            oputs(cands[i].name);
+
+            if (cands[i].dir)
+                oputc('/');
+
+            /* Pad to the column, except after the last one on the row. */
+            if (c + 1 < cols && (c + 1) * rows + r < cand_count)
+            {
+                for (; w < width; w++)
+                    oputc(' ');
+            }
+        }
+
+        oputc('\n');
+    }
+
+    if (cand_truncated)
+        oputs("(more not shown)\n");
+
+    oflush();
+    print_prompt();
+    oputs("\0337");
+    l->shown = 0;
+    l->cursor = cursor;
+    redraw(l);
+}
+
+static void complete(line_t *l)
+{
+    /*
+     * Walk the line up to the cursor with the tokenizer's quoting rules to
+     * find where the current word starts, whether it is a command name and
+     * what it says with quotes and backslashes removed.
+     */
+    char word[LINE_MAX];
+    int wlen = 0;
+    char quote = 0;
+    int command = 1;        /* the next word is a command name */
+    int redirect = 0;       /* the next word follows < or > */
+    int in_word = 0;
+    int word_command = 1;   /* the current word is a command name */
+    int assignment = 0;     /* the current word looks like NAME=value */
+
+    for (int i = 0; i < l->cursor; i++)
+    {
+        char c = l->buf[i];
+
+        if (quote)
+        {
+            if (c == quote)
+                quote = 0;
+            else if (quote == '"' && c == '\\' && i + 1 < l->cursor)
+                word[wlen++] = l->buf[++i];
+            else
+                word[wlen++] = c;
+
+            continue;
+        }
+
+        if (is_space(c) || is_special(c))
+        {
+            if (in_word)
+            {
+                /* "NAME=value cmd": the command still comes next. */
+                if (word_command && !assignment)
+                    command = 0;
+
+                in_word = 0;
+            }
+
+            if (c == '>' || c == '<')
+                redirect = 1;
+            else if (c == '&' && i > 0 && l->buf[i - 1] == '>')
+                ;   /* 2>&1 */
+            else if (is_special(c))
+            {
+                command = 1;
+                redirect = 0;
+            }
+
+            continue;
+        }
+
+        if (!in_word)
+        {
+            in_word = 1;
+            wlen = 0;
+            word_command = command && !redirect;
+            assignment = 0;
+            redirect = 0;
+        }
+
+        if (c == '\\' && i + 1 < l->cursor)
+            word[wlen++] = l->buf[++i];
+        else if (c == '\'' || c == '"')
+            quote = c;
+        else
+        {
+            if (c == '=' && wlen > 0 && is_name_start(word[0]))
+            {
+                int ok = 1;
+
+                for (int k = 1; k < wlen; k++)
+                    ok &= is_name_char(word[k]);
+
+                assignment = ok;
+            }
+
+            word[wlen++] = c;
+        }
+    }
+
+    if (!in_word)
+    {
+        wlen = 0;
+        word_command = command && !redirect;
+    }
+
+    word[wlen] = '\0';
+
+    cand_count = cand_pool_used = cand_truncated = 0;
+
+    const char *prefix = word;
+    int variable = 0;
+
+    if (word[0] == '$' && quote != '\'')
+    {
+        int ok = 1;
+
+        for (int k = 1; k < wlen; k++)
+            ok &= is_name_char(word[k]);
+
+        if (!ok)
+            return;
+
+        variable = 1;
+        prefix = word + 1;
+        collect_variables(prefix);
+    }
+    else if (word_command && !strchr(word, '/'))
+        collect_commands(word);
+    else
+    {
+        char *slash = strrchr(word, '/');
+        char dir[LINE_MAX];
+
+        if (slash)
+        {
+            int dlen = (int)(slash - word);
+
+            memcpy(dir, word, (size_t)dlen);
+            dir[dlen] = '\0';
+
+            if (dlen == 0)
+                strcpy(dir, "/");
+
+            prefix = slash + 1;
+        }
+        else
+            strcpy(dir, ".");
+
+        collect_dir(dir, prefix, 0);
+    }
+
+    if (cand_count == 0)
+        return;
+
+    cand_sort();
+
+    int plen = (int)strlen(prefix);
+
+    if (cand_count == 1)
+    {
+        if (!insert_escaped(l, cands[0].name, plen, variable ? 0 : quote))
+            return;
+
+        if (cands[0].dir)
+            line_insert(l, "/", 1);
+        else
+        {
+            if (quote && !variable)
+                line_insert(l, &quote, 1);
+
+            /* Don't double a space that is already there. */
+            if (l->cursor == l->len || l->buf[l->cursor] != ' ')
+                line_insert(l, " ", 1);
+            else
+                l->cursor++;
+        }
+
+        redraw(l);
+        return;
+    }
+
+    /* Longest prefix all candidates share. */
+    int common = (int)strlen(cands[0].name);
+
+    for (int i = 1; i < cand_count; i++)
+    {
+        int k = 0;
+
+        while (k < common && cands[i].name[k] == cands[0].name[k])
+            k++;
+
+        common = k;
+    }
+
+    if (common > plen)
+    {
+        char part[NAME_MAX + 1];
+
+        memcpy(part, cands[0].name, (size_t)common);
+        part[common] = '\0';
+
+        if (insert_escaped(l, part, plen, variable ? 0 : quote))
+            redraw(l);
+
+        return;
+    }
+
+    list_candidates(l);
 }
 
 /* A builtin run by the shell itself: redirections are undone afterwards. */

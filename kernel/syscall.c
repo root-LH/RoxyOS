@@ -23,6 +23,8 @@
 #include "include/net/socket.h"
 #include "include/net/dhcp.h"
 #include "include/poll.h"
+#include "include/mman.h"
+#include "include/vga.h"
 
 /* Largest transfer of one read/write call; callers loop for more. */
 #define IO_CHUNK 4096
@@ -107,10 +109,10 @@ static uint32_t chunk_size(uint32_t left)
     return left < IO_CHUNK ? left : IO_CHUNK;
 }
 
-static int32_t sys_write(registers_t *r)
+/* write(fd, ubuf, len) and each buffer of writev. */
+static int32_t do_write(int fd, uint32_t ubuf, uint32_t len)
 {
-    file_t *file = fd_get(process_current(), (int)r->ebx);
-    uint32_t len = r->edx;
+    file_t *file = fd_get(process_current(), fd);
     uint32_t done = 0;
     int32_t error = 0;
 
@@ -132,7 +134,7 @@ static int32_t sys_write(registers_t *r)
     while (done < len)
     {
         uint32_t chunk = chunk_size(len - done);
-        int32_t n = from_caller(buf, r->ecx + done, chunk);
+        int32_t n = from_caller(buf, ubuf + done, chunk);
 
         if (n == 0)
             n = file_write(file, buf, chunk);
@@ -155,11 +157,11 @@ static int32_t sys_write(registers_t *r)
     return done > 0 ? (int32_t)done : error;
 }
 
-static int32_t sys_read(registers_t *r)
+/* read(fd, ubuf, len) and each buffer of readv. */
+static int32_t do_read(int fd, uint32_t ubuf, uint32_t len)
 {
     process_t *proc = process_current();
-    file_t *file = fd_get(proc, (int)r->ebx);
-    uint32_t len = r->edx;
+    file_t *file = fd_get(proc, fd);
     uint32_t done = 0;
     int32_t error = 0;
 
@@ -179,7 +181,7 @@ static int32_t sys_read(registers_t *r)
     while (done < len)
     {
         uint32_t chunk = chunk_size(len - done);
-        uint32_t dst = r->ecx + done;
+        uint32_t dst = ubuf + done;
 
         /* Fail before consuming any input if the result could not be stored. */
         if (is_user(proc) &&
@@ -209,6 +211,143 @@ static int32_t sys_read(registers_t *r)
     kfree(buf);
 
     return done > 0 ? (int32_t)done : error;
+}
+
+static int32_t sys_write(registers_t *r)
+{
+    return do_write((int)r->ebx, r->ecx, r->edx);
+}
+
+static int32_t sys_read(registers_t *r)
+{
+    return do_read((int)r->ebx, r->ecx, r->edx);
+}
+
+/*
+ * readv/writev(fd, iov, iovcnt): the buffers in order, as one call would
+ * do them. Stops at the first short transfer; an error after some bytes
+ * moved returns the count.
+ */
+static int32_t vector_io(registers_t *r, int writing)
+{
+    uint32_t count = r->edx;
+    int32_t total = 0;
+
+    if (count > IOV_MAX)
+        return -EINVAL;
+
+    for (uint32_t i = 0; i < count; i++)
+    {
+        struct iovec iov;
+
+        if (from_caller(&iov, r->ecx + i * sizeof(iov), sizeof(iov)) != 0)
+            return total ? total : -EFAULT;
+
+        if (iov.iov_len == 0)
+            continue;
+
+        if (iov.iov_len > 0x7FFFFFFFu - (uint32_t)total)
+            return total ? total : -EINVAL;
+
+        int32_t n = writing ? do_write((int)r->ebx, (uint32_t)iov.iov_base, iov.iov_len)
+                            : do_read((int)r->ebx, (uint32_t)iov.iov_base, iov.iov_len);
+
+        if (n < 0)
+            return total ? total : n;
+
+        total += n;
+
+        if ((uint32_t)n < iov.iov_len)
+            break;
+    }
+
+    return total;
+}
+
+static int32_t sys_readv(registers_t *r)
+{
+    return vector_io(r, 0);
+}
+
+static int32_t sys_writev(registers_t *r)
+{
+    return vector_io(r, 1);
+}
+
+/* ioctl(fd, request, arg): only the console's size so far (TIOCGWINSZ); termios is ROADMAP 9B/L4. */
+static int32_t sys_ioctl(registers_t *r)
+{
+    file_t *file = fd_get(process_current(), (int)r->ebx);
+
+    if (!file)
+        return -EBADF;
+
+    int tty = file->type == FILE_INODE && devfs_is_tty(file->inode);
+
+    if (tty && r->ecx == TIOCGWINSZ)
+    {
+        struct winsize ws = { VGA_HEIGHT, VGA_WIDTH, 0, 0 };
+
+        return to_caller(r->edx, &ws, sizeof(ws));
+    }
+
+    if (tty)
+        klog("[ioctl] pid %u: tty request 0x%x not supported\n", process_current()->pid, r->ecx);
+
+    return -ENOTTY;
+}
+
+/* mmap2(addr, len, prot, flags, fd, pgoff): arguments in ebx, ecx, edx, esi, edi, ebp. */
+static int32_t sys_mmap2(registers_t *r)
+{
+    process_t *proc = process_current();
+
+    if (!is_user(proc))
+        return -EPERM;
+
+    return process_mmap(proc, r->ebx, r->ecx, r->edx, r->esi, (int)r->edi, r->ebp);
+}
+
+static int32_t sys_munmap(registers_t *r)
+{
+    process_t *proc = process_current();
+
+    if (!is_user(proc))
+        return -EPERM;
+
+    return process_munmap(proc, r->ebx, r->ecx);
+}
+
+/* set_thread_area(&user_desc): entry_number is written back when it was -1. */
+static int32_t sys_set_thread_area(registers_t *r)
+{
+    process_t *proc = process_current();
+    struct user_desc desc;
+
+    if (!is_user(proc))
+        return -EPERM;
+
+    if (from_caller(&desc, r->ebx, sizeof(desc)) != 0)
+        return -EFAULT;
+
+    unsigned int asked = desc.entry_number;
+    int err = process_set_thread_area(proc, r, &desc);
+
+    if (err == 0 && asked != desc.entry_number &&
+        to_caller(r->ebx, &desc.entry_number, sizeof(desc.entry_number)) != 0)
+        return -EFAULT;
+
+    return err;
+}
+
+/* set_tid_address(&tid) -> the caller's thread id, which is its pid (no threads yet). */
+static int32_t sys_set_tid_address(registers_t *r)
+{
+    process_t *proc = process_current();
+
+    proc->clear_child_tid = r->ebx;
+
+    return (int32_t)proc->pid;
 }
 
 static int32_t sys_getchar(registers_t *r)
@@ -1494,17 +1633,25 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_DUP]         = sys_dup,
     [SYS_PIPE]        = sys_pipe,
     [SYS_BRK]         = sys_brk,
+    [SYS_IOCTL]       = sys_ioctl,
     [SYS_FCNTL]       = sys_fcntl,
     [SYS_SETPGID]     = sys_setpgid,
     [SYS_DUP2]        = sys_dup2,
+    [SYS_MUNMAP]      = sys_munmap,
     [SYS_SOCKETCALL]  = sys_socketcall,
     [SYS_STAT]        = sys_stat,
     [SYS_FSTAT]       = sys_fstat,
     [SYS_GETPGID]     = sys_getpgid,
+    [SYS_READV]       = sys_readv,
+    [SYS_WRITEV]      = sys_writev,
     [SYS_SCHED_YIELD] = sys_yield,
     [SYS_POLL]        = sys_poll,
     [SYS_GETCWD]      = sys_getcwd,
+    [SYS_MMAP2]       = sys_mmap2,
     [SYS_GETDENTS64]  = sys_getdents64,
+    [SYS_SET_THREAD_AREA] = sys_set_thread_area,
+    [SYS_EXIT_GROUP]  = sys_exit,
+    [SYS_SET_TID_ADDRESS] = sys_set_tid_address,
 };
 
 /* RoxyOS-only calls, from SYS_ROXY_BASE. */

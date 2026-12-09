@@ -36,8 +36,15 @@
 #define USER_STACK_TOP     USER_SPACE_END
 #define USER_STACK_BOTTOM  (USER_STACK_TOP - USER_STACK_MAX)
 
-/* The heap (sbrk) starts after the ELF image and stops a guard page below the stack. */
-#define USER_HEAP_LIMIT    (USER_STACK_BOTTOM - 4096)
+/*
+ * mmap() area: anonymous mappings are placed top down from a guard page
+ * below the stack to USER_MMAP_BASE (Linux i386 uses the same base).
+ */
+#define USER_MMAP_BASE     0x40000000
+#define USER_MMAP_END      (USER_STACK_BOTTOM - 4096)
+
+/* The heap (brk) starts after the ELF image and stops where the mmap area begins. */
+#define USER_HEAP_LIMIT    USER_MMAP_BASE
 
 #define PAGE_ALIGN_UP(x)   (((uint32_t)(x) + 4095) & ~4095u)
 
@@ -80,6 +87,19 @@ int vmm_get_physaddr(uint32_t *pd, uint32_t virt, uint32_t *phys);
 
 /* Returns the PTE for virt (0 if no page table / not present). */
 uint32_t vmm_get_pte(uint32_t *pd, uint32_t virt);
+
+/*
+ * Highest start address of len (page-aligned) unmapped bytes inside
+ * [lo, hi) of pd, or 0 if there is no such gap. Page tables that are
+ * not there are skipped whole, so a mostly empty area is quick.
+ */
+uint32_t vmm_find_free(uint32_t *pd, uint32_t lo, uint32_t hi, uint32_t len);
+
+/*
+ * Unmaps every page of [start, start + len) (page-aligned) in pd and
+ * frees the frames. Unmapped pages are skipped.
+ */
+void vmm_unmap_range(uint32_t *pd, uint32_t start, uint32_t len);
 
 /* Loads pd into CR3 if it is not already active. */
 void vmm_switch(uint32_t *pd);

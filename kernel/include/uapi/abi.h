@@ -212,6 +212,65 @@ struct linux_dirent64
 #define DIRENT64_NAME_OFFSET 19
 
 /*
+ * mmap2(): anonymous private memory only (file mappings and MAP_SHARED
+ * fail with ENODEV / EINVAL). Pages are zero-filled and always readable
+ * and writable: protections are not enforced (there is no mprotect yet,
+ * which libc takes as "no protection support"). Mappings go between
+ * 0x40000000 and the stack, top down; the brk heap stays below.
+ */
+#define PROT_NONE     0x0
+#define PROT_READ     0x1
+#define PROT_WRITE    0x2
+#define PROT_EXEC     0x4
+
+#define MAP_SHARED    0x01
+#define MAP_PRIVATE   0x02
+#define MAP_FIXED     0x10
+#define MAP_ANONYMOUS 0x20
+#define MAP_ANON      MAP_ANONYMOUS
+#define MAP_FAILED    ((void *)-1)
+
+/* readv()/writev(): one buffer. At most IOV_MAX of them per call. */
+struct iovec
+{
+    void *iov_base;
+    unsigned int iov_len;
+};
+
+#define IOV_MAX 1024
+
+/* ioctl(): the console's size (tty only; anything else is -ENOTTY). */
+#define TIOCGWINSZ 0x5413
+
+struct winsize
+{
+    unsigned short ws_row;
+    unsigned short ws_col;
+    unsigned short ws_xpixel;
+    unsigned short ws_ypixel;
+};
+
+/*
+ * set_thread_area(): a data segment for thread-local storage. entry_number
+ * -1 picks a free one of 6, 7, 8 and stores it back; the program then
+ * loads %gs with entry_number * 8 + 3.
+ */
+struct user_desc
+{
+    unsigned int entry_number;
+    unsigned int base_addr;
+    unsigned int limit;
+    unsigned int flags;     /* USER_DESC_* */
+};
+
+#define USER_DESC_SEG_32BIT       0x01
+#define USER_DESC_CONTENTS        0x06  /* 0 data, 1 expand-down data, 2 code */
+#define USER_DESC_READ_EXEC_ONLY  0x08
+#define USER_DESC_LIMIT_IN_PAGES  0x10
+#define USER_DESC_SEG_NOT_PRESENT 0x20
+#define USER_DESC_USEABLE         0x40
+
+/*
  * Start of a program (Linux i386): esp points at argc, then argv[0..argc-1],
  * NULL, envp[...], NULL, then the auxiliary vector: (type, value) pairs of
  * 32-bit words ending with AT_NULL.

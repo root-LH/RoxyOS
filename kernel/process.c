@@ -215,6 +215,7 @@ int process_fork(registers_t *frame)
 
     fd_copy(child, parent);
     fpu_copy(child, parent);
+    memcpy(child->tls, parent->tls, sizeof(child->tls));
 
     /* The child resumes from the same int 0x80, with fork() returning 0. */
     *child->trapframe = *frame;
@@ -642,6 +643,114 @@ uint32_t process_brk(process_t *proc, uint32_t addr)
     return proc->brk;
 }
 
+/* Selector of TLS entry i as user code loads it. */
+#define TLS_SELECTOR(i) ((((i) + GDT_TLS_FIRST) << 3) | 3)
+
+/* Linux's "empty" user_desc: clears the entry. */
+static int user_desc_empty(const struct user_desc *d)
+{
+    return d->base_addr == 0 && d->limit == 0 &&
+           (d->flags == 0 ||
+            d->flags == (USER_DESC_READ_EXEC_ONLY | USER_DESC_SEG_NOT_PRESENT));
+}
+
+static uint64_t user_desc_encode(const struct user_desc *d)
+{
+    uint32_t base = d->base_addr, limit = d->limit;
+    uint32_t contents = (d->flags & USER_DESC_CONTENTS) >> 1;
+
+    /* Present, DPL 3, code/data; type: data, writable unless read-only, expand-down. */
+    uint32_t access = 0x60 | 0x10 | 0x01;
+
+    if (!(d->flags & USER_DESC_SEG_NOT_PRESENT))
+        access |= 0x80;
+
+    if (!(d->flags & USER_DESC_READ_EXEC_ONLY))
+        access |= 0x02;
+
+    if (contents == 1)
+        access |= 0x04;
+
+    uint32_t gran = ((d->flags & USER_DESC_LIMIT_IN_PAGES) ? 0x80 : 0) |
+                    ((d->flags & USER_DESC_SEG_32BIT) ? 0x40 : 0) |
+                    ((d->flags & USER_DESC_USEABLE) ? 0x10 : 0) |
+                    ((limit >> 16) & 0x0F);
+
+    uint32_t lo = (limit & 0xFFFF) | ((base & 0xFFFF) << 16);
+    uint32_t hi = ((base >> 16) & 0xFF) | (access << 8) | (gran << 16) | (base & 0xFF000000);
+
+    return ((uint64_t)hi << 32) | lo;
+}
+
+/* A selector in the frame for entry i would fault on the way out once the entry is gone. */
+static void drop_selector(registers_t *frame, int i)
+{
+    if (!frame)
+        return;
+
+    if ((frame->gs & ~3u) == (TLS_SELECTOR(i) & ~3u))
+        frame->gs = 0;
+
+    if ((frame->fs & ~3u) == (TLS_SELECTOR(i) & ~3u))
+        frame->fs = 0;
+}
+
+int process_set_thread_area(process_t *proc, registers_t *frame, struct user_desc *desc)
+{
+    int i = (int)desc->entry_number;
+
+    if (desc->entry_number == 0xFFFFFFFFu)
+    {
+        for (i = 0; i < GDT_TLS_COUNT && proc->tls[i]; i++)
+            ;
+
+        if (i == GDT_TLS_COUNT)
+            return -ESRCH;              /* as Linux: no free entry */
+
+        desc->entry_number = (unsigned int)(i + GDT_TLS_FIRST);
+    }
+    else
+    {
+        i -= GDT_TLS_FIRST;
+
+        if (i < 0 || i >= GDT_TLS_COUNT)
+            return -EINVAL;
+    }
+
+    if (user_desc_empty(desc))
+    {
+        proc->tls[i] = 0;
+        drop_selector(frame, i);
+    }
+    else
+    {
+        /* Data segments only (contents 0 or 1). */
+        if (((desc->flags & USER_DESC_CONTENTS) >> 1) > 1)
+            return -EINVAL;
+
+        proc->tls[i] = user_desc_encode(desc);
+    }
+
+    if (proc == current_process)
+        gdt_load_tls(proc->tls);
+
+    return 0;
+}
+
+void process_clear_tls(process_t *proc, registers_t *frame)
+{
+    for (int i = 0; i < GDT_TLS_COUNT; i++)
+    {
+        proc->tls[i] = 0;
+        drop_selector(frame, i);
+    }
+
+    proc->clear_child_tid = 0;
+
+    if (proc == current_process)
+        gdt_load_tls(proc->tls);
+}
+
 void process_block(void)
 {
     scheduler_request_resched();
@@ -788,6 +897,7 @@ void process_start(process_t *first)
     current_process = first;
     first->state = PROCESS_RUNNING;
     fpu_switch_to(first);
+    gdt_load_tls(first->type == PROCESS_USER ? first->tls : 0);
 
     tss_set_kernel_stack(
         (uint32_t)(first->kernel_stack + PROCESS_STACK_SIZE)
@@ -829,6 +939,9 @@ registers_t *process_reschedule_from_trap(registers_t *frame)
     /* Kernel threads run on the kernel directory (page_directory == 0). */
     vmm_switch(next->page_directory);
     fpu_switch_to(next);
+
+    /* Before the pop %gs on the way out of this trap reads the descriptor. */
+    gdt_load_tls(next->type == PROCESS_USER ? next->tls : 0);
 
     tss_set_kernel_stack(
         (uint32_t)(next->kernel_stack +

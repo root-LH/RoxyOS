@@ -90,7 +90,7 @@ else
 QEMU_FLAGS += -nic none
 endif
 
-.PHONY: all user tcc run debug gdb clean
+.PHONY: all user tcc linux run debug gdb clean
 
 all: $(BUILD)/os.img
 
@@ -172,6 +172,57 @@ $(TCC_BUILD)/libtcc1.a: $(TCC_SRC)/.patched
 
 tcc: $(USER_BUILD)/tcc.elf $(TCC_BUILD)/libtcc1.a
 
+# ---- Linux 프로그램 (ROADMAP 10): musl로 정적 빌드한 i386 ELF를 수정 없이 실행 ----
+# musl 공식 릴리스를 받아 호스트 gcc -m32로 libc.a를 만들고 build/musl/sysroot에 설치.
+# linux/*.c 하나가 프로그램 하나 → 이미지의 /linux/<이름>. RoxyOS libc가 아니라 musl을 쓰므로
+# 모든 호출이 Linux 시스템 콜 ABI를 거침 (커널이 Linux처럼 동작하는지 시험)
+# 호스트에 32비트 libgcc가 없어서 64비트 나눗셈·실수 변환은 우리 libc의 int64.o, fpconv.o로 대신함
+MUSL_VERSION = 1.2.5
+MUSL_TARBALL = musl-$(MUSL_VERSION).tar.gz
+MUSL_URL     = https://musl.libc.org/releases/$(MUSL_TARBALL)
+MUSL_SHA256  = a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
+MUSL_BUILD   = $(BUILD)/musl
+MUSL_SRC     = $(MUSL_BUILD)/musl-$(MUSL_VERSION)
+MUSL_ROOT    = $(MUSL_BUILD)/sysroot
+MUSL_LIBC    = $(MUSL_ROOT)/lib/libc.a
+MUSL_CRT     = $(MUSL_ROOT)/lib/crt1.o $(MUSL_ROOT)/lib/crti.o
+MUSL_CRTN    = $(MUSL_ROOT)/lib/crtn.o
+LINUX_RT     = $(USER_BUILD)/lib/int64.o $(USER_BUILD)/lib/fpconv.o
+
+LINUX_BUILD  = $(BUILD)/linux
+LINUX_PROGS := $(basename $(notdir $(wildcard linux/*.c)))
+LINUX_ELFS   = $(LINUX_PROGS:%=$(LINUX_BUILD)/%)
+# -U_FORTIFY_SOURCE: Ubuntu gcc가 기본으로 켜는 __*_chk 호출은 musl에 없음
+LINUX_CFLAGS = -m32 -O2 -Wall -Wextra -fno-pie -fno-stack-protector -U_FORTIFY_SOURCE \
+               -nostdinc -isystem $(MUSL_ROOT)/include -isystem $(GCC_INCLUDE) -MMD -MP
+
+$(MUSL_BUILD)/$(MUSL_TARBALL):
+	@mkdir -p $(@D)
+	curl -fsSL -o $@.part $(MUSL_URL)
+	echo "$(MUSL_SHA256)  $@.part" | sha256sum -c --quiet
+	mv $@.part $@
+
+# 정적 라이브러리만. CROSS_COMPILE은 configure가 무시하므로 AR/RANLIB을 make에 직접 넘김
+$(MUSL_LIBC): $(MUSL_BUILD)/$(MUSL_TARBALL)
+	rm -rf $(MUSL_SRC) $(MUSL_ROOT)
+	tar -xzf $< -C $(MUSL_BUILD)
+	cd $(MUSL_SRC) && ./configure --target=i386 --prefix=$(abspath $(MUSL_ROOT)) \
+	    --disable-shared --disable-wrapper CC="$(CC) -m32" > /dev/null
+	$(MAKE) -C $(MUSL_SRC) AR=$(AR) RANLIB=ranlib install > $(MUSL_BUILD)/build.log 2>&1 \
+	    || (tail -20 $(MUSL_BUILD)/build.log; false)
+	touch $@
+
+$(LINUX_BUILD)/%.o: linux/%.c $(MUSL_LIBC)
+	@mkdir -p $(@D)
+	$(CC) $(LINUX_CFLAGS) -c $< -o $@
+
+$(LINUX_BUILD)/%: $(LINUX_BUILD)/%.o $(MUSL_LIBC) $(LINUX_RT)
+	$(LD) -m elf_i386 -static -s -o $@ $(MUSL_CRT) $< $(MUSL_LIBC) $(LINUX_RT) $(MUSL_CRTN)
+
+.SECONDARY: $(LINUX_ELFS:%=%.o)
+
+linux: $(LINUX_ELFS)
+
 # ---- Kernel image ----
 
 $(BUILD)/kernel.elf: $(KERNEL_OBJS) kernel/linker.ld
@@ -230,13 +281,14 @@ IMG_FILES = $(foreach p,$(USER_PROGS),/bin/$(p) $(USER_BUILD)/$(p).elf) \
             $(foreach f,$(ETC_FILES),/$(f) $(f)) \
             $(foreach h,$(DEV_HEADERS),/usr/include/$(patsubst user/include/%,%,$(patsubst kernel/include/uapi/%,%,$(h))) $(h)) \
             $(foreach l,$(DEV_LIBS),/usr/lib/$(notdir $(l)) $(l)) \
+            $(foreach p,$(LINUX_PROGS),/linux/$(p) $(LINUX_BUILD)/$(p)) \
             /bin/tcc $(USER_BUILD)/tcc.elf \
             /usr/lib/tcc/libtcc1.a $(TCC_BUILD)/libtcc1.a \
             $(foreach h,$(TCC_HEADERS),/usr/lib/tcc/include/$(h) $(TCC_SRC)/include/$(h)) \
             $(SRC_FILES)
 
 $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin \
-                 $(USER_ELFS) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) $(SRC_DEPS) $(ETC_FILES) \
+                 $(USER_ELFS) $(LINUX_ELFS) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) $(SRC_DEPS) $(ETC_FILES) \
                  tools/fsadd.py
 	@# 기존 이미지는 파일 시스템을 보존하고, 작으면 IMG_SIZE까지만 늘림 (truncate '>' = 최소 크기)
 	truncate -s '>$(IMG_SIZE)' $@

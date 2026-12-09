@@ -19,6 +19,17 @@ typedef struct
     uint8_t  base_high;
 } __attribute__((packed)) gdt_entry_t;
 
+/*
+ * Thread-local storage entries (set_thread_area), the same indexes as
+ * Linux i386: 6, 7, 8. Each user process has its own three descriptors,
+ * written into the GDT when it is switched to.
+ */
+#define GDT_TLS_FIRST 6
+#define GDT_TLS_COUNT 3
+
+/* Writes a process's TLS descriptors into the GDT (0 = none: all not present). */
+void gdt_load_tls(const uint64_t tls[GDT_TLS_COUNT]);
+
 /* Loads the kernel's own GDT (replaces the Stage2 one in low memory). */
 void gdt_init(void);
 void gdt_get_descriptor(gdtr_t *gdtr);

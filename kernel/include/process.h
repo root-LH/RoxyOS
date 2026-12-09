@@ -6,6 +6,7 @@
 #include "wait.h"
 #include "uapi/abi.h"
 #include "fpu.h"
+#include "gdt.h"
 
 #define MAX_PROCESS        16
 #define PROCESS_STACK_SIZE 16384
@@ -108,6 +109,16 @@ typedef struct process
     uint8_t fpu_state[FPU_STATE_SIZE] __attribute__((aligned(16)));
     int fpu_used;
 
+    /*
+     * Thread-local storage segments from set_thread_area: GDT descriptors
+     * for entries GDT_TLS_FIRST.., 0 = not present. Copied by fork,
+     * cleared by exec, loaded into the GDT when the process runs.
+     */
+    uint64_t tls[GDT_TLS_COUNT];
+
+    /* set_tid_address(): kept for when there are threads (nothing uses it yet). */
+    uint32_t clear_child_tid;
+
 } process_t;
 
 process_t *process_create_kernel(void (*entry)(void));
@@ -197,6 +208,17 @@ int process_setpgid(uint32_t pid, uint32_t pgid);
  * memory ran out. addr 0 just reads it.
  */
 uint32_t process_brk(process_t *proc, uint32_t addr);
+
+/*
+ * set_thread_area(): installs desc as one of proc's TLS segments
+ * (entry_number -1 = the first free one, written back to desc). frame
+ * is proc's trap frame: a selector it holds for an entry being cleared
+ * is reset to 0. Returns 0 or -errno.
+ */
+int process_set_thread_area(process_t *proc, registers_t *frame, struct user_desc *desc);
+
+/* A new program image starts without TLS segments (exec). */
+void process_clear_tls(process_t *proc, registers_t *frame);
 
 process_t *process_current(void);
 

@@ -32,17 +32,25 @@
 #define SYS_DUP         41   /* dup(fd) -> new fd                              */
 #define SYS_PIPE        42   /* pipe(int fds[2]): fds[0] read, fds[1] write    */
 #define SYS_BRK         45   /* brk(addr) -> the break after the call (addr if it moved) */
+#define SYS_IOCTL       54   /* ioctl(fd, request, arg): TIOCGWINSZ only, else -ENOTTY */
 #define SYS_FCNTL       55   /* fcntl(fd, F_*, arg)                            */
 #define SYS_SETPGID     57   /* setpgid(pid, pgid): 0 = self / pgid = pid      */
 #define SYS_DUP2        63   /* dup2(fd, newfd) -> newfd                       */
+#define SYS_MUNMAP      91   /* munmap(addr, len)                              */
 #define SYS_SOCKETCALL 102   /* socketcall(SOCKOP_*, args[]): the socket calls  */
 #define SYS_STAT       106   /* stat(path, &st)                                */
 #define SYS_FSTAT      108   /* fstat(fd, &st)                                 */
 #define SYS_GETPGID    132   /* getpgid(pid) -> process group, 0 = self        */
+#define SYS_READV      145   /* readv(fd, iov, iovcnt) -> bytes read           */
+#define SYS_WRITEV     146   /* writev(fd, iov, iovcnt) -> bytes written       */
 #define SYS_SCHED_YIELD 158  /* sched_yield()                                  */
 #define SYS_POLL       168   /* poll(fds, nfds, timeout_ms) -> descriptors ready, 0 on timeout */
 #define SYS_GETCWD     183   /* getcwd(buf, size) -> length with the NUL       */
+#define SYS_MMAP2      192   /* mmap2(addr, len, prot, flags, fd, pgoff): anonymous only */
 #define SYS_GETDENTS64 220   /* getdents64(fd, buf, size) -> bytes filled, 0 at the end */
+#define SYS_SET_THREAD_AREA 243  /* set_thread_area(&user_desc): a TLS segment for %gs */
+#define SYS_EXIT_GROUP 252   /* exit_group(code): = exit (one thread per process) */
+#define SYS_SET_TID_ADDRESS 258  /* set_tid_address(&tid) -> tid (= pid)       */
 
 /* Table size for the Linux numbers (the highest Linux i386 call is below this). */
 #define SYSCALL_LINUX_COUNT 512

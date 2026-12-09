@@ -252,6 +252,77 @@ uint32_t vmm_get_pte(uint32_t *pd, uint32_t virt)
     return (pte & PAGE_PRESENT) ? pte : 0;
 }
 
+uint32_t vmm_find_free(uint32_t *pd, uint32_t lo, uint32_t hi, uint32_t len)
+{
+    uint32_t end = hi;
+
+    if (len == 0 || hi < lo)
+        return 0;
+
+    /* Try [end - len, end); on a mapped page, retry just below it. */
+    while (end - lo >= len)
+    {
+        uint32_t start = end - len;
+        uint32_t va = end;
+        int clash = 0;
+
+        while (va > start)
+        {
+            uint32_t pdi = PDE_INDEX(va - 1);
+
+            if (!(pd[pdi] & PAGE_PRESENT))
+            {
+                uint32_t table_base = pdi << 22;
+
+                va = table_base > start ? table_base : start;
+                continue;
+            }
+
+            va -= PAGE_SIZE;
+
+            if (vmm_get_pte(pd, va))
+            {
+                end = va;
+                clash = 1;
+                break;
+            }
+        }
+
+        if (!clash)
+            return start;
+    }
+
+    return 0;
+}
+
+void vmm_unmap_range(uint32_t *pd, uint32_t start, uint32_t len)
+{
+    uint32_t end = start + len;
+
+    for (uint32_t va = start; va < end && va >= start; )
+    {
+        uint32_t pdi = PDE_INDEX(va);
+
+        if (!(pd[pdi] & PAGE_PRESENT))
+        {
+            uint32_t next = (pdi + 1) << 22;
+
+            if (next <= va)
+                break;      /* wrapped past the top */
+
+            va = next;
+            continue;
+        }
+
+        uint32_t frame = vmm_unmap(pd, va);
+
+        if (frame)
+            pmm_free_frame((void *)frame);
+
+        va += PAGE_SIZE;
+    }
+}
+
 uint32_t *vmm_create_address_space(void)
 {
     uint32_t phys;

@@ -47,7 +47,7 @@
 #define SYS_GETPPID     64   /* getppid() -> parent pid, 0 if none             */
 #define SYS_GETPGRP     65   /* getpgrp() = getpgid(0)                         */
 #define SYS_GETTIMEOFDAY 78  /* gettimeofday(&tv, &tz): tz is zeros            */
-#define SYS_READLINK    85   /* readlink(path, buf, size): -EINVAL, there are no symbolic links */
+#define SYS_READLINK    85   /* readlink(path, buf, size): /proc/self/exe; -EINVAL for the rest */
 #define SYS_MUNMAP      91   /* munmap(addr, len)                              */
 #define SYS_SOCKETCALL 102   /* socketcall(SOCKOP_*, args[]): the socket calls  */
 #define SYS_SETITIMER  104   /* setitimer(ITIMER_REAL, &new, &old)            */
@@ -57,6 +57,7 @@
 #define SYS_WAIT4      114   /* wait4(pid, &status, options, &rusage) -> pid (rusage zeros) */
 #define SYS_SIGRETURN  119   /* sigreturn(): end of a handler without SA_SIGINFO (restorer) */
 #define SYS_UNAME      122   /* uname(&utsname)                                */
+#define SYS_MPROTECT   125   /* mprotect(addr, len, prot)                      */
 #define SYS_GETPGID    132   /* getpgid(pid) -> process group, 0 = self        */
 #define SYS__LLSEEK    140   /* _llseek(fd, high, low, &result64, whence)      */
 #define SYS_READV      145   /* readv(fd, iov, iovcnt) -> bytes read           */
@@ -71,7 +72,7 @@
 #define SYS_RT_SIGSUSPEND 179  /* rt_sigsuspend(&mask, 8): wait for a caught signal with mask set */
 #define SYS_GETCWD     183   /* getcwd(buf, size) -> length with the NUL       */
 #define SYS_VFORK      190   /* vfork() = fork() (the address space is copied) */
-#define SYS_MMAP2      192   /* mmap2(addr, len, prot, flags, fd, pgoff): anonymous only */
+#define SYS_MMAP2      192   /* mmap2(addr, len, prot, flags, fd, pgoff): private copies */
 #define SYS_STAT64     195   /* stat64(path, &st64)                            */
 #define SYS_LSTAT64    196   /* lstat64(path, &st64) = stat64 (no symbolic links) */
 #define SYS_FSTAT64    197   /* fstat64(fd, &st64)                             */
@@ -93,6 +94,7 @@
 #define SYS_FSTATAT64  300   /* fstatat64(dirfd, path, &st64, flags)           */
 #define SYS_READLINKAT 305   /* readlinkat(dirfd, path, buf, size)             */
 #define SYS_FACCESSAT  307   /* faccessat(dirfd, path, mode, flags)            */
+#define SYS_GETRANDOM  355   /* getrandom(buf, len, flags): never blocks       */
 #define SYS_STATX      383   /* statx(dirfd, path, flags, mask, &statx)        */
 #define SYS_CLOCK_GETTIME64 403  /* clock_gettime64(clock, &ts64)              */
 #define SYS_CLOCK_GETRES_TIME64 406  /* clock_getres_time64(clock, &ts64)      */

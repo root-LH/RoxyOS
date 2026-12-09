@@ -221,6 +221,7 @@ int process_fork(registers_t *frame)
     child->pgid = parent->pgid;
     memcpy(child->name, parent->name, PROCESS_NAME_LEN);
     strcpy(child->cwd, parent->cwd);
+    strcpy(child->exe, parent->exe);
 
     fd_copy(child, parent);
     fpu_copy(child, parent);

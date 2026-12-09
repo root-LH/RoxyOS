@@ -356,11 +356,12 @@ struct linux_dirent64
 #define DIRENT64_NAME_OFFSET 19
 
 /*
- * mmap2(): anonymous private memory only (file mappings and MAP_SHARED
- * fail with ENODEV / EINVAL). Pages are zero-filled and always readable
- * and writable: protections are not enforced (there is no mprotect yet,
- * which libc takes as "no protection support"). Mappings go between
- * 0x40000000 and the stack, top down; the brk heap stays below.
+ * mmap2(): private memory, filled at once with zeros (MAP_ANONYMOUS) or a
+ * copy of a regular file from pgoff * 4096. MAP_SHARED only without
+ * PROT_WRITE (a copy too). PROT_WRITE decides writable, PROT_NONE makes
+ * the pages fault; PROT_READ and PROT_EXEC are always given (no NX).
+ * mprotect() changes it later. Mappings go between 0x40000000 and the
+ * stack, top down; the brk heap stays below.
  */
 #define PROT_NONE     0x0
 #define PROT_READ     0x1
@@ -373,6 +374,11 @@ struct linux_dirent64
 #define MAP_ANONYMOUS 0x20
 #define MAP_ANON      MAP_ANONYMOUS
 #define MAP_FAILED    ((void *)-1)
+
+/* getrandom() flags */
+#define GRND_NONBLOCK 0x1
+#define GRND_RANDOM   0x2
+#define GRND_INSECURE 0x4
 
 /* readv()/writev(): one buffer. At most IOV_MAX of them per call. */
 struct iovec

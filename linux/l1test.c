@@ -145,8 +145,8 @@ static void test_memory(void)
     munmap(hinted, 8192);
 
     errno = 0;
-    int fd = open("/bin/sh", O_RDONLY);
-    check("mmap of a file -> ENODEV (not yet)",
+    int fd = open("/dev/tty", O_RDONLY);
+    check("mmap of a device -> ENODEV (files: l5test)",
           mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == ENODEV);
     close(fd);
 

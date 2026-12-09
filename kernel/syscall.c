@@ -3,6 +3,8 @@
 #include "include/printk.h"
 #include "include/keyboard.h"
 #include "include/tty.h"
+#include "include/random.h"
+#include "include/procfs.h"
 #include "include/vfs.h"
 #include "include/file.h"
 #include "include/process.h"
@@ -403,6 +405,45 @@ static int32_t sys_munmap(registers_t *r)
         return -EPERM;
 
     return process_munmap(proc, r->ebx, r->ecx);
+}
+
+/* mprotect(addr, len, prot) */
+static int32_t sys_mprotect(registers_t *r)
+{
+    process_t *proc = process_current();
+
+    if (!is_user(proc))
+        return -EPERM;
+
+    return process_mprotect(proc, r->ebx, r->ecx, r->edx);
+}
+
+/* getrandom(buf, len, flags): never blocks (GRND_NONBLOCK / GRND_RANDOM change nothing). */
+static int32_t sys_getrandom(registers_t *r)
+{
+    uint8_t chunk[256];
+    uint32_t len = r->ecx;
+
+    if (r->edx & ~(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE))
+        return -EINVAL;
+
+    if (len > 0x1FFFFFF)
+        len = 0x1FFFFFF;    /* Linux's cap per call */
+
+    for (uint32_t done = 0; done < len; )
+    {
+        uint32_t n = len - done < sizeof(chunk) ? len - done : sizeof(chunk);
+        int err;
+
+        random_get(chunk, n);
+
+        if ((err = to_caller(r->ebx + done, chunk, n)) != 0)
+            return done ? (int32_t)done : err;
+
+        done += n;
+    }
+
+    return (int32_t)len;
 }
 
 /* set_thread_area(&user_desc): entry_number is written back when it was -1. */
@@ -1891,34 +1932,58 @@ static int32_t sys_faccessat(registers_t *r)
 }
 
 /* readlink(path, buf, size): nothing is a symbolic link, so an existing path is -EINVAL. */
-static int32_t sys_readlink(registers_t *r)
+/*
+ * readlink: the only links are procfs's (/proc/self/exe); anything else
+ * that exists is -EINVAL, as for a file that is not a link.
+ */
+static int32_t do_readlink(const char *path, uint32_t ubuf, uint32_t size)
 {
-    char path[PATH_MAX];
+    char abs[PATH_MAX], target[PATH_MAX];
     struct stat st;
     int err;
 
-    if ((int32_t)r->edx <= 0)
-        return -EINVAL;
+    if (vfs_abspath(vfs_getcwd(), path, abs) != 0)
+        return -ENAMETOOLONG;
 
-    if ((err = path_from_caller(path, r->ebx)) != 0 || (err = vfs_stat(path, &st)) != 0)
+    int n = procfs_readlink(abs, target, size < sizeof(target) ? size : sizeof(target));
+
+    if (n >= 0)
+        return (err = to_caller(ubuf, target, (uint32_t)n)) != 0 ? err : n;
+
+    if ((err = vfs_stat(abs, &st)) != 0)
         return err;
 
     return -EINVAL;
 }
 
+static int32_t sys_readlink(registers_t *r)
+{
+    char path[PATH_MAX];
+    int err;
+
+    if ((int32_t)r->edx <= 0)
+        return -EINVAL;
+
+    if ((err = path_from_caller(path, r->ebx)) != 0)
+        return err;
+
+    return do_readlink(path, r->ecx, r->edx);
+}
+
 /* readlinkat(dirfd, path, buf, size) */
 static int32_t sys_readlinkat(registers_t *r)
 {
-    struct stat st;
+    char path[PATH_MAX];
+    file_t *file;
     int err;
 
     if ((int32_t)r->esi <= 0)
         return -EINVAL;
 
-    if ((err = at_stat((int)r->ebx, r->ecx, 0, &st)) != 0)
+    if ((err = at_path((int)r->ebx, r->ecx, 0, path, &file)) != 0)
         return err;
 
-    return -EINVAL;
+    return file ? -EINVAL : do_readlink(path, r->edx, r->esi);
 }
 
 /* _llseek(fd, offset_high, offset_low, &result, whence): the 64-bit lseek musl uses. */
@@ -2638,6 +2703,8 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_GETTIMEOFDAY] = sys_gettimeofday,
     [SYS_READLINK]    = sys_readlink,
     [SYS_MUNMAP]      = sys_munmap,
+    [SYS_MPROTECT]    = sys_mprotect,
+    [SYS_GETRANDOM]   = sys_getrandom,
     [SYS_SOCKETCALL]  = sys_socketcall,
     [SYS_SETITIMER]   = sys_setitimer,
     [SYS_GETITIMER]   = sys_getitimer,

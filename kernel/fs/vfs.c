@@ -1,6 +1,7 @@
 #include "../include/vfs.h"
 #include "../include/rxfs.h"
 #include "../include/devfs.h"
+#include "../include/procfs.h"
 #include "../include/ata.h"
 #include "../include/process.h"
 #include "../include/memory.h"
@@ -639,7 +640,7 @@ static uint32_t fs_sectors(void)
  */
 static void make_skeleton(void)
 {
-    static const char *const dirs[] = { "bin", "dev", "tmp" };
+    static const char *const dirs[] = { "bin", "dev", "proc", "tmp" };
 
     for (uint32_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
     {
@@ -671,6 +672,7 @@ void vfs_init(void)
     make_skeleton();
 
     vfs_mount("/dev", devfs_create());
+    vfs_mount("/proc", procfs_create());
 }
 
 int vfs_format(void)

@@ -7,6 +7,7 @@
 #include "include/timer.h"
 #include "include/keyboard.h"
 #include "include/tty.h"
+#include "include/random.h"
 #include "include/shell.h"
 #include "include/memory.h"
 #include "include/string.h"
@@ -57,6 +58,7 @@ void kernel_main(void)
     tty_init();
     keyboard_init();
     rtc_init();
+    random_init();     /* seeds from the TSC and the RTC */
     pci_init();
     acpi_init();
     ata_init();

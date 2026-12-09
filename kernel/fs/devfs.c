@@ -3,6 +3,7 @@
 #include "../include/printk.h"
 #include "../include/string.h"
 #include "../include/rtc.h"
+#include "../include/random.h"
 
 enum
 {
@@ -10,6 +11,8 @@ enum
     DEV_TTY,
     DEV_NULL,
     DEV_ZERO,
+    DEV_RANDOM,
+    DEV_URANDOM,
     DEV_COUNT
 };
 
@@ -18,6 +21,8 @@ static const char *const dev_names[DEV_COUNT] =
     [DEV_TTY]  = "tty",
     [DEV_NULL] = "null",
     [DEV_ZERO] = "zero",
+    [DEV_RANDOM]  = "random",       /* both: kernel ChaCha20 (random.h), never block */
+    [DEV_URANDOM] = "urandom",
 };
 
 static fs_t devfs;
@@ -107,6 +112,8 @@ static int dev_read(inode_t *inode, uint32_t offset, void *buf, uint32_t len)
         case DEV_TTY:  return tty_read(buf, len, 0);  /* file_read calls tty_read itself */
         case DEV_NULL: return 0;
         case DEV_ZERO: memset(buf, 0, len); return (int)len;
+        case DEV_RANDOM:
+        case DEV_URANDOM: random_get(buf, len); return (int)len;
         default:       return -EISDIR;
     }
 }
@@ -119,6 +126,20 @@ static int dev_write(inode_t *inode, uint32_t offset, const void *buf, uint32_t 
     {
         case DEV_TTY:
             return tty_write(buf, len);
+
+        case DEV_RANDOM:
+        case DEV_URANDOM:
+        {
+            /* Written bytes stir the pool (no credit, as on Linux). */
+            const uint8_t *p = buf;
+
+            for (uint32_t i = 0; i + 4 <= len; i += 4)
+                random_add((uint32_t)p[i] | (uint32_t)p[i + 1] << 8 |
+                           (uint32_t)p[i + 2] << 16 | (uint32_t)p[i + 3] << 24);
+
+            random_add(len);
+            return (int)len;
+        }
 
         case DEV_NULL:
         case DEV_ZERO:

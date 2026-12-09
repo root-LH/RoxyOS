@@ -1,3 +1,4 @@
+#include "../../include/random.h"
 #include "../../include/irq.h"
 #include "../../include/idt.h"
 #include "../../include/pic.h"
@@ -76,6 +77,8 @@ registers_t *irq_handler(registers_t *r)
     }
     else
     {
+        random_add(irq);    /* the TSC at device interrupts */
+
         for (int i = 0; i < IRQ_MAX_HANDLERS; i++)
         {
             if (handlers[irq][i].fn)

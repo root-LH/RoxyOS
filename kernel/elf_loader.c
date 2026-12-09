@@ -1,3 +1,4 @@
+#include "include/random.h"
 #include "include/elf_loader.h"
 #include "include/elf.h"
 #include "include/vfs.h"
@@ -202,29 +203,6 @@ static uint32_t push_string(uint32_t *pd, uint32_t *sp, const char *str)
     return push_bytes(pd, sp, str, strlen(str) + 1);
 }
 
-/*
- * 16 bytes for AT_RANDOM (libc seeds its stack protector and pointer
- * guard with them). There is no entropy pool: the TSC and the tick
- * count are mixed, which differs from one exec to the next.
- */
-static void random_bytes(uint8_t out[16])
-{
-    static uint32_t state = 0x9E3779B9u;
-    uint32_t lo, hi;
-
-    asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    state ^= lo ^ (hi << 16) ^ (pit_get_ticks() * 2654435761u);
-
-    for (int i = 0; i < 16; i += 4)
-    {
-        /* xorshift32 */
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        memcpy(out + i, &state, 4);
-    }
-}
-
 static uint32_t cpuid_edx(void)
 {
     uint32_t eax = 1, ebx, ecx, edx;
@@ -305,7 +283,7 @@ static int push_args(uint32_t *pd, const exec_args_t *args, const start_info_t *
     uint32_t platform = push_string(pd, &sp, "i686");
 
     sp &= ~15u;
-    random_bytes(random);
+    random_get(random, sizeof(random));
 
     uint32_t random_at = push_bytes(pd, &sp, random, sizeof(random));
     uint32_t phdr = info->phdr;
@@ -364,6 +342,7 @@ typedef struct
     uint32_t entry;
     uint32_t esp;
     uint32_t brk;   /* page-aligned end of the image: start of the heap */
+    char exe[PATH_MAX];     /* absolute path (/proc/self/exe) */
 } elf_image_t;
 
 /*
@@ -484,6 +463,9 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
     if (push_args(pd, args, &info, &out->esp) != 0)
         goto out;
 
+    if (vfs_abspath(vfs_getcwd(), path, out->exe) != 0)
+        out->exe[0] = '\0';
+
     out->pd = pd;
     out->entry = entry;
     out->brk = PAGE_ALIGN_UP(image_end);
@@ -519,6 +501,7 @@ process_t *elf_spawn(const char *path, int argc, char *const argv[])
     process_set_name(proc, path);
     proc->heap_start = proc->brk = img.brk;
     strcpy(proc->cwd, vfs_getcwd());
+    strcpy(proc->exe, img.exe);
 
     if (fd_open_stdio(proc) != 0)
     {
@@ -557,6 +540,7 @@ int elf_exec(registers_t *frame, const char *path, const exec_args_t *args)
 
     proc->heap_start = proc->brk = img.brk;
     process_set_name(proc, path);
+    strcpy(proc->exe, img.exe);
 
     /* The new program starts with a clean FPU on its first use, no TLS and no signal handlers. */
     fpu_release(proc);

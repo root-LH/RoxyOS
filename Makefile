@@ -185,6 +185,7 @@ MUSL_BUILD   = $(BUILD)/musl
 MUSL_SRC     = $(MUSL_BUILD)/musl-$(MUSL_VERSION)
 MUSL_ROOT    = $(MUSL_BUILD)/sysroot
 MUSL_LIBC    = $(MUSL_ROOT)/lib/libc.a
+MUSL_SO      = $(MUSL_ROOT)/lib/libc.so
 MUSL_CRT     = $(MUSL_ROOT)/lib/crt1.o $(MUSL_ROOT)/lib/crti.o
 MUSL_CRTN    = $(MUSL_ROOT)/lib/crtn.o
 LINUX_RT     = $(USER_BUILD)/lib/int64.o $(USER_BUILD)/lib/fpconv.o
@@ -202,15 +203,32 @@ $(MUSL_BUILD)/$(MUSL_TARBALL):
 	echo "$(MUSL_SHA256)  $@.part" | sha256sum -c --quiet
 	mv $@.part $@
 
-# 정적 라이브러리만. CROSS_COMPILE은 configure가 무시하므로 AR/RANLIB을 make에 직접 넘김
-$(MUSL_LIBC): $(MUSL_BUILD)/$(MUSL_TARBALL)
+# libc.so에 넣을 libgcc 대용: int64·fpconv(우리 libc)와 linux/rt/*.c를 -fPIC로 따로 빌드
+MUSL_RT      = $(MUSL_BUILD)/rt/int64.o $(MUSL_BUILD)/rt/fpconv.o \
+               $(patsubst linux/rt/%.c,$(MUSL_BUILD)/rt/%.o,$(wildcard linux/rt/*.c))
+
+$(MUSL_BUILD)/rt/%.o: user/lib/%.c
+	@mkdir -p $(@D)
+	$(CC) $(USER_CFLAGS) -fPIC -c $< -o $@
+
+$(MUSL_BUILD)/rt/%.o: linux/rt/%.c
+	@mkdir -p $(@D)
+	$(CC) $(USER_CFLAGS) -fPIC -c $< -o $@
+
+# 정적 libc.a와 공유 libc.so (= 동적 링커 /lib/ld-musl-i386.so.1). CROSS_COMPILE은 configure가
+# 무시하므로 AR/RANLIB을 make에 직접 넘김. LIBCC: libc.so가 쓰는 64비트 나눗셈 등.
+# syslibdir: 호스트 /lib에 ld-musl 링크를 설치하지 않도록 sysroot 안으로
+$(MUSL_SO): $(MUSL_BUILD)/$(MUSL_TARBALL) $(MUSL_RT)
 	rm -rf $(MUSL_SRC) $(MUSL_ROOT)
 	tar -xzf $< -C $(MUSL_BUILD)
 	cd $(MUSL_SRC) && ./configure --target=i386 --prefix=$(abspath $(MUSL_ROOT)) \
-	    --disable-shared --disable-wrapper CC="$(CC) -m32" > /dev/null
-	$(MAKE) -C $(MUSL_SRC) AR=$(AR) RANLIB=ranlib install > $(MUSL_BUILD)/build.log 2>&1 \
-	    || (tail -20 $(MUSL_BUILD)/build.log; false)
+	    --syslibdir=$(abspath $(MUSL_ROOT))/lib --disable-wrapper CC="$(CC) -m32" > /dev/null
+	$(MAKE) -C $(MUSL_SRC) AR=$(AR) RANLIB=ranlib LIBCC="$(abspath $(MUSL_RT))" install \
+	    > $(MUSL_BUILD)/build.log 2>&1 || (tail -20 $(MUSL_BUILD)/build.log; false)
 	touch $@
+
+$(MUSL_LIBC): $(MUSL_SO)
+	@test -f $@ && touch $@
 
 $(LINUX_BUILD)/%.o: linux/%.c $(MUSL_LIBC)
 	@mkdir -p $(@D)
@@ -219,9 +237,53 @@ $(LINUX_BUILD)/%.o: linux/%.c $(MUSL_LIBC)
 $(LINUX_BUILD)/%: $(LINUX_BUILD)/%.o $(MUSL_LIBC) $(LINUX_RT)
 	$(LD) -m elf_i386 -static -s -o $@ $(MUSL_CRT) $< $(MUSL_LIBC) $(LINUX_RT) $(MUSL_CRTN)
 
-.SECONDARY: $(LINUX_ELFS:%=%.o)
+# 동적 링크 (L5c): linux/dyn/*.c → /linux/dyn/<이름>, PT_INTERP = /lib/ld-musl-i386.so.1.
+# 이름이 pie로 시작하면 PIE, spie로 시작하면 static-pie (인터프리터 없는 ET_DYN).
+# linux/lib/*.c → /usr/lib/<이름>.so (musl 기본 검색 경로). dyn 프로그램은 전부 linux/lib의
+# 라이브러리 중 이름이 lib로 시작하는 것(링크 때 의존성)과 링크하고, 나머지(plugin*)는 dlopen용
+LINUX_INTERP = /lib/ld-musl-i386.so.1
+DYN_PROGS   := $(basename $(notdir $(wildcard linux/dyn/*.c)))
+DYN_ELFS     = $(DYN_PROGS:%=$(LINUX_BUILD)/dyn/%)
+DYN_LIBS    := $(basename $(notdir $(wildcard linux/lib/*.c)))
+DYN_SOS      = $(DYN_LIBS:%=$(LINUX_BUILD)/lib/%.so)
+DYN_LINKED   = $(filter $(LINUX_BUILD)/lib/lib%,$(DYN_SOS))
 
-linux: $(LINUX_ELFS)
+$(LINUX_BUILD)/lib/%.o: linux/lib/%.c $(MUSL_LIBC)
+	@mkdir -p $(@D)
+	$(CC) $(LINUX_CFLAGS) -fPIC -c $< -o $@
+
+$(LINUX_BUILD)/lib/%.so: $(LINUX_BUILD)/lib/%.o $(MUSL_SO)
+	$(LD) -m elf_i386 -shared -soname $(notdir $@) -o $@ $< -L$(MUSL_ROOT)/lib -lc
+
+$(LINUX_BUILD)/dyn/pie%.o: linux/dyn/pie%.c $(MUSL_LIBC)
+	@mkdir -p $(@D)
+	$(CC) $(LINUX_CFLAGS) -fPIE -c $< -o $@
+
+$(LINUX_BUILD)/dyn/spie%.o: linux/dyn/spie%.c $(MUSL_LIBC)
+	@mkdir -p $(@D)
+	$(CC) $(LINUX_CFLAGS) -fPIE -c $< -o $@
+
+$(LINUX_BUILD)/dyn/%.o: linux/dyn/%.c $(MUSL_LIBC)
+	@mkdir -p $(@D)
+	$(CC) $(LINUX_CFLAGS) -c $< -o $@
+
+$(LINUX_BUILD)/dyn/spie%: $(LINUX_BUILD)/dyn/spie%.o $(MUSL_LIBC) $(LINUX_RT)
+	$(LD) -m elf_i386 -static -pie --no-dynamic-linker -z text -s -o $@ \
+	    $(MUSL_ROOT)/lib/rcrt1.o $(MUSL_ROOT)/lib/crti.o $< $(MUSL_LIBC) $(MUSL_RT) $(MUSL_CRTN)
+
+$(LINUX_BUILD)/dyn/pie%: $(LINUX_BUILD)/dyn/pie%.o $(MUSL_SO) $(DYN_LINKED)
+	$(LD) -m elf_i386 -pie -dynamic-linker $(LINUX_INTERP) -s -o $@ \
+	    $(MUSL_ROOT)/lib/Scrt1.o $(MUSL_ROOT)/lib/crti.o $< \
+	    -L$(LINUX_BUILD)/lib $(DYN_LINKED:$(LINUX_BUILD)/lib/lib%.so=-l%) -L$(MUSL_ROOT)/lib -lc $(MUSL_CRTN)
+
+$(LINUX_BUILD)/dyn/%: $(LINUX_BUILD)/dyn/%.o $(MUSL_SO) $(DYN_LINKED)
+	$(LD) -m elf_i386 -dynamic-linker $(LINUX_INTERP) -s -o $@ \
+	    $(MUSL_CRT) $< -L$(LINUX_BUILD)/lib $(DYN_LINKED:$(LINUX_BUILD)/lib/lib%.so=-l%) \
+	    -L$(MUSL_ROOT)/lib -lc $(MUSL_CRTN)
+
+.SECONDARY: $(LINUX_ELFS:%=%.o) $(DYN_ELFS:%=%.o) $(DYN_SOS:%.so=%.o)
+
+linux: $(LINUX_ELFS) $(DYN_ELFS) $(DYN_SOS)
 
 # ---- Kernel image ----
 
@@ -282,13 +344,16 @@ IMG_FILES = $(foreach p,$(USER_PROGS),/bin/$(p) $(USER_BUILD)/$(p).elf) \
             $(foreach h,$(DEV_HEADERS),/usr/include/$(patsubst user/include/%,%,$(patsubst kernel/include/uapi/%,%,$(h))) $(h)) \
             $(foreach l,$(DEV_LIBS),/usr/lib/$(notdir $(l)) $(l)) \
             $(foreach p,$(LINUX_PROGS),/linux/$(p) $(LINUX_BUILD)/$(p)) \
+            $(foreach p,$(DYN_PROGS),/linux/dyn/$(p) $(LINUX_BUILD)/dyn/$(p)) \
+            $(foreach l,$(DYN_LIBS),/usr/lib/$(l).so $(LINUX_BUILD)/lib/$(l).so) \
+            $(LINUX_INTERP) $(MUSL_SO) \
             /bin/tcc $(USER_BUILD)/tcc.elf \
             /usr/lib/tcc/libtcc1.a $(TCC_BUILD)/libtcc1.a \
             $(foreach h,$(TCC_HEADERS),/usr/lib/tcc/include/$(h) $(TCC_SRC)/include/$(h)) \
             $(SRC_FILES)
 
 $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin \
-                 $(USER_ELFS) $(LINUX_ELFS) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) $(SRC_DEPS) $(ETC_FILES) \
+                 $(USER_ELFS) $(LINUX_ELFS) $(DYN_ELFS) $(DYN_SOS) $(MUSL_SO) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) $(SRC_DEPS) $(ETC_FILES) \
                  tools/fsadd.py
 	@# 기존 이미지는 파일 시스템을 보존하고, 작으면 IMG_SIZE까지만 늘림 (truncate '>' = 최소 크기)
 	truncate -s '>$(IMG_SIZE)' $@

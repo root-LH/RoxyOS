@@ -557,6 +557,12 @@ struct user_desc
 #define CLONE_UNTRACED       0x00800000
 #define CLONE_CHILD_SETTID   0x01000000
 
+/* membarrier() commands */
+#define MEMBARRIER_CMD_QUERY                       0
+#define MEMBARRIER_CMD_GLOBAL                      1
+#define MEMBARRIER_CMD_PRIVATE_EXPEDITED           8
+#define MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED  16
+
 /* futex() operations; FUTEX_PRIVATE_FLAG / FUTEX_CLOCK_REALTIME may be or'ed in. */
 #define FUTEX_WAIT           0
 #define FUTEX_WAKE           1

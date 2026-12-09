@@ -32,7 +32,7 @@ static int elf_check_header(const Elf32_Ehdr *ehdr, uint32_t size)
         ehdr->e_ident[5] != ELFDATA2LSB ||
         ehdr->e_version != EV_CURRENT ||
         ehdr->e_machine != EM_386 ||
-        ehdr->e_type != ET_EXEC)
+        (ehdr->e_type != ET_EXEC && ehdr->e_type != ET_DYN))
         return -1;
 
     if (ehdr->e_phentsize != sizeof(Elf32_Phdr))
@@ -123,9 +123,51 @@ static int copy_to_user_space(uint32_t *pd, uint32_t dst, const uint8_t *src,
     return 0;
 }
 
-/* Maps every PT_LOAD segment; *image_end is the end of the highest one. */
+/*
+ * The page range the PT_LOAD segments ask for: [*lo, *hi) in the file's
+ * own addresses. Fails if there is none.
+ */
+static int load_span(const uint8_t *image, uint32_t *lo, uint32_t *hi)
+{
+    const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
+    const Elf32_Phdr *phdr = (const Elf32_Phdr *)(image + ehdr->e_phoff);
+
+    *lo = 0xFFFFFFFF;
+    *hi = 0;
+
+    for (uint16_t i = 0; i < ehdr->e_phnum; i++)
+    {
+        const Elf32_Phdr *seg = &phdr[i];
+
+        if (seg->p_type != PT_LOAD || seg->p_memsz == 0)
+            continue;
+
+        uint32_t end = seg->p_vaddr + seg->p_memsz;
+
+        if (end < seg->p_vaddr)
+            return -1;
+
+        if ((seg->p_vaddr & PAGE_MASK) < *lo)
+            *lo = seg->p_vaddr & PAGE_MASK;
+
+        if (end > *hi)
+            *hi = end;
+    }
+
+    if (*hi == 0)
+        return -1;
+
+    *hi = PAGE_ALIGN_UP(*hi);
+
+    return *hi > *lo ? 0 : -1;
+}
+
+/*
+ * Maps every PT_LOAD segment, moved by bias (0 for a fixed-address
+ * program); *image_end is the end of the highest one.
+ */
 static int load_segments(uint32_t *pd, const uint8_t *image, uint32_t size,
-                         uint32_t *image_end)
+                         uint32_t bias, uint32_t *image_end)
 {
     const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
     const Elf32_Phdr *phdr = (const Elf32_Phdr *)(image + ehdr->e_phoff);
@@ -147,11 +189,13 @@ static int load_segments(uint32_t *pd, const uint8_t *image, uint32_t size,
             seg->p_offset + seg->p_filesz > size)
             return -1;
 
+        uint32_t vaddr = seg->p_vaddr + bias;
+
         /* Segments must stay in user space, below the stack. */
-        if (!user_range_valid(seg->p_vaddr, seg->p_memsz, USER_STACK_BOTTOM))
+        if (!user_range_valid(vaddr, seg->p_memsz, USER_STACK_BOTTOM))
         {
             kprintf("elf: segment %p+%x outside user space\n",
-                    (void *)seg->p_vaddr, seg->p_memsz);
+                    (void *)vaddr, seg->p_memsz);
             return -1;
         }
 
@@ -160,16 +204,15 @@ static int load_segments(uint32_t *pd, const uint8_t *image, uint32_t size,
         if (seg->p_flags & PF_W)
             flags |= PAGE_WRITABLE;
 
-        if (copy_to_user_space(pd, seg->p_vaddr,
-                               image + seg->p_offset, seg->p_filesz, flags) != 0)
+        if (copy_to_user_space(pd, vaddr, image + seg->p_offset, seg->p_filesz, flags) != 0)
             return -1;
 
-        if (copy_to_user_space(pd, seg->p_vaddr + seg->p_filesz, 0,
+        if (copy_to_user_space(pd, vaddr + seg->p_filesz, 0,
                                seg->p_memsz - seg->p_filesz, flags) != 0)
             return -1;
 
-        if (seg->p_vaddr + seg->p_memsz > *image_end)
-            *image_end = seg->p_vaddr + seg->p_memsz;
+        if (vaddr + seg->p_memsz > *image_end)
+            *image_end = vaddr + seg->p_memsz;
 
         loaded++;
     }
@@ -216,7 +259,8 @@ static uint32_t cpuid_edx(void)
 typedef struct
 {
     const char *path;           /* AT_EXECFN */
-    uint32_t entry;
+    uint32_t entry;             /* the program's own entry point (AT_ENTRY) */
+    uint32_t base;              /* where the interpreter was loaded (AT_BASE), 0 = none */
     uint32_t phdr;              /* user address of the program headers, 0 = not loaded */
     const void *phdr_data;      /* the headers in the file, copied to the stack if phdr is 0 */
     uint32_t phnum;
@@ -305,7 +349,7 @@ static int push_args(uint32_t *pd, const exec_args_t *args, const start_info_t *
     AUX(AT_PHENT, sizeof(Elf32_Phdr));
     AUX(AT_PHNUM, info->phnum);
     AUX(AT_PAGESZ, PAGE_SIZE);
-    AUX(AT_BASE, 0);
+    AUX(AT_BASE, info->base);
     AUX(AT_FLAGS, 0);
     AUX(AT_ENTRY, info->entry);
     AUX(AT_UID, 0);
@@ -346,11 +390,38 @@ typedef struct
 } elf_image_t;
 
 /*
- * Where the program headers are once the segments are loaded: PT_PHDR,
- * or a PT_LOAD segment whose file range holds them (*phdr = 0 if none
- * does). Fails for a dynamically linked program (PT_INTERP).
+ * The interpreter a dynamically linked program names (PT_INTERP), copied
+ * to out[PATH_MAX]. Returns 1 if there is one, 0 if not, -1 if it is bad.
  */
-static int find_phdr(const uint8_t *image, uint32_t *phdr)
+static int find_interp(const uint8_t *image, uint32_t size, char *out)
+{
+    const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
+    const Elf32_Phdr *ph = (const Elf32_Phdr *)(image + ehdr->e_phoff);
+
+    for (uint16_t i = 0; i < ehdr->e_phnum; i++)
+    {
+        if (ph[i].p_type != PT_INTERP)
+            continue;
+
+        uint32_t off = ph[i].p_offset, len = ph[i].p_filesz;
+
+        if (len < 2 || len > PATH_MAX || off + len < off || off + len > size ||
+            image[off + len - 1] != '\0' || strlen((const char *)image + off) != len - 1)
+            return -1;
+
+        memcpy(out, image + off, len);
+        return 1;
+    }
+
+    return 0;
+}
+
+/*
+ * Where the program headers are once the segments are loaded (in the
+ * file's addresses): PT_PHDR, or a PT_LOAD segment whose file range
+ * holds them (*phdr = 0 if none does).
+ */
+static void find_phdr(const uint8_t *image, uint32_t *phdr)
 {
     const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
     const Elf32_Phdr *ph = (const Elf32_Phdr *)(image + ehdr->e_phoff);
@@ -359,14 +430,10 @@ static int find_phdr(const uint8_t *image, uint32_t *phdr)
     *phdr = 0;
 
     for (uint16_t i = 0; i < ehdr->e_phnum; i++)
-        if (ph[i].p_type == PT_INTERP)
-            return -1;
-
-    for (uint16_t i = 0; i < ehdr->e_phnum; i++)
         if (ph[i].p_type == PT_PHDR)
         {
             *phdr = ph[i].p_vaddr;
-            return 0;
+            return;
         }
 
     for (uint16_t i = 0; i < ehdr->e_phnum; i++)
@@ -374,10 +441,57 @@ static int find_phdr(const uint8_t *image, uint32_t *phdr)
             ehdr->e_phoff + len <= ph[i].p_offset + ph[i].p_filesz)
         {
             *phdr = ph[i].p_vaddr + (ehdr->e_phoff - ph[i].p_offset);
-            return 0;
+            return;
         }
+}
 
-    return 0;
+/*
+ * Loads the interpreter at path (ld.so, position independent) into pd,
+ * in the mmap area. *base is where it went, *entry its entry point.
+ */
+static int load_interp(uint32_t *pd, const char *path, uint32_t *base, uint32_t *entry)
+{
+    uint8_t *image;
+    uint32_t size, lo, hi, end;
+    char nested[PATH_MAX];
+    int result;
+
+    if ((result = vfs_read_all(path, &image, &size)) != 0)
+    {
+        kprintf("elf: interpreter %s: not found\n", path);
+        return result;
+    }
+
+    const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
+
+    result = -ENOEXEC;
+
+    if (elf_check_header(ehdr, size) != 0 || ehdr->e_type != ET_DYN ||
+        find_interp(image, size, nested) != 0 || load_span(image, &lo, &hi) != 0)
+    {
+        kprintf("elf: interpreter %s is not an i386 shared object\n", path);
+        goto out;
+    }
+
+    result = -ENOMEM;
+
+    uint32_t start = vmm_find_free(pd, USER_MMAP_BASE, USER_MMAP_END, hi - lo);
+
+    if (!start)
+        goto out;
+
+    uint32_t bias = start - lo;
+
+    if (load_segments(pd, image, size, bias, &end) != 0)
+        goto out;
+
+    *base = bias;
+    *entry = ehdr->e_entry + bias;
+    result = 0;
+
+out:
+    kfree(image);
+    return result;
 }
 
 /*
@@ -432,7 +546,21 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
     }
 
     const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
-    uint32_t entry = ehdr->e_entry;
+    char interp[PATH_MAX];
+    int dynamic = find_interp(image, size, interp);
+    uint32_t bias = 0, lo, hi;
+
+    if (dynamic < 0 || load_span(image, &lo, &hi) != 0)
+    {
+        kprintf("elf: %s: bad program headers\n", path);
+        goto out;
+    }
+
+    /* Position independent (PIE, or ld.so run as a command): placed where programs go. */
+    if (ehdr->e_type == ET_DYN)
+        bias = USER_SPACE_START - lo;
+
+    uint32_t entry = ehdr->e_entry + bias;
 
     if (!user_range_valid(entry, 1, USER_STACK_BOTTOM))
     {
@@ -440,13 +568,12 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
         goto out;
     }
 
-    start_info_t info = { path, entry, 0, image + ehdr->e_phoff, ehdr->e_phnum };
+    start_info_t info = { path, entry, 0, 0, image + ehdr->e_phoff, ehdr->e_phnum };
 
-    if (find_phdr(image, &info.phdr) != 0)
-    {
-        kprintf("elf: %s is dynamically linked (not supported: build it with -static)\n", path);
-        goto out;
-    }
+    find_phdr(image, &info.phdr);
+
+    if (info.phdr)
+        info.phdr += bias;
 
     result = -ENOMEM;
     pd = vmm_create_address_space();
@@ -455,7 +582,13 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
         goto out;
 
     /* Bad segments, or no memory for them. */
-    if (load_segments(pd, image, size, &image_end) != 0 || map_user_stack(pd) != 0)
+    if (load_segments(pd, image, size, bias, &image_end) != 0 || map_user_stack(pd) != 0)
+        goto out;
+
+    /* Dynamically linked: ld.so starts first and finds the program through the auxv. */
+    uint32_t start = entry;
+
+    if (dynamic && (result = load_interp(pd, interp, &info.base, &start)) != 0)
         goto out;
 
     result = -E2BIG;
@@ -467,7 +600,7 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
         out->exe[0] = '\0';
 
     out->pd = pd;
-    out->entry = entry;
+    out->entry = start;
     out->brk = PAGE_ALIGN_UP(image_end);
 
     pd = 0;     /* handed to the caller */

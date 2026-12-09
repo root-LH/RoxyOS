@@ -20,6 +20,7 @@
 
 /* File Type */
 #define ET_EXEC 2
+#define ET_DYN  3       /* position independent: a shared object, PIE or ld.so */
 
 /* Machine */
 #define EM_386 3

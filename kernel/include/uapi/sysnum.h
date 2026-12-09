@@ -71,6 +71,8 @@
 #define SYS_RT_SIGPROCMASK 175 /* rt_sigprocmask(how, &set, &old, 8)          */
 #define SYS_RT_SIGPENDING 176  /* rt_sigpending(&set, 8): blocked signals waiting */
 #define SYS_RT_SIGSUSPEND 179  /* rt_sigsuspend(&mask, 8): wait for a caught signal with mask set */
+#define SYS_PREAD64    180   /* pread64(fd, buf, len, off_lo, off_hi): file offset unchanged */
+#define SYS_PWRITE64   181   /* pwrite64(fd, buf, len, off_lo, off_hi)         */
 #define SYS_GETCWD     183   /* getcwd(buf, size) -> length with the NUL       */
 #define SYS_VFORK      190   /* vfork() = fork() (the address space is copied) */
 #define SYS_MMAP2      192   /* mmap2(addr, len, prot, flags, fd, pgoff): private copies */
@@ -97,7 +99,9 @@
 #define SYS_READLINKAT 305   /* readlinkat(dirfd, path, buf, size)             */
 #define SYS_FACCESSAT  307   /* faccessat(dirfd, path, mode, flags)            */
 #define SYS_SET_ROBUST_LIST 311  /* set_robust_list(head, len): accepted, not walked at exit */
+#define SYS_PIPE2      331   /* pipe2(fds, O_CLOEXEC | O_NONBLOCK)             */
 #define SYS_GETRANDOM  355   /* getrandom(buf, len, flags): never blocks       */
+#define SYS_MEMBARRIER 375   /* membarrier(cmd, 0): no-ops on one CPU          */
 #define SYS_STATX      383   /* statx(dirfd, path, flags, mask, &statx)        */
 #define SYS_CLOCK_GETTIME64 403  /* clock_gettime64(clock, &ts64)              */
 #define SYS_CLOCK_GETRES_TIME64 406  /* clock_getres_time64(clock, &ts64)      */

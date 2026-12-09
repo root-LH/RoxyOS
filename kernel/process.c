@@ -1054,6 +1054,10 @@ static int32_t process_sbrk(process_t *proc, int32_t increment)
         if ((last - first) / PAGE_SIZE > pmm_free_frame_count())
             return -ENOMEM;
 
+        /* The heap cannot grow into a mapping (mmap with an address hint, ld.so). */
+        if (last > first && vmm_find_free(proc->page_directory, first, last, last - first) != first)
+            return -ENOMEM;
+
         for (uint32_t va = first; va < last; va += PAGE_SIZE)
         {
             uint32_t frame = (uint32_t)pmm_alloc_frame();

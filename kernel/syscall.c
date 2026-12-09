@@ -229,6 +229,45 @@ static int32_t sys_read(registers_t *r)
 }
 
 /*
+ * pread64/pwrite64(fd, buf, len, offset low, offset high): at offset,
+ * leaving the file offset where it was. Only regular files seek.
+ */
+static int32_t do_pio(registers_t *r, int write)
+{
+    file_t *file = fd_get(process_current(), (int)r->ebx);
+
+    if (!file)
+        return -EBADF;
+
+    if (file->type != FILE_INODE || file->inode->type != INODE_FILE)
+        return file->type == FILE_INODE && file->inode->type == INODE_DIR ? -EISDIR : -ESPIPE;
+
+    /* A negative offset is invalid; past 2 GB is out of reach (file_seek's limit). */
+    if (r->edi != 0 || (int32_t)r->esi < 0)
+        return (int32_t)r->edi < 0 ? -EINVAL : -EFBIG;
+
+    /* The offset is borrowed for the transfer (a syscall is not preempted mid-way). */
+    uint32_t saved = file->offset;
+    int32_t n;
+
+    file->offset = r->esi;
+    n = write ? do_write((int)r->ebx, r->ecx, r->edx) : do_read((int)r->ebx, r->ecx, r->edx);
+    file->offset = saved;
+
+    return n;
+}
+
+static int32_t sys_pread64(registers_t *r)
+{
+    return do_pio(r, 0);
+}
+
+static int32_t sys_pwrite64(registers_t *r)
+{
+    return do_pio(r, 1);
+}
+
+/*
  * readv/writev(fd, iov, iovcnt): the buffers in order, as one call would
  * do them. Stops at the first short transfer; an error after some bytes
  * moved returns the count.
@@ -1020,21 +1059,29 @@ static int32_t sys_poll(registers_t *r)
 }
 
 /* pipe(int fds[2]): fds[0] is the read end, fds[1] the write end. */
-static int32_t sys_pipe(registers_t *r)
+/* pipe(fds) and pipe2(fds, flags): O_CLOEXEC, O_NONBLOCK on both ends. */
+static int32_t do_pipe(uint32_t ufds, uint32_t flags)
 {
     process_t *proc = process_current();
     file_t *read_end, *write_end;
+
+    if (flags & ~(O_CLOEXEC | O_NONBLOCK))
+        return -EINVAL;
+
     int err = file_pipe(&read_end, &write_end);
 
     if (err != 0)
         return err;
+
+    read_end->flags |= flags & O_NONBLOCK;
+    write_end->flags |= flags & O_NONBLOCK;
 
     int fds[2] = { fd_install(proc, read_end), -1 };
 
     if (fds[0] >= 0)
         fds[1] = fd_install(proc, write_end);
 
-    err = fds[1] < 0 ? -EMFILE : to_caller(r->ebx, fds, sizeof(fds));
+    err = fds[1] < 0 ? -EMFILE : to_caller(ufds, fds, sizeof(fds));
 
     if (err != 0)
     {
@@ -1051,7 +1098,38 @@ static int32_t sys_pipe(registers_t *r)
         return err;
     }
 
+    if (flags & O_CLOEXEC)
+        G(proc)->fd_flags[fds[0]] = G(proc)->fd_flags[fds[1]] = FD_CLOEXEC;
+
     return 0;
+}
+
+static int32_t sys_pipe(registers_t *r)
+{
+    return do_pipe(r->ebx, 0);
+}
+
+static int32_t sys_pipe2(registers_t *r)
+{
+    return do_pipe(r->ebx, r->ecx);
+}
+
+/*
+ * membarrier(cmd, flags): with one CPU every thread already sees the
+ * others' writes in order, so the barriers are no-ops.
+ */
+static int32_t sys_membarrier(registers_t *r)
+{
+    const uint32_t supported = MEMBARRIER_CMD_GLOBAL | MEMBARRIER_CMD_PRIVATE_EXPEDITED |
+                               MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED;
+
+    if (r->ecx != 0)
+        return -EINVAL;
+
+    if (r->ebx == MEMBARRIER_CMD_QUERY)
+        return (int32_t)supported;
+
+    return (r->ebx & supported) && !(r->ebx & (r->ebx - 1)) ? 0 : -EINVAL;
 }
 
 static int32_t sys_setpgid(registers_t *r)
@@ -2906,6 +2984,10 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_SET_THREAD_AREA] = sys_set_thread_area,
     [SYS_EXIT_GROUP]  = sys_exit_group,
     [SYS_CLONE]       = sys_clone,
+    [SYS_PREAD64]     = sys_pread64,
+    [SYS_PIPE2]       = sys_pipe2,
+    [SYS_MEMBARRIER]  = sys_membarrier,
+    [SYS_PWRITE64]    = sys_pwrite64,
     [SYS_FUTEX]       = sys_futex,
     [SYS_FUTEX_TIME64] = sys_futex_time64,
     [SYS_SET_ROBUST_LIST] = sys_set_robust_list,

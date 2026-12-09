@@ -136,8 +136,11 @@ int32_t process_mmap(process_t *proc, uint32_t addr, uint32_t len, uint32_t prot
     {
         addr &= ~(PAGE_SIZE - 1);
 
-        /* A hint is taken if the place is in the mmap area and free. */
-        if (addr >= USER_MMAP_BASE && addr <= USER_MMAP_END && USER_MMAP_END - addr >= len &&
+        /*
+         * A hint is taken if the place is free, anywhere below the mmap
+         * area's end (ld.so asks for a program's fixed address this way).
+         */
+        if (addr >= USER_SPACE_START && addr <= USER_MMAP_END && USER_MMAP_END - addr >= len &&
             vmm_find_free(pd, addr, addr + len, len) == addr)
             start = addr;
         else

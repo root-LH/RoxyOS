@@ -270,6 +270,9 @@ int process_signal_foreground(int sig);
  */
 int process_setpgid(uint32_t pid, uint32_t pgid);
 
+/* Is some live user process in group pgid? */
+int process_group_exists(uint32_t pgid);
+
 /*
  * brk(): moves proc's heap end to addr, mapping zeroed pages or freeing
  * them. Returns the end after the call: addr if it moved, the old end if

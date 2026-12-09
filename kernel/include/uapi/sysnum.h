@@ -103,7 +103,7 @@
 
 /* ---- RoxyOS-only calls ---- */
 #define SYS_ROXY_BASE      0x1000
-#define SYS_ROXY_GETKEY    (SYS_ROXY_BASE + 0)   /* getkey() -> raw key, no echo   */
+/* SYS_ROXY_BASE + 0 was getkey(): libc reads /dev/tty in raw mode now. */
 #define SYS_ROXY_SLEEP     (SYS_ROXY_BASE + 1)   /* sleep(milliseconds)            */
 #define SYS_ROXY_UPTIME    (SYS_ROXY_BASE + 2)   /* uptime() -> milliseconds since boot */
 #define SYS_ROXY_TCSETPGRP (SYS_ROXY_BASE + 3)   /* tcsetpgrp(pgid): group that gets Ctrl+C, 0 = none */

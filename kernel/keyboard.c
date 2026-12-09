@@ -3,12 +3,8 @@
 #include "include/printk.h"
 #include "include/vga.h"
 #include "include/string.h"
-#include "include/process.h"
-#include "include/scheduler.h"
-#include "include/cpu.h"
-#include "include/wait.h"
-#include "include/poll.h"
 #include "include/irq.h"
+#include "include/tty.h"
 
 #define KEYBOARD_DATA_PORT   0x60
 #define KEYBOARD_STATUS_PORT 0x64
@@ -104,59 +100,18 @@ int keyboard_modifiers(void)
     return mods;
 }
 
-#define KEYBOARD_QUEUE_SIZE 128
-static char keyboard_queue[KEYBOARD_QUEUE_SIZE];
-
-static volatile uint32_t keyboard_head = 0;
-static volatile uint32_t keyboard_tail = 0;
-
-static wait_queue_t keyboard_wq = WAIT_QUEUE_INIT;
-
-static void keyboard_queue_push(char c)
+/* A key's bytes, as the Linux console sends them, into the terminal. */
+static void send(const char *bytes)
 {
-    uint32_t next =
-        (keyboard_tail + 1) % KEYBOARD_QUEUE_SIZE;
-
-    if (next == keyboard_head)
-        return;
-
-    keyboard_queue[keyboard_tail] = c;
-    keyboard_tail = next;
-
-    wait_queue_wake_all(&keyboard_wq);
-    poll_wake();
+    tty_receive_str(bytes);
 }
 
-int keyboard_pending(void)
+static void send_key(unsigned char c)
 {
-    return keyboard_head != keyboard_tail;
-}
+    if (alt_left || alt_right)
+        tty_receive(27);    /* Alt+key: ESC prefix (meta) */
 
-int keyboard_read(int interruptible)
-{
-    uint32_t flags = irq_save();
-
-    while (keyboard_head == keyboard_tail)
-    {
-        if (wait_queue_sleep(&keyboard_wq, interruptible) < 0)
-        {
-            irq_restore(flags);
-            return -1;
-        }
-    }
-
-    char c = keyboard_queue[keyboard_head];
-
-    keyboard_head = (keyboard_head + 1) % KEYBOARD_QUEUE_SIZE;
-
-    irq_restore(flags);
-
-    return (unsigned char)c;
-}
-
-char keyboard_getchar(void)
-{
-    return (char)keyboard_read(0);
+    tty_receive(c);
 }
 
 void keyboard_init(void)
@@ -203,24 +158,24 @@ static void extended_key(uint8_t scancode)
 
     switch (scancode)
     {
-        case 0x4B: keyboard_queue_push(KEY_LEFT);   return;
-        case 0x4D: keyboard_queue_push(KEY_RIGHT);  return;
-        case 0x48: keyboard_queue_push(KEY_UP);     return;
-        case 0x50: keyboard_queue_push(KEY_DOWN);   return;
-        case 0x47: keyboard_queue_push(KEY_HOME);   return;
-        case 0x4F: keyboard_queue_push(KEY_END);    return;
+        case 0x4B: send("\033[D");  return;   /* arrows */
+        case 0x4D: send("\033[C");  return;
+        case 0x48: send("\033[A");  return;
+        case 0x50: send("\033[B");  return;
+        case 0x47: send("\033[1~"); return;   /* Home */
+        case 0x4F: send("\033[4~"); return;   /* End */
         case 0x53:
             /* Ctrl+Alt+Del */
             if ((ctrl_left || ctrl_right) && (alt_left || alt_right))
                 keyboard_reboot();
 
-            keyboard_queue_push(KEY_DELETE);
+            send("\033[3~");
             return;
-        case 0x49: keyboard_queue_push(KEY_PGUP);   return;
-        case 0x51: keyboard_queue_push(KEY_PGDN);   return;
-        case 0x52: keyboard_queue_push(KEY_INSERT); return;
-        case 0x1C: keyboard_queue_push('\n');       return;   /* keypad Enter */
-        case 0x35: keyboard_queue_push('/');        return;   /* keypad / */
+        case 0x49: send("\033[5~"); return;   /* PgUp */
+        case 0x51: send("\033[6~"); return;   /* PgDn */
+        case 0x52: send("\033[2~"); return;   /* Insert */
+        case 0x1C: send_key('\r');  return;   /* keypad Enter */
+        case 0x35: send_key('/');   return;   /* keypad / */
         default:   return;  /* includes the fake shifts around Print Screen */
     }
 }
@@ -307,23 +262,30 @@ void keyboard_handler(void *ctx)
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
             c == '[' || c == '\\' || c == ']')
             c = KEY_CTRL(c);
-        else if (c > ' ')
+        else if (c > ' ' && c < 0x80)
             return;     /* nothing to send for Ctrl+digit etc. */
-
-        /*
-         * Ctrl+C (SIGINT), Ctrl+Z (SIGTSTP) and Ctrl+\ (SIGQUIT) go to the
-         * foreground program instead of being typed.
-         */
-        int sig = c == KEY_CTRL('C') ? SIGINT :
-                  c == KEY_CTRL('Z') ? SIGTSTP :
-                  c == KEY_CTRL('\\') ? SIGQUIT : 0;
-
-        if (sig && process_signal_foreground(sig))
-        {
-            printk(sig == SIGINT ? "^C\n" : sig == SIGTSTP ? "^Z\n" : "^\\\n");
-            return;
-        }
     }
 
-    keyboard_queue_push(c);
+    /* Keys above 0x7F (keypad navigation) as escape sequences. */
+    switch (c)
+    {
+        case KEY_UP:     send("\033[A");  return;
+        case KEY_DOWN:   send("\033[B");  return;
+        case KEY_RIGHT:  send("\033[C");  return;
+        case KEY_LEFT:   send("\033[D");  return;
+        case KEY_HOME:   send("\033[1~"); return;
+        case KEY_INSERT: send("\033[2~"); return;
+        case KEY_DELETE: send("\033[3~"); return;
+        case KEY_END:    send("\033[4~"); return;
+        case KEY_PGUP:   send("\033[5~"); return;
+        case KEY_PGDN:   send("\033[6~"); return;
+    }
+
+    /* Enter sends CR and Backspace DEL, like the Linux console (ICRNL, VERASE). */
+    if (c == '\n')
+        c = '\r';
+    else if (c == '\b')
+        c = 0x7F;
+
+    send_key(c);
 }

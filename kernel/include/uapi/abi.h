@@ -383,8 +383,126 @@ struct iovec
 
 #define IOV_MAX 1024
 
-/* ioctl(): the console's size (tty only; anything else is -ENOTTY). */
-#define TIOCGWINSZ 0x5413
+/*
+ * ioctl() on the console (/dev/tty; anything else is -ENOTTY, except
+ * FIONBIO which works on every descriptor). Linux i386 numbers.
+ */
+#define TCGETS      0x5401      /* struct termios *            */
+#define TCSETS      0x5402      /* now                         */
+#define TCSETSW     0x5403      /* after output drains (= now)  */
+#define TCSETSF     0x5404      /* and throw away unread input  */
+#define TCSBRK      0x5409      /* tcdrain / tcsendbreak: no-op */
+#define TCXONC      0x540A      /* tcflow: no-op                */
+#define TCFLSH      0x540B      /* tcflush(TCIFLUSH, ...)       */
+#define TIOCSCTTY   0x540E      /* accepted, nothing to do      */
+#define TIOCGPGRP   0x540F      /* pid_t *: foreground group (0 = none) */
+#define TIOCSPGRP   0x5410      /* const pid_t *               */
+#define TIOCGWINSZ  0x5413      /* struct winsize *: 25 x 80    */
+#define TIOCSWINSZ  0x5414      /* ignored: the screen is fixed */
+#define FIONREAD    0x541B      /* int *: bytes read() would return now */
+#define TIOCNOTTY   0x5422      /* accepted, nothing to do      */
+#define FIONBIO     0x5421      /* const int *: O_NONBLOCK on/off */
+
+/* tcflush() / TCFLSH */
+#define TCIFLUSH  0
+#define TCOFLUSH  1
+#define TCIOFLUSH 2
+
+/* tcsetattr() actions (libc: TCSETS + action) */
+#define TCSANOW   0
+#define TCSADRAIN 1
+#define TCSAFLUSH 2
+
+/*
+ * Terminal settings: the Linux kernel's struct termios (TCGETS/TCSETS
+ * copy these 36 bytes; musl's bigger struct starts the same way).
+ */
+#define NCCS 19
+
+typedef unsigned char cc_t;
+typedef unsigned int speed_t;
+typedef unsigned int tcflag_t;
+
+struct termios
+{
+    tcflag_t c_iflag;
+    tcflag_t c_oflag;
+    tcflag_t c_cflag;
+    tcflag_t c_lflag;
+    cc_t c_line;
+    cc_t c_cc[NCCS];
+};
+
+/* c_cc[] */
+#define VINTR    0      /* ^C  SIGINT (ISIG)               */
+#define VQUIT    1      /* ^\  SIGQUIT                     */
+#define VERASE   2      /* DEL erase a character (ICANON)  */
+#define VKILL    3      /* ^U  erase the line              */
+#define VEOF     4      /* ^D  end of file / hand over the line */
+#define VTIME    5      /* raw: timeout, tenths of a second */
+#define VMIN     6      /* raw: bytes a read waits for     */
+#define VSWTC    7
+#define VSTART   8
+#define VSTOP    9
+#define VSUSP    10     /* ^Z  SIGTSTP                      */
+#define VEOL     11     /* extra end of line (0 = none)    */
+#define VREPRINT 12     /* ^R  type the line again (IEXTEN) */
+#define VDISCARD 13
+#define VWERASE  14     /* ^W  erase a word (IEXTEN)       */
+#define VLNEXT   15     /* ^V  next character literally (IEXTEN) */
+#define VEOL2    16
+
+/* c_iflag (octal, as Linux) */
+#define IGNBRK  0000001
+#define BRKINT  0000002
+#define IGNPAR  0000004
+#define PARMRK  0000010
+#define INPCK   0000020
+#define ISTRIP  0000040     /* clear the 8th bit           */
+#define INLCR   0000100     /* NL -> CR                    */
+#define IGNCR   0000200     /* drop CR                     */
+#define ICRNL   0000400     /* CR -> NL (Enter sends CR)   */
+#define IUCLC   0001000
+#define IXON    0002000     /* accepted; no flow control   */
+#define IXANY   0004000
+#define IXOFF   0010000
+#define IMAXBEL 0020000
+#define IUTF8   0040000
+
+/* c_oflag */
+#define OPOST   0000001     /* process output ...          */
+#define OLCUC   0000002
+#define ONLCR   0000004     /* ... NL -> CR NL (else NL only moves down) */
+#define OCRNL   0000010
+#define ONOCR   0000020
+#define ONLRET  0000040
+
+/* c_cflag: stored, nothing to set on a screen */
+#define CSIZE   0000060
+#define CS8     0000060
+#define CSTOPB  0000100
+#define CREAD   0000200
+#define PARENB  0000400
+#define HUPCL   0002000
+#define CLOCAL  0004000
+#define CBAUD   0010017
+#define B0      0000000
+#define B9600   0000015
+#define B38400  0000017
+
+/* c_lflag */
+#define ISIG    0000001     /* VINTR/VQUIT/VSUSP send signals    */
+#define ICANON  0000002     /* lines, with erase/kill/EOF        */
+#define ECHO    0000010
+#define ECHOE   0000020     /* erase shown as "\b \b"            */
+#define ECHOK   0000040
+#define ECHONL  0000100     /* echo NL even without ECHO         */
+#define NOFLSH  0000200     /* keep the input after a signal key */
+#define TOSTOP  0000400
+#define ECHOCTL 0001000     /* control characters shown as ^X    */
+#define ECHOPRT 0002000
+#define ECHOKE  0004000
+#define IEXTEN  0100000     /* VWERASE, VREPRINT, VLNEXT          */
 
 struct winsize
 {

@@ -5,7 +5,7 @@
 #include "include/cpu.h"
 #include "include/rtc.h"
 #include "include/net/socket.h"
-#include "include/keyboard.h"
+#include "include/tty.h"
 #include "include/devfs.h"
 
 static file_t file_table[MAX_OPEN_FILES];
@@ -186,9 +186,8 @@ int file_read(file_t *file, void *buf, uint32_t len)
     if (inode->type == INODE_DIR)
         return -EISDIR;
 
-    /* The console reads a whole line once it starts: only "no key yet" can be refused. */
-    if (nonblocking(file) && devfs_is_tty(inode) && !keyboard_pending())
-        return -EAGAIN;
+    if (devfs_is_tty(inode))
+        return tty_read(buf, len, nonblocking(file));
 
     int n = inode->fs->ops->read(inode, file->offset, buf, len);
 
@@ -237,7 +236,7 @@ int file_poll(file_t *file)
 
         case FILE_INODE:
             if (devfs_is_tty(file->inode))
-                return (keyboard_pending() ? POLLIN : 0) | POLLOUT;
+                return (tty_readable() ? POLLIN : 0) | POLLOUT;
 
             return POLLIN | POLLOUT;    /* files and the other devices never wait */
 

@@ -1,7 +1,5 @@
 #include "../include/devfs.h"
-#include "../include/keyboard.h"
-#include "../include/console.h"
-#include "../include/vga.h"
+#include "../include/tty.h"
 #include "../include/printk.h"
 #include "../include/string.h"
 #include "../include/rtc.h"
@@ -26,50 +24,6 @@ static fs_t devfs;
 
 /* Not in the inode cache: these live as long as the kernel. */
 static inode_t dev_inodes[DEV_COUNT];
-
-/* Cooked console input: echo, backspace editing, returns after '\n'. */
-static int tty_read(char *buf, uint32_t len)
-{
-    uint32_t n = 0;
-
-    while (n < len)
-    {
-        int c = keyboard_read(1);
-
-        if (c < 0)
-            return n ? (int)n : -EINTR;     /* killed while waiting */
-
-        if (c == '\b')
-        {
-            if (n > 0)
-            {
-                n--;
-                vga_backspace();
-            }
-            continue;
-        }
-
-        /* Ctrl+D: end of file on an empty line, otherwise hand over the line so far. */
-        if (c == KEY_CTRL('D'))
-        {
-            if (n == 0)
-                return 0;
-            break;
-        }
-
-        /* Arrow keys have no meaning in a plain line. */
-        if (c >= 0x80)
-            continue;
-
-        buf[n++] = (char)c;
-        console_putchar((char)c);
-
-        if (c == '\n')
-            break;
-    }
-
-    return (int)n;
-}
 
 int devfs_is_tty(const inode_t *inode)
 {
@@ -150,7 +104,7 @@ static int dev_read(inode_t *inode, uint32_t offset, void *buf, uint32_t len)
 
     switch (inode->ino)
     {
-        case DEV_TTY:  return tty_read(buf, len);
+        case DEV_TTY:  return tty_read(buf, len, 0);  /* file_read calls tty_read itself */
         case DEV_NULL: return 0;
         case DEV_ZERO: memset(buf, 0, len); return (int)len;
         default:       return -EISDIR;
@@ -164,8 +118,7 @@ static int dev_write(inode_t *inode, uint32_t offset, const void *buf, uint32_t 
     switch (inode->ino)
     {
         case DEV_TTY:
-            printk_write(buf, len);
-            return (int)len;
+            return tty_write(buf, len);
 
         case DEV_NULL:
         case DEV_ZERO:

@@ -254,6 +254,19 @@ uint16_t console_get_input_start_y(void)
     return input_start_y;
 }
 
+void console_linefeed(void)
+{
+    uint16_t x = vga_get_cursor_x();
+
+    vga_putchar('\n');
+    vga_set_cursor(x, vga_get_cursor_y());
+}
+
+int console_idle(void)
+{
+    return state == ST_NORMAL;
+}
+
 void console_scroll_notify(void)
 {
     if (input_start_y > 0)

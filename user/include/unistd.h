@@ -78,9 +78,11 @@ int kill(pid_t pid, int sig);
 
 /*
  * Process groups. Ctrl+C (SIGINT), Ctrl+Z (SIGTSTP) and Ctrl+\ (SIGQUIT)
- * go to every process in the console's foreground group; with none (0)
- * they arrive as keys (KEY_CTRL('C'), ...) instead. setpgid(0, 0) makes
- * the caller lead a group of its own.
+ * go to every process in the console's foreground group (while the
+ * terminal has ISIG, see <termios.h>); with none (0) they arrive as input
+ * instead. setpgid(0, 0) makes the caller lead a group of its own.
+ * These two are RoxyOS's (no fd, 0 allowed); ioctl(fd, TIOCSPGRP) is the
+ * Linux way.
  */
 int setpgid(pid_t pid, pid_t pgid);
 pid_t getpgid(pid_t pid);
@@ -103,10 +105,18 @@ int chdir(const char *path);
 char *getcwd(char *buf, size_t size);
 
 /*
- * One raw key from the keyboard, without echo or line editing: ASCII, or
- * a KEY_* code (abi.h) for arrows and the like. -1 if killed while waiting.
+ * One key from the terminal (/dev/tty, even when stdin is a pipe), without
+ * echo or line editing: ASCII (Enter '\n', Backspace '\b', Ctrl+C 3 ...), or
+ * a KEY_* code (abi.h) for the escape sequences of arrows and the like.
+ * -1 if a signal handler cut the wait short (EINTR) or there is no terminal.
+ *
+ * The first call switches the terminal to raw mode (termios: no ICANON,
+ * ECHO, ISIG) and it stays so between calls, so keys typed meanwhile are
+ * neither echoed nor held for a line. getkey_done() puts the settings back
+ * as they were (exit() does too); call it before running other programs.
  */
 int getkey(void);
+void getkey_done(void);
 
 void _exit(int code) __attribute__((noreturn));
 

@@ -83,6 +83,7 @@ SYSCALL(getpgid,     SYS_GETPGID)    /* pid (0 = self) */
 SYSCALL(socketcall,  SYS_SOCKETCALL) /* SOCKOP_*, args[] (lib/socket.c) */
 SYSCALL(poll,        SYS_POLL)       /* fds, nfds, timeout_ms -> ready count */
 SYSCALL(fcntl,       SYS_FCNTL)      /* fd, F_*, arg */
+SYSCALL(ioctl,       SYS_IOCTL)      /* fd, request, arg */
 SYSCALL(pause,       SYS_PAUSE)      /* -> -1, errno EINTR after a handler */
 SYSCALL_RAW(alarm,   SYS_ALARM)      /* seconds -> seconds left on the old alarm */
 
@@ -125,7 +126,6 @@ __sig_restore_rt:
     int $0x80
 
 /* RoxyOS-only calls */
-SYSCALL(getkey,      SYS_ROXY_GETKEY)     /* raw key, no echo */
 SYSCALL(sys_sleep,   SYS_ROXY_SLEEP)      /* milliseconds */
 SYSCALL_RAW(uptime_ms, SYS_ROXY_UPTIME)
 SYSCALL(tcsetpgrp,   SYS_ROXY_TCSETPGRP)  /* pgid that gets Ctrl+C (0 = none) */

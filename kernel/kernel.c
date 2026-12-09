@@ -6,6 +6,7 @@
 #include "include/pit.h"
 #include "include/timer.h"
 #include "include/keyboard.h"
+#include "include/tty.h"
 #include "include/shell.h"
 #include "include/memory.h"
 #include "include/string.h"
@@ -53,6 +54,7 @@ void kernel_main(void)
     pit_init(PIT_HZ);
 
     /* Drivers */
+    tty_init();
     keyboard_init();
     rtc_init();
     pci_init();

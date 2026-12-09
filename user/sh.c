@@ -1375,6 +1375,10 @@ static int job_wait(int j)
 
     if (job->stopped)
     {
+        /* The terminal echoed ^Z and no newline (as on Linux). */
+        if (stop_sig == SIGTSTP)
+            putchar('\n');
+
         job_print(j, "Stopped");
         return 128 + (stop_sig ? stop_sig : SIGTSTP);
     }
@@ -1384,8 +1388,10 @@ static int job_wait(int j)
 
     interrupted = sig == SIGINT || sig == SIGQUIT || sig == SIGKILL;
 
-    /* Like other shells: say why, except for Ctrl+C and a broken pipe. */
-    if (sig && sig != SIGINT && sig != SIGPIPE)
+    /* Like other shells: say why, except for Ctrl+C (just end the ^C line) and a broken pipe. */
+    if (sig == SIGINT)
+        putchar('\n');
+    else if (sig && sig != SIGPIPE)
         printf("%s\n", strsignal(sig));
 
     job_free(j);
@@ -2597,7 +2603,11 @@ int main(int argc, char **argv)
     {
         reap_jobs();
 
-        if (read_line(line) != 0)
+        int eof = read_line(line);
+
+        getkey_done();      /* commands get the terminal as it was (lines, echo) */
+
+        if (eof)
             break;
 
         run_line(line);

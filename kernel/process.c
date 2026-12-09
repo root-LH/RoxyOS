@@ -730,6 +730,24 @@ int process_signal_foreground(int sig)
     return count;
 }
 
+int process_group_exists(uint32_t pgid)
+{
+    uint32_t flags = irq_save();
+    int found = 0;
+
+    for (int i = 0; i < MAX_PROCESS && !found; i++)
+    {
+        process_t *proc = &process_table[i];
+
+        found = proc->state != PROCESS_UNUSED && proc->state != PROCESS_EXITED &&
+                proc->type == PROCESS_USER && proc->pgid == pgid;
+    }
+
+    irq_restore(flags);
+
+    return found;
+}
+
 int process_setpgid(uint32_t pid, uint32_t pgid)
 {
     process_t *self = current_process;

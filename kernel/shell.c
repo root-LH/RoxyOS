@@ -4,6 +4,7 @@
 #include "include/vga.h"
 #include "include/vfs.h"
 #include "include/keyboard.h"
+#include "include/tty.h"
 #include "include/ata.h"
 #include "include/elf_loader.h"
 #include "include/console.h"
@@ -217,7 +218,10 @@ static const char *shell_readline(void)
 
     while (1)
     {
-        int c = (unsigned char)keyboard_getchar();
+        int c = tty_getkey();
+
+        if (c < 0)
+            continue;
 
         if (c == KEY_LEFT)
         {
@@ -386,6 +390,8 @@ void shell_task(void)
         shell_print_prompt();
 
         const char *line = shell_readline();
+
+        tty_getkey_done();      /* programs it starts get the normal settings */
 
         shell_execute(line);
     }

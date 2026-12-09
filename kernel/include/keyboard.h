@@ -17,11 +17,11 @@
 
 void keyboard_init(void);
 /*
- * IRQ1. Besides queueing keys: Ctrl+C kills the foreground program (see
- * process_interrupt_foreground) and is only queued when there is none,
- * Ctrl+Alt+Del reboots.
+ * IRQ1 (registered by keyboard_init): each key goes to the terminal
+ * (tty_receive) as the bytes the Linux console sends: Enter CR, Backspace
+ * DEL, arrows ESC [ A..D, Home/Insert/Delete/End/PgUp/PgDn ESC [ 1..6 ~,
+ * Alt+key ESC key. Ctrl+Alt+Del reboots.
  */
-/* IRQ1 (registered by keyboard_init) */
 void keyboard_handler(void *ctx);
 
 /* Shift/Ctrl/Alt/CapsLock state right now (KEYMOD_*). */
@@ -29,16 +29,4 @@ int keyboard_modifiers(void);
 
 /* Resets the machine through the keyboard controller. */
 void keyboard_reboot(void) __attribute__((noreturn));
-/* Blocks until a key is available. */
-char keyboard_getchar(void);
-
-/*
- * Same, but returns the key as 0~255 (KEY_* codes are >= 0x80), or -1 when
- * interruptible and the calling process is killed while waiting.
- */
-int keyboard_read(int interruptible);
-
-/* Is a key waiting (keyboard_read would not block)? */
-int keyboard_pending(void);
-
 #endif

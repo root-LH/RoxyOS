@@ -2,6 +2,7 @@
 #include "include/isr.h"
 #include "include/printk.h"
 #include "include/keyboard.h"
+#include "include/tty.h"
 #include "include/vfs.h"
 #include "include/file.h"
 #include "include/process.h"
@@ -275,27 +276,112 @@ static int32_t sys_writev(registers_t *r)
     return vector_io(r, 1);
 }
 
-/* ioctl(fd, request, arg): only the console's size so far (TIOCGWINSZ); termios is ROADMAP 9B/L4. */
+/*
+ * ioctl(fd, request, arg): FIONBIO on any descriptor; termios, the
+ * foreground group, the window size and FIONREAD on the console (abi.h).
+ */
 static int32_t sys_ioctl(registers_t *r)
 {
     file_t *file = fd_get(process_current(), (int)r->ebx);
+    uint32_t request = r->ecx, arg = r->edx;
+    int err;
 
     if (!file)
         return -EBADF;
 
-    int tty = file->type == FILE_INODE && devfs_is_tty(file->inode);
-
-    if (tty && r->ecx == TIOCGWINSZ)
+    if (request == FIONBIO)
     {
-        struct winsize ws = { VGA_HEIGHT, VGA_WIDTH, 0, 0 };
+        int on;
 
-        return to_caller(r->edx, &ws, sizeof(ws));
+        if ((err = from_caller(&on, arg, sizeof(on))) != 0)
+            return err;
+
+        file->flags = on ? file->flags | O_NONBLOCK : file->flags & ~O_NONBLOCK;
+        return 0;
     }
 
-    if (tty)
-        klog("[ioctl] pid %u: tty request 0x%x not supported\n", process_current()->pid, r->ecx);
+    if (file->type != FILE_INODE || !devfs_is_tty(file->inode))
+        return -ENOTTY;
 
-    return -ENOTTY;
+    switch (request)
+    {
+        case TCGETS:
+        {
+            struct termios t;
+
+            tty_get_termios(&t);
+            return to_caller(arg, &t, sizeof(t));
+        }
+
+        case TCSETS:
+        case TCSETSW:
+        case TCSETSF:
+        {
+            struct termios t;
+
+            if ((err = from_caller(&t, arg, sizeof(t))) != 0)
+                return err;
+
+            tty_set_termios(&t, request == TCSETSF);
+            return 0;
+        }
+
+        case TCFLSH:
+            if (arg > TCIOFLUSH)
+                return -EINVAL;
+            if (arg != TCOFLUSH)
+                tty_flush_input();
+            return 0;
+
+        case TIOCGPGRP:
+        {
+            int32_t pgid = (int32_t)process_get_foreground();
+
+            return to_caller(arg, &pgid, sizeof(pgid));
+        }
+
+        case TIOCSPGRP:
+        {
+            int32_t pgid;
+
+            if ((err = from_caller(&pgid, arg, sizeof(pgid))) != 0)
+                return err;
+
+            if (pgid <= 0)
+                return -EINVAL;
+
+            if (!process_group_exists((uint32_t)pgid))
+                return -EPERM;
+
+            process_set_foreground((uint32_t)pgid);
+            return 0;
+        }
+
+        case TIOCGWINSZ:
+        {
+            struct winsize ws = { VGA_HEIGHT, VGA_WIDTH, 0, 0 };
+
+            return to_caller(arg, &ws, sizeof(ws));
+        }
+
+        case FIONREAD:
+        {
+            int n = tty_input_count();
+
+            return to_caller(arg, &n, sizeof(n));
+        }
+
+        case TIOCSWINSZ:        /* the screen is what it is */
+        case TCSBRK:
+        case TCXONC:
+        case TIOCSCTTY:
+        case TIOCNOTTY:
+            return 0;
+
+        default:
+            klog("[ioctl] pid %u: tty request 0x%x not supported\n", process_current()->pid, request);
+            return -ENOTTY;
+    }
 }
 
 /* mmap2(addr, len, prot, flags, fd, pgoff): arguments in ebx, ecx, edx, esi, edi, ebp. */
@@ -349,15 +435,6 @@ static int32_t sys_set_tid_address(registers_t *r)
     proc->clear_child_tid = r->ebx;
 
     return (int32_t)proc->pid;
-}
-
-static int32_t sys_getchar(registers_t *r)
-{
-    (void)r;
-
-    int c = keyboard_read(1);
-
-    return c < 0 ? -EINTR : c;
 }
 
 static int32_t sys_open(registers_t *r)
@@ -2614,7 +2691,6 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
 /* RoxyOS-only calls, from SYS_ROXY_BASE. */
 static const syscall_fn roxy_syscall_table[SYSCALL_ROXY_COUNT] =
 {
-    [SYS_ROXY_GETKEY - SYS_ROXY_BASE]    = sys_getchar,
     [SYS_ROXY_SLEEP - SYS_ROXY_BASE]     = sys_sleep,
     [SYS_ROXY_UPTIME - SYS_ROXY_BASE]    = sys_uptime,
     [SYS_ROXY_TCSETPGRP - SYS_ROXY_BASE] = sys_tcsetpgrp,

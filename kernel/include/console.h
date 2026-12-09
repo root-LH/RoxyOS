@@ -14,4 +14,10 @@ uint16_t console_get_input_start_y(void);
 
 void console_scroll_notify(void);
 
+/* Line feed only: down one line (scrolling at the bottom), same column. */
+void console_linefeed(void);
+
+/* Not inside an escape sequence: another writer's bytes may go out now. */
+int console_idle(void);
+
 #endif

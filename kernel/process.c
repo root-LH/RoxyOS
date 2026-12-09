@@ -9,6 +9,7 @@
 #include "include/cpu.h"
 #include "include/file.h"
 #include "include/memory.h"
+#include "include/futex.h"
 
 #include "include/printk.h"
 
@@ -115,6 +116,8 @@ static process_t *process_alloc(process_type_t type)
         memset(proc, 0, sizeof(process_t));
 
         proc->pid = type == PROCESS_USER ? next_user_pid++ : next_kernel_pid++;
+        proc->group = proc;
+        proc->nr_threads = 1;
         proc->pgid = type == PROCESS_USER ? proc->pid : 0;
         proc->type = type;
         proc->state = PROCESS_READY;
@@ -194,24 +197,29 @@ process_t *process_create_user(uint32_t *page_directory,
     return proc;
 }
 
-int process_fork(registers_t *frame)
+/*
+ * A new process copying the calling thread (self) and its group: memory,
+ * heap break, descriptors, directories, handlers. Not yet scheduled; it
+ * resumes from frame with eax = 0. 0 with *err set on failure.
+ */
+static process_t *copy_process(process_t *self, registers_t *frame, int *err)
 {
-    process_t *parent = current_process;
-
-    if (!parent || parent->type != PROCESS_USER)
-        return -EPERM;
-
-    uint32_t *pd = vmm_clone_address_space(parent->page_directory);
+    process_t *parent = G(self);
+    uint32_t *pd = vmm_clone_address_space(self->page_directory);
 
     if (!pd)
-        return -ENOMEM;
+    {
+        *err = -ENOMEM;
+        return 0;
+    }
 
     process_t *child = process_alloc(PROCESS_USER);
 
     if (!child)
     {
         vmm_destroy_address_space(pd);
-        return -EAGAIN;     /* process table full */
+        *err = -EAGAIN;     /* process table full */
+        return 0;
     }
 
     child->page_directory = pd;
@@ -219,27 +227,145 @@ int process_fork(registers_t *frame)
     child->brk = parent->brk;
     child->parent = parent;
     child->pgid = parent->pgid;
-    memcpy(child->name, parent->name, PROCESS_NAME_LEN);
+    memcpy(child->name, self->name, PROCESS_NAME_LEN);
     strcpy(child->cwd, parent->cwd);
     strcpy(child->exe, parent->exe);
 
     fd_copy(child, parent);
-    fpu_copy(child, parent);
-    memcpy(child->tls, parent->tls, sizeof(child->tls));
+    fpu_copy(child, self);
+    memcpy(child->tls, self->tls, sizeof(child->tls));
     memcpy(child->sig_actions, parent->sig_actions, sizeof(child->sig_actions));
-    memcpy(child->sig_mask, parent->sig_mask, sizeof(child->sig_mask));
+    memcpy(child->sig_mask, self->sig_mask, sizeof(child->sig_mask));
     /* Pending signals and the interval timer are not inherited. */
     child->umask = parent->umask;
 
-    /* The child resumes from the same int 0x80, with fork() returning 0. */
     *child->trapframe = *frame;
     child->trapframe->eax = 0;
 
-    klog("[proc] pid %u forked pid %u\n", parent->pid, child->pid);
+    return child;
+}
+
+int process_fork(registers_t *frame)
+{
+    process_t *self = current_process;
+    int err;
+
+    if (!self || self->type != PROCESS_USER)
+        return -EPERM;
+
+    process_t *child = copy_process(self, frame, &err);
+
+    if (!child)
+        return err;
+
+    klog("[proc] pid %u forked pid %u\n", self->pid, child->pid);
 
     scheduler_add(child);
 
     return (int)child->pid;
+}
+
+/* A new thread in self's group, resuming from frame with eax = 0. */
+static process_t *new_thread(process_t *self, registers_t *frame, int *err)
+{
+    process_t *leader = G(self);
+    process_t *t = process_alloc(PROCESS_USER);
+
+    if (!t)
+    {
+        *err = -EAGAIN;
+        return 0;
+    }
+
+    t->group = leader;
+    t->nr_threads = 0;
+    t->page_directory = self->page_directory;
+    t->pgid = leader->pgid;
+    memcpy(t->name, self->name, PROCESS_NAME_LEN);
+
+    fpu_copy(t, self);
+    memcpy(t->tls, self->tls, sizeof(t->tls));
+    memcpy(t->sig_mask, self->sig_mask, sizeof(t->sig_mask));
+
+    *t->trapframe = *frame;
+    t->trapframe->eax = 0;
+
+    leader->nr_threads++;
+
+    return t;
+}
+
+int process_clone(registers_t *frame, uint32_t flags, uint32_t stack,
+                  uint32_t ptid, struct user_desc *tls, uint32_t ctid)
+{
+    process_t *self = current_process;
+    process_t *child;
+    int err = 0;
+
+    if (!self || self->type != PROCESS_USER)
+        return -EPERM;
+
+    /* As Linux: a thread shares the handlers, which needs shared memory. */
+    if (((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND)) ||
+        ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)))
+        return -EINVAL;
+
+    if ((flags & CLONE_THREAD) && (flags & (CLONE_FS | CLONE_FILES)) != (CLONE_FS | CLONE_FILES))
+    {
+        klog("[clone] pid %u: a thread without CLONE_FS|CLONE_FILES is not supported\n", self->pid);
+        return -EINVAL;
+    }
+
+    uint32_t irq = irq_save();
+
+    child = flags & CLONE_THREAD ? new_thread(self, frame, &err) : copy_process(self, frame, &err);
+
+    if (!child)
+    {
+        irq_restore(irq);
+        return err;
+    }
+
+    if (stack)
+        child->trapframe->useresp = stack;
+
+    if (flags & CLONE_SETTLS)
+    {
+        err = process_set_thread_area(child, child->trapframe, tls);
+
+        /* The thread's %gs: the entry just set (musl loads it itself too). */
+        if (err == 0)
+            child->trapframe->gs = (tls->entry_number << 3) | 3;
+    }
+
+    uint32_t tid = child->pid;
+
+    if (err == 0 && (flags & CLONE_PARENT_SETTID) &&
+        copy_to_user(self->page_directory, ptid, &tid, sizeof(tid)) != 0)
+        err = -EFAULT;
+
+    if (err == 0 && (flags & CLONE_CHILD_SETTID) &&
+        copy_to_user(child->page_directory, ctid, &tid, sizeof(tid)) != 0)
+        err = -EFAULT;
+
+    if (err != 0)
+    {
+        /* Never ran: just end it (a thread is reaped by itself, a process by us). */
+        process_kill(child, 0);
+        child->parent = 0;
+        irq_restore(irq);
+        return err;
+    }
+
+    if (flags & CLONE_CHILD_CLEARTID)
+        child->clear_child_tid = ctid;
+
+    klog("[proc] pid %u: new %s %u\n", self->pid, flags & CLONE_THREAD ? "thread" : "process", tid);
+
+    scheduler_add(child);
+    irq_restore(irq);
+
+    return (int)tid;
 }
 
 int process_waitpid(int pid, int *status, int options)
@@ -248,6 +374,8 @@ int process_waitpid(int pid, int *status, int options)
 
     if (!self)
         return -ECHILD;
+
+    self = G(self);     /* any thread waits for the process's children */
 
     uint32_t flags = irq_save();
 
@@ -281,7 +409,8 @@ int process_waitpid(int pid, int *status, int options)
                 return (int)child->pid;
             }
 
-            if (child->state != PROCESS_EXITED)
+            /* A child's group is over once its last thread has exited. */
+            if (child->state != PROCESS_EXITED || child->nr_threads > 0)
                 continue;
 
             int child_pid = (int)child->pid;
@@ -372,6 +501,34 @@ static int is_caught(const struct k_sigaction *act)
     return act->handler != SIG_DFL && act->handler != SIG_IGN;
 }
 
+/* The group has a thread left (an ended group is not signalled). */
+static int group_alive(process_t *leader)
+{
+    return leader->nr_threads > 0;
+}
+
+/* Every thread of leader's group that has not exited. */
+#define for_each_thread(t, leader) \
+    for (process_t *t = process_table; t < process_table + MAX_PROCESS; t++) \
+        if (t->state != PROCESS_UNUSED && t->state != PROCESS_EXITED && G(t) == (leader))
+
+/*
+ * Ends the whole group of leader: exit_group, or a signal whose default
+ * is to end the process (sig != 0). The first reason is the status.
+ */
+static void terminate_group(process_t *leader, int code, int sig)
+{
+    if (!leader->group_exiting)
+    {
+        leader->group_exiting = 1;
+        leader->group_code = code;
+        leader->group_term_sig = sig;
+    }
+
+    for_each_thread(t, leader)
+        terminate(t, sig ? 128 + sig : code);
+}
+
 /* A sleep that a signal may cut short ends now: the syscall fails with -EINTR. */
 static void interrupt_sleep(process_t *proc)
 {
@@ -383,7 +540,7 @@ static void interrupt_sleep(process_t *proc)
     }
 }
 
-/* Leaves sig pending on proc until it is delivered (signal_deliver). */
+/* Leaves sig pending on thread proc until it is delivered (signal_deliver). */
 static void queue_signal(process_t *proc, int sig, const sig_source_t *src)
 {
     proc->sig_pending |= sig_bit(sig);
@@ -398,11 +555,11 @@ static int is_stop_signal(int sig)
     return sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU;
 }
 
-static void signal_process(process_t *proc, int sig, const sig_source_t *src);
+static void deliver(process_t *leader, process_t *target, int sig, const sig_source_t *src);
 
 /*
- * Tells proc's parent that proc exited, was killed, stopped or continued
- * (SIGCHLD, CLD_*), and wakes it if it waits.
+ * Tells proc's parent that proc (a group leader) exited, was killed,
+ * stopped or continued (SIGCHLD, CLD_*), and wakes it if it waits.
  */
 static void notify_parent(process_t *proc, int code, int status)
 {
@@ -417,94 +574,153 @@ static void notify_parent(process_t *proc, int code, int status)
     {
         sig_source_t src = { code, proc->pid, status, 0 };
 
-        if (parent->state != PROCESS_EXITED && parent->type == PROCESS_USER)
-            signal_process(parent, SIGCHLD, &src);
+        if (group_alive(parent) && parent->type == PROCESS_USER)
+            deliver(parent, 0, SIGCHLD, &src);
     }
 
     wait_queue_wake_all(&parent->child_wq);
 }
 
-/* Freezes proc where it is (in user mode) and tells its parent. */
+/*
+ * Freezes thread proc where it is (in user mode). Once every thread of
+ * the group is stopped, the parent hears about it.
+ */
 static void stop_now(process_t *proc, int sig)
 {
+    process_t *leader = G(proc);
+    int all = 1;
+
     proc->sig_stop = 0;
     proc->stopped = 1;
     proc->stop_sig = sig;
-    proc->stop_reported = 0;
 
     klog("[proc] pid %u stopped (signal %d)\n", proc->pid, sig);
 
-    notify_parent(proc, CLD_STOPPED, sig);
+    for_each_thread(t, leader)
+        all &= t->stopped;
+
+    /* waitpid looks at the leader: report the stop only when it is complete. */
+    leader->stop_sig = sig;
+    leader->stop_reported = !all;
+
+    if (all)
+        notify_parent(leader, CLD_STOPPED, sig);
 
     if (proc == current_process)
         scheduler_request_resched();
 }
 
+/* Stops thread proc now (user mode) or on its way out of the kernel. */
+static void stop_thread(process_t *proc, int sig)
+{
+    if (proc->stopped || proc->killed)
+        return;
+
+    if ((proc->trapframe->cs & 3) == 3)
+    {
+        stop_now(proc, sig);
+        return;
+    }
+
+    /* Inside a syscall: it stops on the way out (process_syscall_exit). */
+    proc->sig_stop = sig;
+    interrupt_sleep(proc);
+}
+
 /*
- * The default action of sig on a live user process: ignore, stop or end
- * it. Interrupts are off.
+ * The default action of sig, which thread proc took: ignore, stop the
+ * group or end it. Interrupts are off.
  */
 static void default_action(process_t *proc, int sig)
 {
+    process_t *leader = G(proc);
+
     if (is_stop_signal(sig))
     {
-        if (proc->stopped || proc->killed)
-            return;
-
-        if ((proc->trapframe->cs & 3) == 3)
-        {
-            stop_now(proc, sig);
-            return;
-        }
-
-        /* Inside a syscall: it stops on the way out (process_syscall_exit). */
-        proc->sig_stop = sig;
-        interrupt_sleep(proc);
+        for_each_thread(t, leader)
+            stop_thread(t, sig);
         return;
     }
 
     if (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT)
         return;
 
-    terminate(proc, 128 + sig);
+    terminate_group(leader, 0, sig);
 }
 
 /*
- * Sends sig to one live user process. Interrupts are off. SIGKILL ends it
- * and SIGCONT continues it whatever its handlers say; otherwise a caught
- * or blocked signal waits to be delivered, an ignored one is dropped and
- * the rest take their default action now.
+ * The thread that takes a signal sent to the whole process: the leader
+ * if it is running and does not block sig, else the first such thread,
+ * else (all block it) the first thread, where it waits.
  */
-static void signal_process(process_t *proc, int sig, const sig_source_t *src)
+static process_t *pick_thread(process_t *leader, int sig)
 {
-    if (sig == 0)
+    process_t *first = 0;
+
+    if (leader->state != PROCESS_EXITED && !(leader->sig_mask[0] & sig_bit(sig)))
+        return leader;
+
+    for_each_thread(t, leader)
+    {
+        if (!(t->sig_mask[0] & sig_bit(sig)))
+            return t;
+
+        if (!first)
+            first = t;
+    }
+
+    return first;
+}
+
+/*
+ * Sends sig to the live user process (group) of leader: to thread target,
+ * or (target 0) to whichever thread pick_thread chooses. Interrupts are
+ * off. SIGKILL ends the group and SIGCONT continues it whatever the
+ * handlers say; otherwise a caught or blocked signal waits to be
+ * delivered, an ignored one is dropped and the rest take their default
+ * action now.
+ */
+static void deliver(process_t *leader, process_t *target, int sig, const sig_source_t *src)
+{
+    if (sig == 0 || !group_alive(leader))
         return;
 
     if (sig == SIGKILL)
     {
-        terminate(proc, 128 + SIGKILL);
+        terminate_group(leader, 0, SIGKILL);
         return;
     }
 
-    struct k_sigaction *act = &proc->sig_actions[sig];
+    struct k_sigaction *act = &leader->sig_actions[sig];
+    const uint32_t stops = sig_bit(SIGSTOP) | sig_bit(SIGTSTP) | sig_bit(SIGTTIN) | sig_bit(SIGTTOU);
 
     if (sig == SIGCONT)
     {
-        proc->sig_stop = 0;
+        int continued = 0;
 
-        /* A stop signal waiting behind a mask is cancelled. */
-        proc->sig_pending &= ~(sig_bit(SIGSTOP) | sig_bit(SIGTSTP) | sig_bit(SIGTTIN) | sig_bit(SIGTTOU));
-
-        if (proc->stopped)
+        for_each_thread(t, leader)
         {
-            proc->stopped = 0;
-            klog("[proc] pid %u continued\n", proc->pid);
-            notify_parent(proc, CLD_CONTINUED, SIGCONT);
+            t->sig_stop = 0;
+            t->sig_pending &= ~stops;     /* a stop waiting behind a mask is cancelled */
+
+            if (t->stopped)
+            {
+                t->stopped = 0;
+                continued = 1;
+            }
+        }
+
+        if (continued)
+        {
+            klog("[proc] pid %u continued\n", leader->pid);
+            notify_parent(leader, CLD_CONTINUED, SIGCONT);
             scheduler_request_resched();
         }
 
-        if (is_caught(act))
-            queue_signal(proc, sig, src);
+        process_t *t = target ? target : pick_thread(leader, sig);
+
+        if (t && is_caught(act))
+            queue_signal(t, sig, src);
 
         return;
     }
@@ -514,21 +730,27 @@ static void signal_process(process_t *proc, int sig, const sig_source_t *src)
 
     /* A stop signal cancels a pending SIGCONT. */
     if (is_stop_signal(sig))
-        proc->sig_pending &= ~sig_bit(SIGCONT);
+        for_each_thread(t, leader)
+            t->sig_pending &= ~sig_bit(SIGCONT);
 
-    if (is_caught(act) || (proc->sig_mask[0] & sig_bit(sig)))
+    process_t *t = target ? target : pick_thread(leader, sig);
+
+    if (!t)
+        return;
+
+    if (is_caught(act) || (t->sig_mask[0] & sig_bit(sig)))
     {
-        queue_signal(proc, sig, src);
+        queue_signal(t, sig, src);
         return;
     }
 
-    default_action(proc, sig);
+    default_action(t, sig);
 }
 
 void process_fault_signal(process_t *proc, int sig, int code, uint32_t addr)
 {
     uint32_t flags = irq_save();
-    const struct k_sigaction *act = &proc->sig_actions[sig];
+    const struct k_sigaction *act = &G(proc)->sig_actions[sig];
 
     if (is_caught(act) && !(proc->sig_mask[0] & sig_bit(sig)))
     {
@@ -539,9 +761,7 @@ void process_fault_signal(process_t *proc, int sig, int code, uint32_t addr)
     else
     {
         /* Ignored, blocked or not caught: a fault cannot be skipped, the process ends. */
-        proc->killed = 1;
-        proc->kill_code = 128 + sig;
-        kill_with_code(proc);
+        terminate_group(G(proc), 0, sig);
     }
 
     irq_restore(flags);
@@ -566,26 +786,39 @@ void process_default_signal(process_t *proc, int sig)
     default_action(proc, sig);
 }
 
+/* The live user process with process (or thread) id pid: its leader, or 0. */
+static process_t *find_group(uint32_t pid)
+{
+    process_t *proc = process_find(pid);
+
+    if (!proc || proc->state == PROCESS_UNUSED)
+        return 0;
+
+    proc = G(proc);
+
+    return group_alive(proc) ? proc : 0;
+}
+
 int process_send_signal_code(int pid, int sig, int code)
 {
     if (sig < 0 || sig >= NSIG)
         return -EINVAL;
 
     process_t *self = current_process;
-    sig_source_t src = { code, code != SI_KERNEL && self && self->type == PROCESS_USER ? self->pid : 0, 0, 0 };
+    sig_source_t src = { code, code != SI_KERNEL && self && self->type == PROCESS_USER ? G(self)->pid : 0, 0, 0 };
     uint32_t flags = irq_save();
 
     if (pid > 0)
     {
-        process_t *proc = process_find((uint32_t)pid);
+        process_t *leader = find_group((uint32_t)pid);
         int err = 0;
 
-        if (!proc || proc->state == PROCESS_EXITED)
+        if (!leader)
             err = -ESRCH;
-        else if (proc->type != PROCESS_USER)
+        else if (leader->type != PROCESS_USER)
             err = -EPERM;
         else
-            signal_process(proc, sig, &src);
+            deliver(leader, 0, sig, &src);
 
         irq_restore(flags);
         return err;
@@ -594,7 +827,7 @@ int process_send_signal_code(int pid, int sig, int code)
     uint32_t pgid = (uint32_t)-pid;
 
     if (pid == 0)
-        pgid = self ? self->pgid : 0;
+        pgid = self ? G(self)->pgid : 0;
 
     /* Collect first: ending a process changes the table. */
     uint32_t members[MAX_PROCESS];
@@ -604,22 +837,45 @@ int process_send_signal_code(int pid, int sig, int code)
     {
         process_t *proc = &process_table[i];
 
-        if (proc->state != PROCESS_UNUSED && proc->state != PROCESS_EXITED &&
+        if (proc->state != PROCESS_UNUSED && G(proc) == proc && group_alive(proc) &&
             proc->type == PROCESS_USER && proc->pgid == pgid)
             members[count++] = proc->pid;
     }
 
     for (int i = 0; i < count; i++)
     {
-        process_t *proc = process_find(members[i]);
+        process_t *leader = find_group(members[i]);
 
-        if (proc && proc->state != PROCESS_EXITED)
-            signal_process(proc, sig, &src);
+        if (leader)
+            deliver(leader, 0, sig, &src);
     }
 
     irq_restore(flags);
 
     return count ? 0 : -ESRCH;
+}
+
+int process_send_thread_signal(int tgid, int tid, int sig)
+{
+    if (sig < 0 || sig >= NSIG)
+        return -EINVAL;
+
+    process_t *self = current_process;
+    sig_source_t src = { SI_TKILL, self && self->type == PROCESS_USER ? G(self)->pid : 0, 0, 0 };
+    uint32_t flags = irq_save();
+    process_t *t = process_find((uint32_t)tid);
+    int err = 0;
+
+    if (!t || t->state == PROCESS_EXITED || (tgid > 0 && G(t)->pid != (uint32_t)tgid))
+        err = -ESRCH;
+    else if (t->type != PROCESS_USER)
+        err = -EPERM;
+    else
+        deliver(G(t), t, sig, &src);
+
+    irq_restore(flags);
+
+    return err;
 }
 
 int process_send_signal(int pid, int sig)
@@ -643,7 +899,7 @@ void process_check_itimers(uint32_t now)
     {
         process_t *proc = &process_table[i];
 
-        if (proc->state == PROCESS_UNUSED || proc->state == PROCESS_EXITED ||
+        if (proc->state == PROCESS_UNUSED || G(proc) != proc || !group_alive(proc) ||
             !proc->itimer_deadline || (int32_t)(now - proc->itimer_deadline) < 0)
             continue;
 
@@ -654,7 +910,7 @@ void process_check_itimers(uint32_t now)
 
         sig_source_t src = { SI_KERNEL, 0, 0, 0 };
 
-        signal_process(proc, SIGALRM, &src);
+        deliver(proc, 0, SIGALRM, &src);
     }
 }
 
@@ -717,7 +973,7 @@ int process_signal_foreground(int sig)
         {
             process_t *proc = &process_table[i];
 
-            if (proc->state != PROCESS_UNUSED && proc->state != PROCESS_EXITED &&
+            if (proc->state != PROCESS_UNUSED && G(proc) == proc && group_alive(proc) &&
                 proc->type == PROCESS_USER && proc->pgid == foreground_pgid)
                 count++;
         }
@@ -740,7 +996,7 @@ int process_group_exists(uint32_t pgid)
     {
         process_t *proc = &process_table[i];
 
-        found = proc->state != PROCESS_UNUSED && proc->state != PROCESS_EXITED &&
+        found = proc->state != PROCESS_UNUSED && G(proc) == proc && group_alive(proc) &&
                 proc->type == PROCESS_USER && proc->pgid == pgid;
     }
 
@@ -756,11 +1012,13 @@ int process_setpgid(uint32_t pid, uint32_t pgid)
     if (!self || self->type != PROCESS_USER)
         return -EPERM;
 
+    self = G(self);
+
     uint32_t flags = irq_save();
-    process_t *proc = pid ? process_find(pid) : self;
+    process_t *proc = pid ? find_group(pid) : self;
     int result = -ESRCH;
 
-    if (proc && proc->type == PROCESS_USER && proc->state != PROCESS_EXITED &&
+    if (proc && proc->type == PROCESS_USER &&
         (proc == self || proc->parent == self))
     {
         proc->pgid = pgid ? pgid : proc->pid;
@@ -839,6 +1097,8 @@ static int32_t process_sbrk(process_t *proc, int32_t increment)
 
 uint32_t process_brk(process_t *proc, uint32_t addr)
 {
+    proc = G(proc);     /* one heap per process */
+
     /* Growth past 2 GB could never be backed by memory anyway. */
     if (addr < proc->heap_start || addr > USER_HEAP_LIMIT ||
         (addr > proc->brk && addr - proc->brk > 0x7FFFFFFFu))
@@ -960,6 +1220,7 @@ void process_clear_tls(process_t *proc, registers_t *frame)
 void process_reset_signals(process_t *proc)
 {
     proc->sig_restore_mask = 0;
+    proc = G(proc);
 
     for (int sig = 1; sig < NSIG; sig++)
     {
@@ -983,24 +1244,26 @@ void process_yield(void)
     process_block();
 }
 
-void process_kill(process_t *proc, int code)
+/*
+ * The last thread of leader's group is gone: the process ends. Its
+ * descriptors close, its children are orphaned and its parent learns
+ * the status (exit_group's or the fatal signal's, else the leader's own).
+ */
+static void group_finish(process_t *leader)
 {
-    if (!proc)
-        return;
+    if (leader->group_exiting)
+    {
+        leader->exit_code = leader->group_term_sig ? 128 + leader->group_term_sig : leader->group_code;
+        leader->term_sig = leader->group_term_sig;
+    }
 
-    if (proc->state == PROCESS_UNUSED || proc->state == PROCESS_EXITED)
-        return;
+    int code = leader->exit_code;
 
-    wait_queue_cancel(proc);
-    fd_close_all(proc);
-    fpu_release(proc);
+    fd_close_all(leader);
+    leader->itimer_deadline = 0;
+    leader->stopped = 0;
 
-    proc->state = PROCESS_EXITED;
-    proc->exit_code = code;
-    proc->stopped = 0;
-    proc->sig_stop = 0;
-
-    klog("[proc] pid %u exited (code %d)\n", proc->pid, code);
+    klog("[proc] pid %u exited (code %d)\n", leader->pid, code);
 
     /*
      * Orphans have nobody to wait for them: reap them automatically. A
@@ -1011,36 +1274,113 @@ void process_kill(process_t *proc, int code)
     {
         process_t *child = &process_table[i];
 
-        if (child->parent != proc)
+        if (child->parent != leader || child->state == PROCESS_UNUSED)
             continue;
 
         child->parent = 0;
 
-        if (child->stopped && child->state != PROCESS_EXITED)
-            terminate(child, 128 + SIGHUP);
+        if (child->stopped && group_alive(child))
+            terminate_group(child, 0, SIGHUP);
     }
 
     /*
      * A parent that ignores SIGCHLD (or set SA_NOCLDWAIT) does not collect
      * exit codes: the child is reaped by itself, as in POSIX.
      */
-    process_t *parent = proc->parent;
+    process_t *parent = leader->parent;
 
     if (parent && parent->type == PROCESS_USER &&
         (parent->sig_actions[SIGCHLD].handler == SIG_IGN ||
          (parent->sig_actions[SIGCHLD].flags & SA_NOCLDWAIT)))
     {
-        proc->parent = 0;
+        leader->parent = 0;
         wait_queue_wake_all(&parent->child_wq);
     }
     else
     {
-        notify_parent(proc, proc->term_sig ? CLD_KILLED : CLD_EXITED,
-                      proc->term_sig ? proc->term_sig : (code & 0xFF));
+        notify_parent(leader, leader->term_sig ? CLD_KILLED : CLD_EXITED,
+                      leader->term_sig ? leader->term_sig : (code & 0xFF));
     }
+}
+
+/* clear_child_tid: 0 there and one futex waiter woken (pthread_join). */
+static void clear_tid(process_t *proc)
+{
+    uint32_t zero = 0;
+
+    if (!proc->clear_child_tid || proc->type != PROCESS_USER || !proc->page_directory)
+        return;
+
+    if (copy_to_user(proc->page_directory, proc->clear_child_tid, &zero, sizeof(zero)) == 0)
+        futex_wake(proc->page_directory, proc->clear_child_tid, 1);
+
+    proc->clear_child_tid = 0;
+}
+
+void process_kill(process_t *proc, int code)
+{
+    if (!proc)
+        return;
+
+    if (proc->state == PROCESS_UNUSED || proc->state == PROCESS_EXITED)
+        return;
+
+    uint32_t flags = irq_save();
+    process_t *leader = G(proc);
+
+    wait_queue_cancel(proc);
+    fpu_release(proc);
+    clear_tid(proc);
+
+    proc->state = PROCESS_EXITED;
+    proc->exit_code = code;
+    proc->stopped = 0;
+    proc->sig_stop = 0;
+
+    if (proc != leader)
+        klog("[proc] thread %u of %u exited (code %d)\n", proc->pid, leader->pid, code);
+
+    if (--leader->nr_threads == 0)
+        group_finish(leader);
+    else
+        wait_queue_wake_all(&leader->child_wq);    /* exec waits for the other threads */
 
     if (proc == current_process)
         scheduler_request_resched();
+
+    irq_restore(flags);
+}
+
+void process_exit_group(process_t *proc, int code)
+{
+    uint32_t flags = irq_save();
+
+    terminate_group(G(proc), code & 0xFF, 0);
+
+    irq_restore(flags);
+}
+
+int process_end_other_threads(process_t *proc)
+{
+    process_t *leader = G(proc);
+    uint32_t flags = irq_save();
+
+    for_each_thread(t, leader)
+        if (t != proc)
+            terminate(t, 128 + SIGKILL);
+
+    while (leader->nr_threads > 1)
+    {
+        if (wait_queue_sleep(&leader->child_wq, 1) < 0)
+        {
+            irq_restore(flags);
+            return -EINTR;
+        }
+    }
+
+    irq_restore(flags);
+
+    return 0;
 }
 
 int process_wait(process_t *child)
@@ -1096,13 +1436,20 @@ void process_reap(void)
         if (proc->parent)
             continue;
 
+        /*
+         * A leader owns the address space: it goes when the group has
+         * ended and none of its threads runs on it any more. Other
+         * threads' slots just go.
+         */
+        int leader = G(proc) == proc;
+
+        if (leader && (proc->nr_threads > 0 ||
+                       (proc->page_directory && proc->page_directory == vmm_current_directory())))
+            continue;
+
         scheduler_remove(proc);
 
-        /*
-         * Safe: we are running on another process's stack and CR3, so the
-         * zombie's directory is no longer active.
-         */
-        if (proc->page_directory)
+        if (leader && proc->page_directory)
             vmm_destroy_address_space(proc->page_directory);
 
         klog("[proc] reaped pid %u (slot %d)\n", proc->pid, i);

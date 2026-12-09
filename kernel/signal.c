@@ -228,7 +228,7 @@ static int setup_frame(process_t *proc, registers_t *f, int sig,
              old[1] | act->mask[1]);
 
     if (act->flags & SA_RESETHAND)
-        memset(&proc->sig_actions[sig], 0, sizeof(proc->sig_actions[sig]));
+        memset(&G(proc)->sig_actions[sig], 0, sizeof(G(proc)->sig_actions[sig]));
 
     /* A clean FPU for the handler; sigreturn brings the saved one back. */
     fpu_release(proc);
@@ -241,7 +241,7 @@ static void force_segv(process_t *proc)
 {
     klog("[signal] pid %u: bad signal frame, killed\n", proc->pid);
 
-    memset(&proc->sig_actions[SIGSEGV], 0, sizeof(proc->sig_actions[SIGSEGV]));
+    memset(&G(proc)->sig_actions[SIGSEGV], 0, sizeof(G(proc)->sig_actions[SIGSEGV]));
     process_fault_signal(proc, SIGSEGV, SI_KERNEL, 0);
 }
 
@@ -265,7 +265,7 @@ registers_t *signal_deliver(registers_t *frame)
             break;
 
         sig_source_t src = process_take_signal(proc, sig);
-        struct k_sigaction act = proc->sig_actions[sig];
+        struct k_sigaction act = G(proc)->sig_actions[sig];
 
         if (act.handler == SIG_IGN)
             continue;

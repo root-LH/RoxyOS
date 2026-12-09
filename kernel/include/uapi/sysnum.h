@@ -56,6 +56,7 @@
 #define SYS_FSTAT      108   /* fstat(fd, &st)                                 */
 #define SYS_WAIT4      114   /* wait4(pid, &status, options, &rusage) -> pid (rusage zeros) */
 #define SYS_SIGRETURN  119   /* sigreturn(): end of a handler without SA_SIGINFO (restorer) */
+#define SYS_CLONE      120   /* clone(flags, stack, &ptid, &user_desc, &ctid)  */
 #define SYS_UNAME      122   /* uname(&utsname)                                */
 #define SYS_MPROTECT   125   /* mprotect(addr, len, prot)                      */
 #define SYS_GETPGID    132   /* getpgid(pid) -> process group, 0 = self        */
@@ -82,23 +83,26 @@
 #define SYS_GETEGID32  202
 #define SYS_GETDENTS64 220   /* getdents64(fd, buf, size) -> bytes filled, 0 at the end */
 #define SYS_FCNTL64    221   /* fcntl64 = fcntl                                */
-#define SYS_GETTID     224   /* gettid() = getpid() (one thread per process)   */
-#define SYS_TKILL      238   /* tkill(tid, sig) = kill(tid, sig)               */
+#define SYS_GETTID     224   /* gettid() -> thread id (= getpid() in the first thread) */
+#define SYS_TKILL      238   /* tkill(tid, sig): to that thread                */
+#define SYS_FUTEX      240   /* futex(addr, op, val, &ts32 | val2, addr2, val3) */
 #define SYS_SET_THREAD_AREA 243  /* set_thread_area(&user_desc): a TLS segment for %gs */
-#define SYS_EXIT_GROUP 252   /* exit_group(code): = exit (one thread per process) */
-#define SYS_SET_TID_ADDRESS 258  /* set_tid_address(&tid) -> tid (= pid)       */
+#define SYS_EXIT_GROUP 252   /* exit_group(code): every thread (exit ends only the caller) */
+#define SYS_SET_TID_ADDRESS 258  /* set_tid_address(&tid) -> tid               */
 #define SYS_CLOCK_GETTIME 265    /* clock_gettime(clock, &ts32)                */
 #define SYS_CLOCK_GETRES  266    /* clock_getres(clock, &ts32): 1 ms           */
 #define SYS_CLOCK_NANOSLEEP 267  /* clock_nanosleep(clock, flags, &req32, &rem32) */
-#define SYS_TGKILL     270   /* tgkill(tgid, tid, sig) = kill(tid, sig)        */
+#define SYS_TGKILL     270   /* tgkill(tgid, tid, sig): to thread tid of tgid  */
 #define SYS_FSTATAT64  300   /* fstatat64(dirfd, path, &st64, flags)           */
 #define SYS_READLINKAT 305   /* readlinkat(dirfd, path, buf, size)             */
 #define SYS_FACCESSAT  307   /* faccessat(dirfd, path, mode, flags)            */
+#define SYS_SET_ROBUST_LIST 311  /* set_robust_list(head, len): accepted, not walked at exit */
 #define SYS_GETRANDOM  355   /* getrandom(buf, len, flags): never blocks       */
 #define SYS_STATX      383   /* statx(dirfd, path, flags, mask, &statx)        */
 #define SYS_CLOCK_GETTIME64 403  /* clock_gettime64(clock, &ts64)              */
 #define SYS_CLOCK_GETRES_TIME64 406  /* clock_getres_time64(clock, &ts64)      */
 #define SYS_CLOCK_NANOSLEEP_TIME64 407  /* clock_nanosleep_time64(clock, flags, &req64, &rem64) */
+#define SYS_FUTEX_TIME64 422  /* futex with a 64-bit timespec                  */
 
 /* Table size for the Linux numbers (the highest Linux i386 call is below this). */
 #define SYSCALL_LINUX_COUNT 512

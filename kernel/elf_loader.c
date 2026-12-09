@@ -500,7 +500,7 @@ process_t *elf_spawn(const char *path, int argc, char *const argv[])
 
     process_set_name(proc, path);
     proc->heap_start = proc->brk = img.brk;
-    strcpy(proc->cwd, vfs_getcwd());
+    strcpy(proc->cwd, vfs_getcwd());     /* a new process: its own group */
     strcpy(proc->exe, img.exe);
 
     if (fd_open_stdio(proc) != 0)
@@ -532,15 +532,24 @@ int elf_exec(registers_t *frame, const char *path, const exec_args_t *args)
     if ((r = elf_load(path, args, &img)) != 0)
         return r;
 
+    /* The other threads go first: they run in the image being replaced. */
+    if ((r = process_end_other_threads(proc)) != 0)
+    {
+        vmm_destroy_address_space(img.pd);
+        return r;
+    }
+
+    process_t *group = G(proc);     /* may be an exited leader: it still owns the process */
     uint32_t *old_pd = proc->page_directory;
 
-    proc->page_directory = img.pd;
+    proc->page_directory = group->page_directory = img.pd;
     vmm_switch(img.pd);
     vmm_destroy_address_space(old_pd);
 
-    proc->heap_start = proc->brk = img.brk;
+    group->heap_start = group->brk = img.brk;
     process_set_name(proc, path);
-    strcpy(proc->exe, img.exe);
+    process_set_name(group, path);
+    strcpy(group->exe, img.exe);
 
     /* The new program starts with a clean FPU on its first use, no TLS and no signal handlers. */
     fpu_release(proc);

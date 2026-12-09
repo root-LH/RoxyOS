@@ -8,7 +8,7 @@
 #include "fpu.h"
 #include "gdt.h"
 
-#define MAX_PROCESS        16
+#define MAX_PROCESS        32     /* slots: every thread takes one */
 #define PROCESS_STACK_SIZE 16384
 #define PROCESS_MAX_FD     16
 #define PROCESS_NAME_LEN   16
@@ -40,9 +40,36 @@ typedef enum
     PROCESS_USER
 } process_type_t;
 
+/*
+ * Threads (clone with CLONE_THREAD): every thread has a slot of its own
+ * (its pid is the thread id), and `group` points at the thread group's
+ * leader, the slot of the first thread, whose pid is the process id
+ * (getpid). A process with one thread is its own group.
+ *
+ * What the threads share is kept in the leader and used through G(p):
+ * the address space (page_directory, the same in every thread), heap
+ * break, descriptors, working directory and program path, signal
+ * handlers, umask, the interval timer, process group, parent and
+ * children. Each thread has its own kernel stack, registers, FPU, TLS
+ * segments, signal mask and pending signals, and clear_child_tid.
+ *
+ * A thread that exits is reaped by itself. The leader's slot stays (as a
+ * zombie if it exited first) until the last thread is gone: then the
+ * group ends, its descriptors close and the parent hears about it.
+ */
+#define G(p) ((p)->group)
+
 typedef struct process
 {
     uint32_t pid;
+
+    struct process *group;      /* the leader (itself for the leader) */
+    /* Leader only: threads not yet exited, itself included; 0 = the group has ended. */
+    int nr_threads;
+    /* Leader only: the group is ending (exit_group, a fatal signal): its status. */
+    int group_exiting;
+    int group_code;
+    int group_term_sig;
 
     char name[PROCESS_NAME_LEN];
 
@@ -151,8 +178,15 @@ typedef struct process
      */
     uint64_t tls[GDT_TLS_COUNT];
 
-    /* set_tid_address(): kept for when there are threads (nothing uses it yet). */
+    /*
+     * set_tid_address() / CLONE_CHILD_CLEARTID: when the thread exits, 0
+     * is written there and one futex waiter on it is woken (pthread_join).
+     */
     uint32_t clear_child_tid;
+
+    /* futex wait (kernel/futex.c): what this thread sleeps on. */
+    uint32_t *futex_pd;
+    uint32_t futex_addr;
 
 } process_t;
 
@@ -177,6 +211,34 @@ process_t *process_find(uint32_t pid);
  * child's pid, or -ENOMEM / -EAGAIN (process table full).
  */
 int process_fork(registers_t *frame);
+
+/*
+ * clone(): a new thread in the caller's group (CLONE_THREAD, which must
+ * come with CLONE_VM, CLONE_SIGHAND, CLONE_FS and CLONE_FILES), or else
+ * a new process like fork() (CLONE_VM without CLONE_THREAD also copies
+ * the memory: enough for vfork-style children that exec at once).
+ * stack: the child's esp (0 = the caller's). CLONE_SETTLS installs tls,
+ * CLONE_PARENT_SETTID / CLONE_CHILD_SETTID store the new tid at ptid /
+ * ctid, CLONE_CHILD_CLEARTID sets its clear_child_tid. Returns the new
+ * thread / process id, or -errno.
+ */
+int process_clone(registers_t *frame, uint32_t flags, uint32_t stack,
+                  uint32_t ptid, struct user_desc *tls, uint32_t ctid);
+
+/*
+ * exit_group(): every thread of the caller's group ends with code; the
+ * caller too, on its way out of the system call.
+ */
+void process_exit_group(process_t *proc, int code);
+
+/*
+ * exec in a group with other threads: ends them all and waits until they
+ * are gone. Returns 0, or -EINTR if the caller itself was killed meanwhile.
+ */
+int process_end_other_threads(process_t *proc);
+
+/* tgkill / tkill: sig to thread tid (of group tgid unless tgid is 0). */
+int process_send_thread_signal(int tgid, int tid, int sig);
 
 /*
  * Waits for a child of the caller to exit (pid -1 = any child, < -1 = any

@@ -1,9 +1,7 @@
 #ifndef SCHEDULER_H
 #define SCHEDULER_H
 
-#include "process.h"
-
-#define MAX_PROCESS 16
+#include "process.h"     /* MAX_PROCESS */
 
 void scheduler_init(void);
 void scheduler_set_idle(process_t *proc);

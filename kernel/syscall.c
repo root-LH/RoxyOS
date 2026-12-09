@@ -5,6 +5,7 @@
 #include "include/tty.h"
 #include "include/random.h"
 #include "include/procfs.h"
+#include "include/futex.h"
 #include "include/vfs.h"
 #include "include/file.h"
 #include "include/process.h"
@@ -468,7 +469,7 @@ static int32_t sys_set_thread_area(registers_t *r)
     return err;
 }
 
-/* set_tid_address(&tid) -> the caller's thread id, which is its pid (no threads yet). */
+/* set_tid_address(&tid) -> the caller's thread id; tid is cleared (and woken) at its exit. */
 static int32_t sys_set_tid_address(registers_t *r)
 {
     process_t *proc = process_current();
@@ -494,7 +495,7 @@ static int32_t sys_open(registers_t *r)
     if (fd < 0)
         file_close(file);
     else if (r->ecx & O_CLOEXEC)
-        proc->fd_flags[fd] = FD_CLOEXEC;
+        G(proc)->fd_flags[fd] = FD_CLOEXEC;
 
     return fd;
 }
@@ -657,10 +658,19 @@ static int32_t sys_getdents64(registers_t *r)
     return used ? (int32_t)used : err;
 }
 
+/* exit(code): ends the calling thread (the process, if it was the last one). */
 static int32_t sys_exit(registers_t *r)
 {
     /* isr128 sees the resched request and switches away for good. */
-    process_kill(process_current(), (int)r->ebx);
+    process_kill(process_current(), (int)r->ebx & 0xFF);
+
+    return 0;
+}
+
+/* exit_group(code): ends every thread of the process. */
+static int32_t sys_exit_group(registers_t *r)
+{
+    process_exit_group(process_current(), (int)r->ebx);
 
     return 0;
 }
@@ -675,7 +685,16 @@ static int32_t sys_sleep(registers_t *r)
     return nap(r->ebx / 1000, r->ebx % 1000 * 1000000, &left_sec, &left_ms);
 }
 
+/* getpid(): the process id, which is the first thread's id. */
 static int32_t sys_getpid(registers_t *r)
+{
+    (void)r;
+
+    return (int32_t)G(process_current())->pid;
+}
+
+/* gettid(): this thread's id. */
+static int32_t sys_gettid(registers_t *r)
 {
     (void)r;
 
@@ -859,8 +878,8 @@ static int32_t sys_dup2(registers_t *r)
         return newfd;
 
     fd_close(proc, newfd);
-    proc->files[newfd] = file_dup(file);
-    proc->fd_flags[newfd] = 0;
+    G(proc)->files[newfd] = file_dup(file);
+    G(proc)->fd_flags[newfd] = 0;
 
     return newfd;
 }
@@ -889,16 +908,16 @@ static int32_t sys_fcntl(registers_t *r)
             if (nfd < 0)
                 file_close(file);
             else if ((int)r->ecx == F_DUPFD_CLOEXEC)
-                proc->fd_flags[nfd] = FD_CLOEXEC;
+                G(proc)->fd_flags[nfd] = FD_CLOEXEC;
 
             return nfd;
         }
 
         case F_GETFD:
-            return proc->fd_flags[fd] & FD_CLOEXEC;
+            return G(proc)->fd_flags[fd] & FD_CLOEXEC;
 
         case F_SETFD:
-            proc->fd_flags[fd] = (uint8_t)(arg & FD_CLOEXEC);
+            G(proc)->fd_flags[fd] = (uint8_t)(arg & FD_CLOEXEC);
             return 0;
 
         case F_GETFL:
@@ -1047,7 +1066,7 @@ static int32_t sys_getpgid(registers_t *r)
     if (!proc || proc->type != PROCESS_USER)
         return -ESRCH;
 
-    return (int32_t)proc->pgid;
+    return (int32_t)G(proc)->pgid;
 }
 
 static int32_t sys_tcsetpgrp(registers_t *r)
@@ -1093,8 +1112,8 @@ static int32_t sys_procinfo(registers_t *r)
     if (used)
     {
         info.pid = proc->pid;
-        info.ppid = proc->parent ? proc->parent->pid : 0;
-        info.pgid = proc->pgid;
+        info.ppid = G(proc)->parent ? G(proc)->parent->pid : 0;
+        info.pgid = G(proc)->pgid;
         info.user = proc->type == PROCESS_USER;
         copy_name(info.state, proc->stopped && proc->state != PROCESS_EXITED ? "STOPPED"
                               : process_state_name(proc->state), sizeof(info.state));
@@ -1424,7 +1443,7 @@ static int32_t sock_new(uint32_t *a)
     if (fd < 0)
         file_close(file);
     else if (a[1] & SOCK_CLOEXEC)
-        proc->fd_flags[fd] = FD_CLOEXEC;
+        G(proc)->fd_flags[fd] = FD_CLOEXEC;
 
     return fd;
 }
@@ -1682,7 +1701,7 @@ static uint32_t socket_owner(const void *so)
 
         for (int fd = 0; fd < PROCESS_MAX_FD; fd++)
         {
-            file_t *f = proc->files[fd];
+            file_t *f = G(proc)->files[fd];
 
             if (f && f->type == FILE_SOCKET && f->socket == so)
             {
@@ -2074,7 +2093,7 @@ static int32_t sys_getppid(registers_t *r)
 {
     (void)r;
 
-    process_t *parent = process_current()->parent;
+    process_t *parent = G(process_current())->parent;
 
     return parent ? (int32_t)parent->pid : 0;
 }
@@ -2083,38 +2102,35 @@ static int32_t sys_getpgrp(registers_t *r)
 {
     (void)r;
 
-    return (int32_t)process_current()->pgid;
+    return (int32_t)G(process_current())->pgid;
 }
 
 static int32_t sys_umask(registers_t *r)
 {
     process_t *proc = process_current();
-    uint32_t old = proc->umask;
+    uint32_t old = G(proc)->umask;
 
-    proc->umask = r->ebx & 0777;
+    G(proc)->umask = r->ebx & 0777;
 
     return (int32_t)old;
 }
 
-/* tkill(tid, sig): one thread per process, so the thread id is the pid. */
+/* tkill(tid, sig): to one thread. */
 static int32_t sys_tkill(registers_t *r)
 {
     if ((int32_t)r->ebx <= 0)
         return -EINVAL;
 
-    return process_send_signal_code((int)r->ebx, (int)r->ecx, SI_TKILL);
+    return process_send_thread_signal(0, (int)r->ebx, (int)r->ecx);
 }
 
-/* tgkill(tgid, tid, sig) */
+/* tgkill(tgid, tid, sig): to thread tid, which must be in process tgid. */
 static int32_t sys_tgkill(registers_t *r)
 {
     if ((int32_t)r->ebx <= 0 || (int32_t)r->ecx <= 0)
         return -EINVAL;
 
-    if (r->ebx != r->ecx)
-        return -ESRCH;
-
-    return process_send_signal_code((int)r->ecx, (int)r->edx, SI_TKILL);
+    return process_send_thread_signal((int)r->ebx, (int)r->ecx, (int)r->edx);
 }
 
 /*
@@ -2430,7 +2446,7 @@ static int32_t sys_rt_sigaction(registers_t *r)
     if (sig >= NSIG)
         memset(&old, 0, sizeof(old));
     else
-        old = proc->sig_actions[sig];
+        old = G(proc)->sig_actions[sig];
 
     if (r->edx && to_caller(r->edx, &old, sizeof(old)) != 0)
         return -EFAULT;
@@ -2439,7 +2455,7 @@ static int32_t sys_rt_sigaction(registers_t *r)
     {
         uint32_t flags = irq_save();
 
-        proc->sig_actions[sig] = act;
+        G(proc)->sig_actions[sig] = act;
 
         /* Now ignored: a pending one is dropped (POSIX). */
         if (act.handler == SIG_IGN || (act.handler == SIG_DFL && ignored_by_default(sig)))
@@ -2534,6 +2550,8 @@ static void ticks_timeval(uint32_t ticks, struct linux_timeval *tv)
 /* The process's ITIMER_REAL now: time left and period. */
 static void itimer_get(process_t *proc, struct linux_itimerval *out)
 {
+    proc = G(proc);     /* one timer per process */
+
     uint32_t now = pit_get_ticks();
     uint32_t left = 0;
 
@@ -2548,6 +2566,8 @@ static void itimer_get(process_t *proc, struct linux_itimerval *out)
 
 static void itimer_set(process_t *proc, uint32_t value, uint32_t interval)
 {
+    proc = G(proc);
+
     uint32_t flags = irq_save();
 
     proc->itimer_interval = interval;
@@ -2664,6 +2684,150 @@ static int32_t sys_rt_sigprocmask(registers_t *r)
 }
 
 /* Linux i386 numbers. */
+/* ---- Threads ---- */
+
+/* clone(flags, stack, &ptid, &user_desc, &ctid) */
+static int32_t sys_clone(registers_t *r)
+{
+    uint32_t flags = r->ebx;
+    struct user_desc tls;
+    const uint32_t known = 0xFF | CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+                           CLONE_VFORK | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS |
+                           CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_DETACHED |
+                           CLONE_CHILD_SETTID;
+
+    if (flags & ~known)
+    {
+        klog("[clone] pid %u: flags 0x%x not supported\n", process_current()->pid, flags & ~known);
+        return -EINVAL;
+    }
+
+    if ((flags & CLONE_SETTLS) && from_caller(&tls, r->esi, sizeof(tls)) != 0)
+        return -EFAULT;
+
+    return process_clone(r, flags, r->ecx, r->edx, &tls, r->edi);
+}
+
+/* A futex timeout as ticks to wait (at least 1); -EINVAL, -EFAULT, -ETIMEDOUT if it has passed. */
+static int futex_ticks(uint32_t uts, int time64, int absolute, uint32_t clk, uint32_t *ticks)
+{
+    long long sec;
+    long long nsec;
+
+    if (time64)
+    {
+        struct linux_timespec64 ts;
+
+        if (from_caller(&ts, uts, sizeof(ts)) != 0)
+            return -EFAULT;
+        sec = ts.tv_sec;
+        nsec = ts.tv_nsec;
+    }
+    else
+    {
+        struct linux_timespec ts;
+
+        if (from_caller(&ts, uts, sizeof(ts)) != 0)
+            return -EFAULT;
+        sec = ts.tv_sec;
+        nsec = ts.tv_nsec;
+    }
+
+    if (sec < 0 || nsec < 0 || nsec >= 1000000000)
+        return -EINVAL;
+
+    /* No 64-bit division in the kernel: seconds clamp to 32 bits first. */
+    if (sec > 0x7FFFFFFF)
+        sec = 0x7FFFFFFF;
+
+    long long ms = sec * 1000 + ((uint32_t)nsec + 999999) / 1000000;
+
+    if (absolute)
+    {
+        uint32_t now_sec, now_ms;
+
+        clock_read(clk, &now_sec, &now_ms);
+        ms -= (long long)now_sec * 1000 + now_ms;
+
+        if (ms <= 0)
+            return -ETIMEDOUT;
+    }
+
+    if (ms > 0x7FFFFFFF)
+        ms = 0x7FFFFFFF;
+
+    *ticks = ms_to_ticks((uint32_t)ms);
+
+    if (*ticks == 0)
+        *ticks = 1;
+
+    return 0;
+}
+
+/*
+ * futex(addr, op, val, &timeout | val2, addr2, val3): WAIT, WAKE,
+ * REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET (any bitset is "all").
+ * Private and shared futexes are the same here.
+ */
+static int32_t do_futex(registers_t *r, int time64)
+{
+    process_t *proc = process_current();
+    uint32_t addr = r->ebx, op = r->ecx, val = r->edx;
+    uint32_t cmd = op & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    uint32_t ticks = 0;
+    int err;
+
+    if (!is_user(proc))
+        return -EPERM;
+
+    switch (cmd)
+    {
+        case FUTEX_WAIT:
+        case FUTEX_WAIT_BITSET:
+            if (cmd == FUTEX_WAIT_BITSET && r->ebp == 0)
+                return -EINVAL;
+
+            if (r->esi && (err = futex_ticks(r->esi, time64, cmd == FUTEX_WAIT_BITSET,
+                                             op & FUTEX_CLOCK_REALTIME ? CLOCK_REALTIME : CLOCK_MONOTONIC,
+                                             &ticks)) != 0)
+                return err;
+
+            return futex_wait(proc->page_directory, addr, val, ticks);
+
+        case FUTEX_WAKE:
+        case FUTEX_WAKE_BITSET:
+            if (cmd == FUTEX_WAKE_BITSET && r->ebp == 0)
+                return -EINVAL;
+
+            return futex_wake(proc->page_directory, addr, (int)val);
+
+        case FUTEX_REQUEUE:
+        case FUTEX_CMP_REQUEUE:
+            return futex_requeue(proc->page_directory, addr, (int)val, r->edi, (int)r->esi,
+                                 cmd == FUTEX_CMP_REQUEUE, r->ebp);
+
+        default:
+            klog("[futex] pid %u: op %u not supported\n", proc->pid, op);
+            return -ENOSYS;
+    }
+}
+
+static int32_t sys_futex(registers_t *r)
+{
+    return do_futex(r, 0);
+}
+
+static int32_t sys_futex_time64(registers_t *r)
+{
+    return do_futex(r, 1);
+}
+
+/* set_robust_list(head, len): accepted; robust mutexes of a dying thread are not released. */
+static int32_t sys_set_robust_list(registers_t *r)
+{
+    return r->ecx == 12 ? 0 : -EINVAL;     /* sizeof(struct robust_list_head) */
+}
+
 static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
 {
     [SYS_EXIT]        = sys_exit,
@@ -2737,10 +2901,14 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_GETEGID32]   = sys_getid,
     [SYS_GETDENTS64]  = sys_getdents64,
     [SYS_FCNTL64]     = sys_fcntl,
-    [SYS_GETTID]      = sys_getpid,
+    [SYS_GETTID]      = sys_gettid,
     [SYS_TKILL]       = sys_tkill,
     [SYS_SET_THREAD_AREA] = sys_set_thread_area,
-    [SYS_EXIT_GROUP]  = sys_exit,
+    [SYS_EXIT_GROUP]  = sys_exit_group,
+    [SYS_CLONE]       = sys_clone,
+    [SYS_FUTEX]       = sys_futex,
+    [SYS_FUTEX_TIME64] = sys_futex_time64,
+    [SYS_SET_ROBUST_LIST] = sys_set_robust_list,
     [SYS_SET_TID_ADDRESS] = sys_set_tid_address,
     [SYS_CLOCK_GETTIME] = sys_clock_gettime,
     [SYS_CLOCK_GETRES] = sys_clock_getres,
@@ -2819,7 +2987,7 @@ static void restart_after_signal(process_t *proc, registers_t *r, uint32_t nr)
     if (!sig)
         return;
 
-    const struct k_sigaction *act = &proc->sig_actions[sig];
+    const struct k_sigaction *act = &G(proc)->sig_actions[sig];
     int caught = act->handler != SIG_DFL && act->handler != SIG_IGN;
 
     if (caught && !((act->flags & SA_RESTART) && restartable(nr)))

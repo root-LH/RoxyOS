@@ -18,10 +18,10 @@ static int lookup_exe(inode_t **out)
 {
     process_t *proc = process_current();
 
-    if (!proc || proc->type != PROCESS_USER || !proc->exe[0])
+    if (!proc || proc->type != PROCESS_USER || !G(proc)->exe[0])
         return -ENOENT;
 
-    return vfs_lookup(proc->exe, out);
+    return vfs_lookup(G(proc)->exe, out);
 }
 
 static int proc_lookup(inode_t *dir, const char *name, inode_t **out)
@@ -132,15 +132,15 @@ int procfs_readlink(const char *abs, char *out, uint32_t size)
     if (strcmp(abs, "/proc/self/exe") != 0)
         return -EINVAL;
 
-    if (!proc || !proc->exe[0])
+    if (!proc || !G(proc)->exe[0])
         return -ENOENT;
 
-    uint32_t n = strlen(proc->exe);
+    uint32_t n = strlen(G(proc)->exe);
 
     if (n > size)
         n = size;
 
-    memcpy(out, proc->exe, n);
+    memcpy(out, G(proc)->exe, n);
 
     return (int)n;
 }

@@ -318,10 +318,10 @@ int fd_install_from(process_t *proc, file_t *file, int min)
 {
     for (int fd = min < 0 ? 0 : min; fd < PROCESS_MAX_FD; fd++)
     {
-        if (!proc->files[fd])
+        if (!G(proc)->files[fd])
         {
-            proc->files[fd] = file;
-            proc->fd_flags[fd] = 0;
+            G(proc)->files[fd] = file;
+            G(proc)->fd_flags[fd] = 0;
             return fd;
         }
     }
@@ -339,7 +339,7 @@ file_t *fd_get(process_t *proc, int fd)
     if (!proc || fd < 0 || fd >= PROCESS_MAX_FD)
         return 0;
 
-    return proc->files[fd];
+    return G(proc)->files[fd];
 }
 
 int fd_close(process_t *proc, int fd)
@@ -349,8 +349,8 @@ int fd_close(process_t *proc, int fd)
     if (!file)
         return -EBADF;
 
-    proc->files[fd] = 0;
-    proc->fd_flags[fd] = 0;
+    G(proc)->files[fd] = 0;
+    G(proc)->fd_flags[fd] = 0;
     file_close(file);
 
     return 0;
@@ -360,7 +360,7 @@ void fd_close_on_exec(process_t *proc)
 {
     for (int fd = 0; fd < PROCESS_MAX_FD; fd++)
     {
-        if (proc->files[fd] && (proc->fd_flags[fd] & FD_CLOEXEC))
+        if (G(proc)->files[fd] && (G(proc)->fd_flags[fd] & FD_CLOEXEC))
             fd_close(proc, fd);
     }
 }
@@ -388,9 +388,9 @@ int fd_open_stdio(process_t *proc)
         return -1;
 
     /* One open file behind 0, 1 and 2, like a terminal. */
-    proc->files[STDIN_FILENO]  = tty;
-    proc->files[STDOUT_FILENO] = file_dup(tty);
-    proc->files[STDERR_FILENO] = file_dup(tty);
+    G(proc)->files[STDIN_FILENO]  = tty;
+    G(proc)->files[STDOUT_FILENO] = file_dup(tty);
+    G(proc)->files[STDERR_FILENO] = file_dup(tty);
 
     return 0;
 }

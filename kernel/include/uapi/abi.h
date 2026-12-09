@@ -538,6 +538,35 @@ struct user_desc
 #define USER_DESC_SEG_NOT_PRESENT 0x20
 #define USER_DESC_USEABLE         0x40
 
+/* clone() flags (the low byte is the signal sent to the parent at exit: SIGCHLD). */
+#define CLONE_VM             0x00000100
+#define CLONE_FS             0x00000200
+#define CLONE_FILES          0x00000400
+#define CLONE_SIGHAND        0x00000800
+#define CLONE_PIDFD          0x00001000
+#define CLONE_PTRACE         0x00002000
+#define CLONE_VFORK          0x00004000
+#define CLONE_PARENT         0x00008000
+#define CLONE_THREAD         0x00010000
+#define CLONE_NEWNS          0x00020000
+#define CLONE_SYSVSEM        0x00040000
+#define CLONE_SETTLS         0x00080000
+#define CLONE_PARENT_SETTID  0x00100000
+#define CLONE_CHILD_CLEARTID 0x00200000
+#define CLONE_DETACHED       0x00400000
+#define CLONE_UNTRACED       0x00800000
+#define CLONE_CHILD_SETTID   0x01000000
+
+/* futex() operations; FUTEX_PRIVATE_FLAG / FUTEX_CLOCK_REALTIME may be or'ed in. */
+#define FUTEX_WAIT           0
+#define FUTEX_WAKE           1
+#define FUTEX_REQUEUE        3
+#define FUTEX_CMP_REQUEUE    4
+#define FUTEX_WAIT_BITSET    9      /* absolute timeout; the bitset must not be 0 */
+#define FUTEX_WAKE_BITSET    10
+#define FUTEX_PRIVATE_FLAG   128
+#define FUTEX_CLOCK_REALTIME 256
+
 /*
  * Start of a program (Linux i386): esp points at argc, then argv[0..argc-1],
  * NULL, envp[...], NULL, then the auxiliary vector: (type, value) pairs of

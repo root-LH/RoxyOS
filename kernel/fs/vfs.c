@@ -178,7 +178,7 @@ const char *vfs_getcwd(void)
 {
     process_t *proc = process_current();
 
-    return (proc && proc->cwd[0]) ? proc->cwd : "/";
+    return (proc && G(proc)->cwd[0]) ? G(proc)->cwd : "/";
 }
 
 int vfs_abspath(const char *cwd, const char *path, char *out)
@@ -560,7 +560,7 @@ int vfs_chdir(const char *path)
     if (!is_dir)
         return -ENOTDIR;
 
-    strcpy(proc->cwd, abs);
+    strcpy(G(proc)->cwd, abs);
 
     return 0;
 }

@@ -55,6 +55,7 @@
 #define ENOSYS          38  /* Function not implemented */
 #define ENOTEMPTY       39  /* Directory not empty */
 #define EBADMSG         74  /* Bad message */
+#define EOVERFLOW       75  /* Value too large for defined data type */
 #define ENOTSOCK        88  /* Socket operation on non-socket */
 #define EDESTADDRREQ    89  /* Destination address required */
 #define EMSGSIZE        90  /* Message too long */
@@ -92,8 +93,24 @@
 #define O_ACCMODE 0x003
 #define O_CREAT   0x040
 #define O_TRUNC   0x200
+#define O_EXCL    0x080   /* with O_CREAT: fail with EEXIST if the file is there */
 #define O_APPEND  0x400
 #define O_NONBLOCK 0x800  /* reads/writes/accept/connect fail with EAGAIN (EINPROGRESS) instead of waiting */
+#define O_LARGEFILE 0x8000    /* accepted and ignored (files are below 4 GB anyway) */
+#define O_DIRECTORY 0x10000   /* fail with ENOTDIR unless it is a directory */
+#define O_NOFOLLOW  0x20000   /* accepted and ignored (there are no symbolic links) */
+#define O_CLOEXEC   0x80000   /* the new descriptor gets FD_CLOEXEC */
+
+/* *at() calls: the directory argument meaning "the working directory", and flags. */
+#define AT_FDCWD            (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_EMPTY_PATH       0x1000  /* an empty path means the descriptor itself */
+
+/* access() modes */
+#define F_OK 0
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
 
 /* fcntl() commands */
 #define F_DUPFD    0      /* arg: lowest descriptor to use -> new fd */
@@ -101,6 +118,7 @@
 #define F_SETFD    2      /* arg: FD_CLOEXEC or 0 */
 #define F_GETFL    3      /* -> O_* the file was opened with (O_NONBLOCK, O_APPEND as set now) */
 #define F_SETFL    4      /* arg: O_NONBLOCK and O_APPEND; other bits are ignored */
+#define F_DUPFD_CLOEXEC 1030  /* F_DUPFD, and the copy gets FD_CLOEXEC */
 #define FD_CLOEXEC 1      /* the descriptor is closed by execve */
 
 /*
@@ -131,15 +149,19 @@ struct pollfd
 #define SEEK_CUR 1
 #define SEEK_END 2
 
-/* waitpid() options */
+/* waitpid() / wait4() options */
 #define WNOHANG   1
 #define WUNTRACED 2     /* also report children stopped by a signal */
 
 /*
- * waitpid() status: the plain exit code (128 + n for a process ended by
- * signal n), or, with WUNTRACED, WSTOP_STATUS(sig) for a stopped child.
+ * waitpid() / wait4() status, as on Linux: WEXIT_STATUS(code) for a child
+ * that called exit (code & 0xFF), WTERM_STATUS(sig) for one ended by a
+ * signal, and, with WUNTRACED, WSTOP_STATUS(sig) for a stopped child.
+ * <sys/wait.h> has the usual WIFEXITED() ... macros to take it apart.
  */
-#define WSTOP_STATUS(sig) (0x7F | ((sig) << 8))
+#define WEXIT_STATUS(code) (((code) & 0xFF) << 8)
+#define WTERM_STATUS(sig)  ((sig) & 0x7F)
+#define WSTOP_STATUS(sig)  (0x7F | ((sig) << 8))
 
 /*
  * stat(): Linux i386 struct stat (the one of system calls 106/108). The
@@ -181,6 +203,121 @@ struct stat
     unsigned long  st_ctime_nsec;
     unsigned long  __unused4;
     unsigned long  __unused5;
+};
+
+/*
+ * stat64/lstat64/fstat64/fstatat64 (195/196/197/300): Linux i386 struct
+ * stat64, 64-bit sizes and inode numbers. Filled from the same values as
+ * struct stat. (On i386 a long long field is 4-byte aligned.)
+ */
+struct stat64
+{
+    unsigned long long st_dev;
+    unsigned char      __pad0[4];
+    unsigned long      __st_ino;    /* low 32 bits of st_ino */
+    unsigned int       st_mode;
+    unsigned int       st_nlink;
+    unsigned long      st_uid;
+    unsigned long      st_gid;
+    unsigned long long st_rdev;
+    unsigned char      __pad3[4];
+    long long          st_size;
+    unsigned long      st_blksize;
+    unsigned long long st_blocks;
+    unsigned long      st_atime;
+    unsigned long      st_atime_nsec;
+    unsigned long      st_mtime;
+    unsigned long      st_mtime_nsec;
+    unsigned long      st_ctime;
+    unsigned long      st_ctime_nsec;
+    unsigned long long st_ino;
+} __attribute__((packed, aligned(4)));
+
+/*
+ * statx (383): what musl asks first for stat(). Every basic field is
+ * filled (stx_mask = STATX_BASIC_STATS) whatever the mask asks for; there
+ * is no birth time.
+ */
+#define STATX_BASIC_STATS 0x7FF
+
+struct statx_timestamp
+{
+    long long tv_sec;
+    unsigned int tv_nsec;
+    int __reserved;
+};
+
+struct statx
+{
+    unsigned int stx_mask;
+    unsigned int stx_blksize;
+    unsigned long long stx_attributes;
+    unsigned int stx_nlink;
+    unsigned int stx_uid;
+    unsigned int stx_gid;
+    unsigned short stx_mode;
+    unsigned short __spare0;
+    unsigned long long stx_ino;
+    unsigned long long stx_size;
+    unsigned long long stx_blocks;
+    unsigned long long stx_attributes_mask;
+    struct statx_timestamp stx_atime, stx_btime, stx_ctime, stx_mtime;
+    unsigned int stx_rdev_major, stx_rdev_minor;
+    unsigned int stx_dev_major, stx_dev_minor;
+    unsigned long long __spare2[14];
+};
+
+/*
+ * Clocks (clock_gettime, clock_nanosleep). REALTIME is the RTC's local
+ * time advanced by the timer, MONOTONIC (and BOOTTIME) the time since
+ * boot; both step in milliseconds. The CPU-time clocks are not there.
+ */
+#define CLOCK_REALTIME          0
+#define CLOCK_MONOTONIC         1
+#define CLOCK_MONOTONIC_RAW     4
+#define CLOCK_REALTIME_COARSE   5
+#define CLOCK_MONOTONIC_COARSE  6
+#define CLOCK_BOOTTIME          7
+#define TIMER_ABSTIME           1   /* clock_nanosleep: the time is a deadline */
+
+/* The time types of the system calls: 32-bit (old calls) and 64-bit (the *_time64 ones). */
+struct linux_timespec
+{
+    long tv_sec;
+    long tv_nsec;
+};
+
+struct linux_timespec64
+{
+    long long tv_sec;
+    long long tv_nsec;
+};
+
+struct linux_timeval
+{
+    long tv_sec;
+    long tv_usec;
+};
+
+/* wait4(): resource usage of the child. Not measured: all zeros. */
+struct linux_rusage
+{
+    struct linux_timeval ru_utime;
+    struct linux_timeval ru_stime;
+    long ru_other[14];          /* ru_maxrss ... ru_nivcsw */
+};
+
+/* uname() */
+#define UTSNAME_LEN 65
+
+struct utsname
+{
+    char sysname[UTSNAME_LEN];      /* "RoxyOS" */
+    char nodename[UTSNAME_LEN];     /* "roxy" */
+    char release[UTSNAME_LEN];
+    char version[UTSNAME_LEN];
+    char machine[UTSNAME_LEN];      /* "i686" */
+    char domainname[UTSNAME_LEN];   /* "(none)" */
 };
 
 /* Longest file name (one path component), without the NUL */
@@ -295,10 +432,11 @@ struct user_desc
 #define AT_EXECFN   31      /* the path given to execve */
 
 /*
- * Signals (Linux i386 numbers). There are no handlers yet: each signal has
- * its default action. SIGCHLD, SIGURG and SIGWINCH are ignored, SIGSTOP,
- * SIGTSTP, SIGTTIN and SIGTTOU stop the process until SIGCONT, and the rest
- * end it with exit code 128 + the signal number.
+ * Signals (Linux i386 numbers). Handlers do not run yet: each signal has
+ * its default action unless rt_sigaction set it to SIG_IGN (below).
+ * SIGCHLD, SIGURG and SIGWINCH are ignored, SIGSTOP, SIGTSTP, SIGTTIN and
+ * SIGTTOU stop the process until SIGCONT, and the rest end it: the wait
+ * status says which signal (WTERM_STATUS), the exit code is 128 + it.
  */
 #define SIGHUP    1
 #define SIGINT    2     /* Ctrl+C */
@@ -332,6 +470,34 @@ struct user_desc
 #define SIGPWR    30
 #define SIGSYS    31
 #define NSIG      32    /* signals are 1 .. NSIG - 1 */
+
+/*
+ * rt_sigaction / rt_sigprocmask (174/175), the kernel side of Linux's
+ * sigaction(). Handlers are kept but not run yet (ROADMAP L3): a signal
+ * whose handler is SIG_IGN is ignored (except SIGKILL, SIGSTOP; SIGCONT
+ * still continues), any other still has its default action. The mask is
+ * kept and returned, but blocks nothing yet. sigsetsize must be 8 (64
+ * signal bits, of which RoxyOS has the first 31). fork copies both, exec
+ * resets handlers to SIG_DFL except ignored ones and keeps the mask.
+ */
+#define SIG_DFL ((void (*)(int))0)
+#define SIG_IGN ((void (*)(int))1)
+
+#define SIG_BLOCK   0
+#define SIG_UNBLOCK 1
+#define SIG_SETMASK 2
+
+#define SA_RESTORER 0x04000000
+
+struct k_sigaction
+{
+    void (*handler)(int);
+    unsigned long flags;            /* SA_* */
+    void (*restorer)(void);
+    unsigned int mask[2];
+};
+
+#define KSIGSET_SIZE 8
 
 /* Exit code of a process ended by kill() (128 + SIGKILL, as in shells) */
 #define EXIT_KILLED 137

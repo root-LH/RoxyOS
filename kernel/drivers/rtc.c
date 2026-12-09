@@ -208,6 +208,14 @@ uint32_t rtc_now(void)
     return boot_epoch + (pit_uptime_seconds() - boot_seconds);
 }
 
+void rtc_now_split(uint32_t *seconds, uint32_t *millis)
+{
+    uint32_t up;
+
+    pit_uptime_split(&up, millis);
+    *seconds = boot_epoch + (up - boot_seconds);
+}
+
 uint32_t rtc_boot_time(void)
 {
     return boot_epoch;

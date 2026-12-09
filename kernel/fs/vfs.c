@@ -369,13 +369,23 @@ int vfs_open(const char *path, int flags, inode_t **out)
         r = dir->fs->ops->create(dir, name, INODE_FILE, &inode);
 
         /* Someone else may have created it in between. */
-        if (r == -EEXIST)
+        if (r == -EEXIST && !(flags & O_EXCL))
             r = dir->fs->ops->lookup(dir, name, &inode);
 
         inode_put(dir);
 
         if (r != 0)
             return r;
+    }
+    else if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL))
+    {
+        inode_put(inode);
+        return -EEXIST;
+    }
+    else if ((flags & O_DIRECTORY) && inode->type != INODE_DIR)
+    {
+        inode_put(inode);
+        return -ENOTDIR;
     }
     else if (inode->type == INODE_DIR && writing)
     {

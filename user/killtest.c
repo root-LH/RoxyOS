@@ -9,7 +9,7 @@
 
 /*
  * kill(): a child spinning in user mode, a child asleep in sys_sleep and a
- * child blocked reading stdin are all ended with EXIT_KILLED. WNOHANG and
+ * child blocked reading stdin are all ended by SIGKILL (exit code EXIT_KILLED). WNOHANG and
  * kill() of kernel threads / missing pids are checked too.
  *
  * Signals: SIGTERM's exit code, stop / continue with WUNTRACED (a stopped
@@ -126,7 +126,9 @@ static void signal_tests(void)
     check("SIGCHLD is ignored", kill(pid, SIGCHLD) == 0 &&
           (msleep(30), waitpid(pid, &status, WNOHANG)) == 0);
     kill(pid, SIGTERM);
-    check("SIGTERM status = 143", waitpid(pid, &status, 0) == pid && status == 128 + SIGTERM);
+    check("SIGTERM status = 143", waitpid(pid, &status, 0) == pid && WEXITCODE(status) == 128 + SIGTERM);
+    check("WIFSIGNALED / WTERMSIG", WIFSIGNALED(status) && !WIFEXITED(status) &&
+          WTERMSIG(status) == SIGTERM && status == SIGTERM);
 
     /* Stop a spinning child: reported once, with the signal. */
     pid = child(spin, 0);
@@ -138,7 +140,7 @@ static void signal_tests(void)
     check("without WUNTRACED: still running", waitpid(pid, &status, WNOHANG) == 0);
     kill(pid, SIGCONT);
     kill(pid, SIGINT);
-    check("continued, then SIGINT = 130", waitpid(pid, &status, 0) == pid && status == 130);
+    check("continued, then SIGINT = 130", waitpid(pid, &status, 0) == pid && WEXITCODE(status) == 130);
 
     /* A stopped child does not run: its ticks stop until SIGCONT. */
     int fds[2];
@@ -171,7 +173,7 @@ static void signal_tests(void)
     msleep(50);
     check("stopped reader leaves the byte", waitpid(pid, &status, WNOHANG) == 0);
     kill(pid, SIGCONT);
-    check("reader resumes and reads it", waitpid(pid, &status, 0) == pid && status == 'x');
+    check("reader resumes and reads it", waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 'x');
     close(fds[0]);
     close(fds[1]);
 
@@ -183,7 +185,8 @@ static void signal_tests(void)
     msleep(400);
     check("stopped sleeper has not exited", waitpid(pid, &status, WNOHANG) == 0);
     kill(pid, SIGCONT);
-    check("sleeper exits 7 after SIGCONT", waitpid(pid, &status, 0) == pid && status == 7);
+    check("sleeper exits 7 after SIGCONT", waitpid(pid, &status, 0) == pid &&
+          WIFEXITED(status) && WEXITSTATUS(status) == 7 && status == 7 << 8);
 
     /* A process group gets the signal as a whole. */
     int a = child(spin, 0);
@@ -192,8 +195,8 @@ static void signal_tests(void)
     setpgid(b, a);
     msleep(30);
     check("kill(-pgid, SIGTERM)", kill(-a, SIGTERM) == 0);
-    check("both group members end", waitpid(a, &status, 0) == a && status == 143 &&
-          waitpid(b, &status, 0) == b && status == 143);
+    check("both group members end", waitpid(a, &status, 0) == a && WEXITCODE(status) == 143 &&
+          waitpid(b, &status, 0) == b && WEXITCODE(status) == 143);
     check("kill(-missing group) -> ESRCH", kill(-a, SIGTERM) == -1 && errno == ESRCH);
 
     check("strsignal(SIGTSTP)", strcmp(strsignal(SIGTSTP), "Stopped") == 0);
@@ -211,19 +214,19 @@ int main(void)
     check("WNOHANG on a running child = 0", waitpid(spinner, &status, WNOHANG) == 0);
     check("kill(spinner, SIGKILL)", kill(spinner, SIGKILL) == 0);
     check("spinner status = EXIT_KILLED",
-          waitpid(spinner, &status, 0) == spinner && status == EXIT_KILLED);
+          waitpid(spinner, &status, 0) == spinner && WEXITCODE(status) == EXIT_KILLED);
 
     int sleeper = spawn(1);
     msleep(50);
     kill(sleeper, SIGKILL);
     check("sleeper status = EXIT_KILLED",
-          waitpid(sleeper, &status, 0) == sleeper && status == EXIT_KILLED);
+          waitpid(sleeper, &status, 0) == sleeper && WEXITCODE(status) == EXIT_KILLED);
 
     int reader = spawn(2);
     msleep(50);
     kill(reader, SIGKILL);
     check("stdin reader status = EXIT_KILLED",
-          waitpid(reader, &status, 0) == reader && status == EXIT_KILLED);
+          waitpid(reader, &status, 0) == reader && WEXITCODE(status) == EXIT_KILLED);
 
     check("kill(kernel thread) fails", kill(1, SIGKILL) == -1);
     check("kill(missing pid) fails", kill(12345, SIGKILL) == -1);

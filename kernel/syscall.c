@@ -369,10 +369,13 @@ static int32_t sys_open(registers_t *r)
         (err = file_open_err(path, (int)r->ecx, &file)) != 0)
         return err;
 
-    int fd = fd_install(process_current(), file);
+    process_t *proc = process_current();
+    int fd = fd_install(proc, file);
 
     if (fd < 0)
         file_close(file);
+    else if (r->ecx & O_CLOEXEC)
+        proc->fd_flags[fd] = FD_CLOEXEC;
 
     return fd;
 }
@@ -694,17 +697,6 @@ out:
     return result;
 }
 
-static int32_t sys_waitpid(registers_t *r)
-{
-    int status;
-    int pid = process_waitpid((int)r->ebx, &status, (int)r->edx);
-
-    if (pid > 0 && r->ecx && to_caller(r->ecx, &status, sizeof(status)) != 0)
-        return -EFAULT;
-
-    return pid;
-}
-
 /* brk(addr): moves the heap end to addr; returns the end after the call (Linux: never -errno). */
 static int32_t sys_brk(registers_t *r)
 {
@@ -771,6 +763,7 @@ static int32_t sys_fcntl(registers_t *r)
     switch ((int)r->ecx)
     {
         case F_DUPFD:
+        case F_DUPFD_CLOEXEC:
         {
             if (arg < 0 || arg >= PROCESS_MAX_FD)
                 return -EINVAL;
@@ -779,6 +772,8 @@ static int32_t sys_fcntl(registers_t *r)
 
             if (nfd < 0)
                 file_close(file);
+            else if ((int)r->ecx == F_DUPFD_CLOEXEC)
+                proc->fd_flags[nfd] = FD_CLOEXEC;
 
             return nfd;
         }
@@ -1610,6 +1605,739 @@ static int32_t sys_sockinfo(registers_t *r)
     return to_caller(r->ecx, &info, sizeof(info)) == 0 ? 0 : -EFAULT;
 }
 
+/* ---- Linux compatibility (ROADMAP 10 L2): what static busybox / musl programs call ---- */
+
+_Static_assert(sizeof(struct stat64) == 96, "struct stat64 must match Linux i386");
+_Static_assert(__builtin_offsetof(struct stat64, st_size) == 44 &&
+               __builtin_offsetof(struct stat64, st_ino) == 88,
+               "struct stat64 must match Linux i386");
+_Static_assert(sizeof(struct statx) == 256 &&
+               __builtin_offsetof(struct statx, stx_mtime) == 112 &&
+               __builtin_offsetof(struct statx, stx_dev_minor) == 140,
+               "struct statx must match Linux");
+_Static_assert(sizeof(struct linux_rusage) == 72, "struct rusage must match Linux i386");
+_Static_assert(sizeof(struct k_sigaction) == 20, "struct k_sigaction must match Linux i386");
+
+static void stat_to_stat64(const struct stat *st, struct stat64 *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->st_dev = st->st_dev;
+    out->__st_ino = st->st_ino;
+    out->st_ino = st->st_ino;
+    out->st_mode = st->st_mode;
+    out->st_nlink = st->st_nlink;
+    out->st_uid = st->st_uid;
+    out->st_gid = st->st_gid;
+    out->st_rdev = st->st_rdev;
+    out->st_size = st->st_size;
+    out->st_blksize = st->st_blksize;
+    out->st_blocks = st->st_blocks;
+    out->st_atime = (unsigned long)st->st_atime;
+    out->st_mtime = (unsigned long)st->st_mtime;
+    out->st_ctime = (unsigned long)st->st_ctime;
+}
+
+static void stat_to_statx(const struct stat *st, struct statx *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->stx_mask = STATX_BASIC_STATS;
+    out->stx_blksize = st->st_blksize;
+    out->stx_nlink = st->st_nlink;
+    out->stx_uid = st->st_uid;
+    out->stx_gid = st->st_gid;
+    out->stx_mode = st->st_mode;
+    out->stx_ino = st->st_ino;
+    out->stx_size = st->st_size;
+    out->stx_blocks = st->st_blocks;
+    out->stx_atime.tv_sec = st->st_atime;
+    out->stx_mtime.tv_sec = st->st_mtime;
+    out->stx_ctime.tv_sec = st->st_ctime;
+    out->stx_rdev_minor = st->st_rdev;
+    out->stx_dev_minor = st->st_dev;
+}
+
+/*
+ * Resolves the (dirfd, path) pair of an *at() call into *path_out (an
+ * absolute path, or one relative to the working directory). Only
+ * AT_FDCWD and absolute paths can be resolved: an open directory does not
+ * remember its path. With AT_EMPTY_PATH, an empty path means dirfd itself:
+ * *file_out is set and the path left empty. Returns 0 or -errno.
+ */
+static int at_path(int dirfd, uint32_t upath, int flags, char *path_out, file_t **file_out)
+{
+    int err = path_from_caller(path_out, upath);
+
+    *file_out = 0;
+
+    if (err != 0)
+        return err;
+
+    if (path_out[0] == '\0')
+    {
+        if (!(flags & AT_EMPTY_PATH))
+            return -ENOENT;
+
+        if (dirfd == AT_FDCWD)
+        {
+            strcpy(path_out, ".");
+            return 0;
+        }
+
+        *file_out = fd_get(process_current(), dirfd);
+        return *file_out ? 0 : -EBADF;
+    }
+
+    if (path_out[0] == '/' || dirfd == AT_FDCWD)
+        return 0;
+
+    file_t *dir = fd_get(process_current(), dirfd);
+
+    if (!dir)
+        return -EBADF;
+
+    if (dir->type != FILE_INODE || dir->inode->type != INODE_DIR)
+        return -ENOTDIR;
+
+    klog("[syscall] pid %u: a path relative to an open directory (fd %d) is not supported\n",
+         process_current()->pid, dirfd);
+
+    return -EOPNOTSUPP;
+}
+
+/* The stat of (dirfd, path) for the *at() calls. */
+static int at_stat(int dirfd, uint32_t upath, int flags, struct stat *st)
+{
+    char path[PATH_MAX];
+    file_t *file;
+    int err = at_path(dirfd, upath, flags, path, &file);
+
+    if (err != 0)
+        return err;
+
+    return file ? file_stat(file, st) : vfs_stat(path, st);
+}
+
+static int32_t stat64_to_caller(uint32_t dst, const struct stat *st)
+{
+    struct stat64 st64;
+
+    stat_to_stat64(st, &st64);
+
+    return to_caller(dst, &st64, sizeof(st64));
+}
+
+/* stat64(path, &st64) and lstat64: there are no symbolic links, so they are the same. */
+static int32_t sys_stat64(registers_t *r)
+{
+    char path[PATH_MAX];
+    struct stat st;
+    int err;
+
+    if ((err = path_from_caller(path, r->ebx)) != 0 || (err = vfs_stat(path, &st)) != 0)
+        return err;
+
+    return stat64_to_caller(r->ecx, &st);
+}
+
+static int32_t sys_fstat64(registers_t *r)
+{
+    file_t *file = fd_get(process_current(), (int)r->ebx);
+    struct stat st;
+
+    if (!file)
+        return -EBADF;
+
+    int err = file_stat(file, &st);
+
+    return err != 0 ? err : stat64_to_caller(r->ecx, &st);
+}
+
+/* fstatat64(dirfd, path, &st64, flags) */
+static int32_t sys_fstatat64(registers_t *r)
+{
+    struct stat st;
+    int err = at_stat((int)r->ebx, r->ecx, (int)r->esi, &st);
+
+    return err != 0 ? err : stat64_to_caller(r->edx, &st);
+}
+
+/* statx(dirfd, path, flags, mask, &statx): the basic fields, whatever mask asks for. */
+static int32_t sys_statx(registers_t *r)
+{
+    struct stat st;
+    struct statx stx;
+    int err = at_stat((int)r->ebx, r->ecx, (int)r->edx, &st);
+
+    if (err != 0)
+        return err;
+
+    stat_to_statx(&st, &stx);
+
+    return to_caller(r->edi, &stx, sizeof(stx));
+}
+
+/* access(path, mode) and faccessat: no permissions, only whether it exists (X_OK: a file or directory). */
+static int32_t check_access(const struct stat *st, uint32_t mode)
+{
+    if ((mode & X_OK) && !S_ISREG(st->st_mode) && !S_ISDIR(st->st_mode))
+        return -EACCES;
+
+    return 0;
+}
+
+static int32_t sys_access(registers_t *r)
+{
+    char path[PATH_MAX];
+    struct stat st;
+    int err;
+
+    if (r->ecx & ~(uint32_t)(R_OK | W_OK | X_OK))
+        return -EINVAL;
+
+    if ((err = path_from_caller(path, r->ebx)) != 0 || (err = vfs_stat(path, &st)) != 0)
+        return err;
+
+    return check_access(&st, r->ecx);
+}
+
+/* faccessat(dirfd, path, mode, flags) */
+static int32_t sys_faccessat(registers_t *r)
+{
+    struct stat st;
+    int err;
+
+    if (r->edx & ~(uint32_t)(R_OK | W_OK | X_OK))
+        return -EINVAL;
+
+    if ((err = at_stat((int)r->ebx, r->ecx, (int)r->esi, &st)) != 0)
+        return err;
+
+    return check_access(&st, r->edx);
+}
+
+/* readlink(path, buf, size): nothing is a symbolic link, so an existing path is -EINVAL. */
+static int32_t sys_readlink(registers_t *r)
+{
+    char path[PATH_MAX];
+    struct stat st;
+    int err;
+
+    if ((int32_t)r->edx <= 0)
+        return -EINVAL;
+
+    if ((err = path_from_caller(path, r->ebx)) != 0 || (err = vfs_stat(path, &st)) != 0)
+        return err;
+
+    return -EINVAL;
+}
+
+/* readlinkat(dirfd, path, buf, size) */
+static int32_t sys_readlinkat(registers_t *r)
+{
+    struct stat st;
+    int err;
+
+    if ((int32_t)r->esi <= 0)
+        return -EINVAL;
+
+    if ((err = at_stat((int)r->ebx, r->ecx, 0, &st)) != 0)
+        return err;
+
+    return -EINVAL;
+}
+
+/* _llseek(fd, offset_high, offset_low, &result, whence): the 64-bit lseek musl uses. */
+static int32_t sys_llseek(registers_t *r)
+{
+    file_t *file = fd_get(process_current(), (int)r->ebx);
+
+    if (!file)
+        return -EBADF;
+
+    /* Files are below 8 MB: the offset must fit in 32 bits (signed). */
+    if (r->ecx != ((int32_t)r->edx < 0 ? 0xFFFFFFFFu : 0))
+        return -EINVAL;
+
+    int32_t pos = file_seek(file, (int32_t)r->edx, (int)r->edi);
+
+    if (pos < 0)
+        return pos;
+
+    long long result = pos;
+
+    return to_caller(r->esi, &result, sizeof(result));
+}
+
+/* wait4(pid, &status, options, &rusage) and waitpid(pid, &status, options). */
+static int32_t do_wait(int pid, uint32_t ustatus, uint32_t options, uint32_t urusage)
+{
+    int status;
+
+    /* WCONTINUED and the thread flags (__WALL, __WCLONE) are accepted; a continue is never reported. */
+    int got = process_waitpid(pid, &status, (int)(options & (WNOHANG | WUNTRACED)));
+
+    if (got > 0 && ustatus && to_caller(ustatus, &status, sizeof(status)) != 0)
+        return -EFAULT;
+
+    if (got >= 0 && urusage)
+    {
+        struct linux_rusage ru;
+
+        memset(&ru, 0, sizeof(ru));
+
+        if (to_caller(urusage, &ru, sizeof(ru)) != 0)
+            return -EFAULT;
+    }
+
+    return got;
+}
+
+static int32_t sys_waitpid(registers_t *r)
+{
+    return do_wait((int)r->ebx, r->ecx, r->edx, 0);
+}
+
+static int32_t sys_wait4(registers_t *r)
+{
+    return do_wait((int)r->ebx, r->ecx, r->edx, r->esi);
+}
+
+static void copy_field(char *dst, const char *src)
+{
+    copy_name(dst, src, UTSNAME_LEN);
+}
+
+static int32_t sys_uname(registers_t *r)
+{
+    struct utsname u;
+
+    memset(&u, 0, sizeof(u));
+    copy_field(u.sysname, "RoxyOS");
+    copy_field(u.nodename, "roxy");
+    copy_field(u.release, "0.10");
+    copy_field(u.version, __DATE__ " " __TIME__);
+    copy_field(u.machine, "i686");
+    copy_field(u.domainname, "(none)");
+
+    return to_caller(r->ebx, &u, sizeof(u));
+}
+
+/* getuid, geteuid, getgid, getegid (16- and 32-bit): there is only root. */
+static int32_t sys_getid(registers_t *r)
+{
+    (void)r;
+
+    return 0;
+}
+
+static int32_t sys_getppid(registers_t *r)
+{
+    (void)r;
+
+    process_t *parent = process_current()->parent;
+
+    return parent ? (int32_t)parent->pid : 0;
+}
+
+static int32_t sys_getpgrp(registers_t *r)
+{
+    (void)r;
+
+    return (int32_t)process_current()->pgid;
+}
+
+static int32_t sys_umask(registers_t *r)
+{
+    process_t *proc = process_current();
+    uint32_t old = proc->umask;
+
+    proc->umask = r->ebx & 0777;
+
+    return (int32_t)old;
+}
+
+/* tkill(tid, sig): one thread per process, so the thread id is the pid. */
+static int32_t sys_tkill(registers_t *r)
+{
+    if ((int32_t)r->ebx <= 0)
+        return -EINVAL;
+
+    return process_send_signal((int)r->ebx, (int)r->ecx);
+}
+
+/* tgkill(tgid, tid, sig) */
+static int32_t sys_tgkill(registers_t *r)
+{
+    if ((int32_t)r->ebx <= 0 || (int32_t)r->ecx <= 0)
+        return -EINVAL;
+
+    if (r->ebx != r->ecx)
+        return -ESRCH;
+
+    return process_send_signal((int)r->ecx, (int)r->edx);
+}
+
+/*
+ * pause(): sleeps until a signal ends the process. A stop ends the sleep
+ * too, and the call starts again on SIGCONT (process_syscall_exit), so
+ * it only returns once handlers exist (ROADMAP L3).
+ */
+static int32_t sys_pause(registers_t *r)
+{
+    (void)r;
+
+    wait_queue_t wq = WAIT_QUEUE_INIT;
+    uint32_t flags = irq_save();
+
+    while (wait_queue_sleep(&wq, 1) == 0)
+        ;
+
+    irq_restore(flags);
+
+    return -EINTR;
+}
+
+/* ---- Clocks ---- */
+
+/* The time of clock clk now: seconds and milliseconds. Returns 0 or -EINVAL. */
+static int clock_read(uint32_t clk, uint32_t *sec, uint32_t *ms)
+{
+    switch (clk)
+    {
+        case CLOCK_REALTIME:
+        case CLOCK_REALTIME_COARSE:
+            rtc_now_split(sec, ms);
+            return 0;
+
+        case CLOCK_MONOTONIC:
+        case CLOCK_MONOTONIC_RAW:
+        case CLOCK_MONOTONIC_COARSE:
+        case CLOCK_BOOTTIME:
+            pit_uptime_split(sec, ms);
+            return 0;
+
+        default:
+            return -EINVAL;
+    }
+}
+
+/* clock_gettime(clk, &ts) with a 32-bit (time64 = 0) or 64-bit timespec. */
+static int32_t clock_gettime_to(uint32_t clk, uint32_t dst, int time64)
+{
+    uint32_t sec, ms;
+    int err = clock_read(clk, &sec, &ms);
+
+    if (err != 0)
+        return err;
+
+    if (time64)
+    {
+        struct linux_timespec64 ts = { sec, ms * 1000000 };
+
+        return to_caller(dst, &ts, sizeof(ts));
+    }
+
+    struct linux_timespec ts = { (long)sec, (long)(ms * 1000000) };
+
+    return to_caller(dst, &ts, sizeof(ts));
+}
+
+static int32_t sys_clock_gettime(registers_t *r)
+{
+    return clock_gettime_to(r->ebx, r->ecx, 0);
+}
+
+static int32_t sys_clock_gettime64(registers_t *r)
+{
+    return clock_gettime_to(r->ebx, r->ecx, 1);
+}
+
+/* clock_getres(clk, &ts): the clocks step in milliseconds. */
+static int32_t clock_getres_to(uint32_t clk, uint32_t dst, int time64)
+{
+    uint32_t sec, ms;
+    int err = clock_read(clk, &sec, &ms);
+
+    if (err != 0 || !dst)
+        return err;
+
+    if (time64)
+    {
+        struct linux_timespec64 ts = { 0, 1000000 };
+
+        return to_caller(dst, &ts, sizeof(ts));
+    }
+
+    struct linux_timespec ts = { 0, 1000000 };
+
+    return to_caller(dst, &ts, sizeof(ts));
+}
+
+static int32_t sys_clock_getres(registers_t *r)
+{
+    return clock_getres_to(r->ebx, r->ecx, 0);
+}
+
+static int32_t sys_clock_getres_time64(registers_t *r)
+{
+    return clock_getres_to(r->ebx, r->ecx, 1);
+}
+
+/* gettimeofday(&tv, &tz): tz (struct timezone, two ints) is zeros. */
+static int32_t sys_gettimeofday(registers_t *r)
+{
+    uint32_t sec, ms;
+
+    rtc_now_split(&sec, &ms);
+
+    if (r->ebx)
+    {
+        struct linux_timeval tv = { (long)sec, (long)(ms * 1000) };
+
+        if (to_caller(r->ebx, &tv, sizeof(tv)) != 0)
+            return -EFAULT;
+    }
+
+    if (r->ecx)
+    {
+        int tz[2] = { 0, 0 };
+
+        if (to_caller(r->ecx, tz, sizeof(tz)) != 0)
+            return -EFAULT;
+    }
+
+    return 0;
+}
+
+/*
+ * Sleeps for sec seconds + nsec nanoseconds (rounded up to milliseconds).
+ * Returns 0, or -EINTR if the process is killed or stopped, with the
+ * time left in *left_sec / *left_ms. (A stop restarts the call from the
+ * start when the process continues: process_syscall_exit.)
+ */
+static int nap(uint32_t sec, uint32_t nsec, uint32_t *left_sec, uint32_t *left_ms)
+{
+    uint32_t extra_ms = nsec / 1000000 + (nsec % 1000000 != 0);
+
+    while (sec > 0 || extra_ms > 0)
+    {
+        /* In pieces of at most 1000 s so the milliseconds fit in 32 bits. */
+        uint32_t part = sec > 1000 ? 1000 : sec;
+        uint32_t ms = part * 1000 + extra_ms;
+        uint32_t start = pit_get_ticks();
+        wait_queue_t wq = WAIT_QUEUE_INIT;
+
+        sec -= part;
+        extra_ms = 0;
+
+        uint32_t flags = irq_save();
+        int r = wait_queue_sleep_timeout(&wq, 1, ms_to_ticks(ms));
+        irq_restore(flags);
+
+        if (r < 0)
+        {
+            uint32_t slept = ticks_to_ms(pit_get_ticks() - start);
+            uint32_t rest = slept < ms ? ms - slept : 0;
+
+            *left_sec = sec + rest / 1000;
+            *left_ms = rest % 1000;
+            return -EINTR;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * clock_nanosleep(clk, flags, &req, &rem) and nanosleep(&req, &rem), with
+ * 32-bit or 64-bit timespecs. TIMER_ABSTIME: req is a time of clock clk.
+ */
+static int32_t do_nanosleep(uint32_t clk, uint32_t flags, uint32_t ureq, uint32_t urem, int time64)
+{
+    long long sec;
+    long nsec;
+
+    if (time64)
+    {
+        struct linux_timespec64 ts;
+
+        if (from_caller(&ts, ureq, sizeof(ts)) != 0)
+            return -EFAULT;
+
+        sec = ts.tv_sec;
+        nsec = (long)ts.tv_nsec;
+
+        if (ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
+            return -EINVAL;
+    }
+    else
+    {
+        struct linux_timespec ts;
+
+        if (from_caller(&ts, ureq, sizeof(ts)) != 0)
+            return -EFAULT;
+
+        sec = ts.tv_sec;
+        nsec = ts.tv_nsec;
+    }
+
+    if (sec < 0 || nsec < 0 || nsec >= 1000000000)
+        return -EINVAL;
+
+    uint32_t now_sec, now_ms;
+    int err = clock_read(clk, &now_sec, &now_ms);
+
+    if (err != 0)
+        return err;
+
+    if (flags & TIMER_ABSTIME)
+    {
+        /* Turn the deadline into a duration (0 if it has passed). */
+        long long d_ns = (long long)nsec - (long long)now_ms * 1000000;
+
+        sec -= now_sec;
+
+        if (d_ns < 0)
+        {
+            d_ns += 1000000000;
+            sec--;
+        }
+
+        nsec = (long)d_ns;
+
+        if (sec < 0)
+            return 0;
+
+        urem = 0;               /* not written for an absolute sleep */
+    }
+
+    if (sec > 0x7FFFFFFF)
+        sec = 0x7FFFFFFF;
+
+    uint32_t left_sec, left_ms;
+
+    err = nap((uint32_t)sec, (uint32_t)nsec, &left_sec, &left_ms);
+
+    if (err == -EINTR && urem)
+    {
+        int put;
+
+        if (time64)
+        {
+            struct linux_timespec64 rem = { left_sec, left_ms * 1000000 };
+
+            put = to_caller(urem, &rem, sizeof(rem));
+        }
+        else
+        {
+            struct linux_timespec rem = { (long)left_sec, (long)(left_ms * 1000000) };
+
+            put = to_caller(urem, &rem, sizeof(rem));
+        }
+
+        if (put != 0)
+            return -EFAULT;
+    }
+
+    return err;
+}
+
+static int32_t sys_nanosleep(registers_t *r)
+{
+    return do_nanosleep(CLOCK_MONOTONIC, 0, r->ebx, r->ecx, 0);
+}
+
+static int32_t sys_clock_nanosleep(registers_t *r)
+{
+    return do_nanosleep(r->ebx, r->ecx, r->edx, r->esi, 0);
+}
+
+static int32_t sys_clock_nanosleep_time64(registers_t *r)
+{
+    return do_nanosleep(r->ebx, r->ecx, r->edx, r->esi, 1);
+}
+
+/* ---- Signal handlers and mask (kept; see abi.h) ---- */
+
+/* rt_sigaction(sig, &act, &oldact, sigsetsize) */
+static int32_t sys_rt_sigaction(registers_t *r)
+{
+    process_t *proc = process_current();
+    int sig = (int)r->ebx;
+    struct k_sigaction act, old;
+
+    if (r->esi != KSIGSET_SIZE || sig < 1 || sig > 64)
+        return -EINVAL;
+
+    if (r->ecx && (sig == SIGKILL || sig == SIGSTOP))
+        return -EINVAL;
+
+    if (r->ecx && from_caller(&act, r->ecx, sizeof(act)) != 0)
+        return -EFAULT;
+
+    /* Real-time signals (32~64) are never sent: accepted, nothing is kept. */
+    if (sig >= NSIG)
+        memset(&old, 0, sizeof(old));
+    else
+        old = proc->sig_actions[sig];
+
+    if (r->edx && to_caller(r->edx, &old, sizeof(old)) != 0)
+        return -EFAULT;
+
+    if (r->ecx && sig < NSIG)
+        proc->sig_actions[sig] = act;
+
+    return 0;
+}
+
+/* rt_sigprocmask(how, &set, &oldset, sigsetsize) */
+static int32_t sys_rt_sigprocmask(registers_t *r)
+{
+    process_t *proc = process_current();
+    uint32_t set[2], old[2] = { proc->sig_mask[0], proc->sig_mask[1] };
+
+    if (r->esi != KSIGSET_SIZE)
+        return -EINVAL;
+
+    if (r->ecx)
+    {
+        if (from_caller(set, r->ecx, sizeof(set)) != 0)
+            return -EFAULT;
+
+        switch (r->ebx)
+        {
+            case SIG_BLOCK:
+                set[0] |= old[0];
+                set[1] |= old[1];
+                break;
+
+            case SIG_UNBLOCK:
+                set[0] = old[0] & ~set[0];
+                set[1] = old[1] & ~set[1];
+                break;
+
+            case SIG_SETMASK:
+                break;
+
+            default:
+                return -EINVAL;
+        }
+    }
+
+    if (r->edx && to_caller(r->edx, old, sizeof(old)) != 0)
+        return -EFAULT;
+
+    if (r->ecx)
+    {
+        /* SIGKILL and SIGSTOP cannot be blocked. */
+        set[0] &= ~((1u << (SIGKILL - 1)) | (1u << (SIGSTOP - 1)));
+        proc->sig_mask[0] = set[0];
+        proc->sig_mask[1] = set[1];
+    }
+
+    return 0;
+}
+
 /* Linux i386 numbers. */
 static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
 {
@@ -1626,6 +2354,9 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_TIME]        = sys_time,
     [SYS_LSEEK]       = sys_lseek,
     [SYS_GETPID]      = sys_getpid,
+    [SYS_GETUID]      = sys_getid,
+    [SYS_PAUSE]       = sys_pause,
+    [SYS_ACCESS]      = sys_access,
     [SYS_KILL]        = sys_kill,
     [SYS_RENAME]      = sys_rename,
     [SYS_MKDIR]       = sys_mkdir,
@@ -1633,25 +2364,61 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_DUP]         = sys_dup,
     [SYS_PIPE]        = sys_pipe,
     [SYS_BRK]         = sys_brk,
+    [SYS_GETGID]      = sys_getid,
+    [SYS_GETEUID]     = sys_getid,
+    [SYS_GETEGID]     = sys_getid,
     [SYS_IOCTL]       = sys_ioctl,
     [SYS_FCNTL]       = sys_fcntl,
     [SYS_SETPGID]     = sys_setpgid,
+    [SYS_UMASK]       = sys_umask,
     [SYS_DUP2]        = sys_dup2,
+    [SYS_GETPPID]     = sys_getppid,
+    [SYS_GETPGRP]     = sys_getpgrp,
+    [SYS_GETTIMEOFDAY] = sys_gettimeofday,
+    [SYS_READLINK]    = sys_readlink,
     [SYS_MUNMAP]      = sys_munmap,
     [SYS_SOCKETCALL]  = sys_socketcall,
     [SYS_STAT]        = sys_stat,
     [SYS_FSTAT]       = sys_fstat,
+    [SYS_WAIT4]       = sys_wait4,
+    [SYS_UNAME]       = sys_uname,
     [SYS_GETPGID]     = sys_getpgid,
+    [SYS__LLSEEK]     = sys_llseek,
     [SYS_READV]       = sys_readv,
     [SYS_WRITEV]      = sys_writev,
     [SYS_SCHED_YIELD] = sys_yield,
+    [SYS_NANOSLEEP]   = sys_nanosleep,
     [SYS_POLL]        = sys_poll,
+    [SYS_RT_SIGACTION] = sys_rt_sigaction,
+    [SYS_RT_SIGPROCMASK] = sys_rt_sigprocmask,
     [SYS_GETCWD]      = sys_getcwd,
+    [SYS_VFORK]       = sys_fork,
     [SYS_MMAP2]       = sys_mmap2,
+    [SYS_STAT64]      = sys_stat64,
+    [SYS_LSTAT64]     = sys_stat64,
+    [SYS_FSTAT64]     = sys_fstat64,
+    [SYS_GETUID32]    = sys_getid,
+    [SYS_GETGID32]    = sys_getid,
+    [SYS_GETEUID32]   = sys_getid,
+    [SYS_GETEGID32]   = sys_getid,
     [SYS_GETDENTS64]  = sys_getdents64,
+    [SYS_FCNTL64]     = sys_fcntl,
+    [SYS_GETTID]      = sys_getpid,
+    [SYS_TKILL]       = sys_tkill,
     [SYS_SET_THREAD_AREA] = sys_set_thread_area,
     [SYS_EXIT_GROUP]  = sys_exit,
     [SYS_SET_TID_ADDRESS] = sys_set_tid_address,
+    [SYS_CLOCK_GETTIME] = sys_clock_gettime,
+    [SYS_CLOCK_GETRES] = sys_clock_getres,
+    [SYS_CLOCK_NANOSLEEP] = sys_clock_nanosleep,
+    [SYS_TGKILL]      = sys_tgkill,
+    [SYS_FSTATAT64]   = sys_fstatat64,
+    [SYS_READLINKAT]  = sys_readlinkat,
+    [SYS_FACCESSAT]   = sys_faccessat,
+    [SYS_STATX]       = sys_statx,
+    [SYS_CLOCK_GETTIME64] = sys_clock_gettime64,
+    [SYS_CLOCK_GETRES_TIME64] = sys_clock_getres_time64,
+    [SYS_CLOCK_NANOSLEEP_TIME64] = sys_clock_nanosleep_time64,
 };
 
 /* RoxyOS-only calls, from SYS_ROXY_BASE. */

@@ -118,7 +118,7 @@ static int wait_child(int pid)
     int status = -1;
 
     waitpid(pid, &status, 0);
-    return status;
+    return status == -1 ? -1 : WEXITCODE(status);
 }
 
 /* The byte at position i of the bulk transfer pattern. */

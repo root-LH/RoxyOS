@@ -46,12 +46,12 @@ int main(void)
 
     /* Wait for the first child by pid even though it exits last. */
     int got = waitpid(pids[0], &status, 0);
-    printf("waitpid(%d) -> %d, status %d\n", pids[0], got, status);
+    printf("waitpid(%d) -> %d, exit code %d\n", pids[0], got, WEXITCODE(status));
 
     for (int i = 0; i < 2; i++)
     {
         got = wait(&status);
-        printf("wait() -> %d, status %d\n", got, status);
+        printf("wait() -> %d, exit code %d\n", got, WEXITCODE(status));
     }
 
     printf("wait() with no children -> %d\n", wait(&status));
@@ -71,7 +71,7 @@ int main(void)
     }
 
     waitpid(pid, &status, 0);
-    printf("exec child %d -> status %d\n", pid, status);
+    printf("exec child %d -> exit code %d\n", pid, WEXITCODE(status));
 
     printf("exec(missing) -> %d\n", exec("no-such-program", NULL));
 

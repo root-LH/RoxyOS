@@ -31,6 +31,9 @@ void rtc_from_epoch(uint32_t epoch, rtc_time_t *out);
 /* Current time in epoch seconds: boot time from the RTC + PIT uptime. */
 uint32_t rtc_now(void);
 
+/* rtc_now() and the milliseconds past that second (0~999). */
+void rtc_now_split(uint32_t *seconds, uint32_t *millis);
+
 /* When rtc_init() read the clock, in epoch seconds. */
 uint32_t rtc_boot_time(void);
 

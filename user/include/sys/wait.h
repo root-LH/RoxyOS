@@ -4,20 +4,27 @@
 #include <unistd.h>
 
 /*
- * Waits for child pid (-1 = any) to exit and stores its exit code in
- * *status. Note: the status is the plain exit code, 128 + n for a process
- * ended by signal n (EXIT_KILLED for kill -9). Options: WNOHANG, and
- * WUNTRACED to also return a child that stopped (Ctrl+Z, SIGSTOP), with
- * *status = WSTOP_STATUS(sig): test it with WIFSTOPPED, which is only
- * meaningful with WUNTRACED (an exit code such as 0x147F looks the same).
+ * Waits for child pid (-1 = any, 0 = any in this process group, < -1 =
+ * any in group -pid) to exit and stores its status in *status, encoded as
+ * on Linux: take it apart with the macros below. Options: WNOHANG, and
+ * WUNTRACED to also return a child that stopped (Ctrl+Z, SIGSTOP).
  */
 pid_t waitpid(pid_t pid, int *status, int options);
 
-#define WIFSTOPPED(s) (((s) & 0xFF) == 0x7F && ((s) >> 8) > 0 && ((s) >> 8) < NSIG)
-#define WSTOPSIG(s)   ((s) >> 8)
+/* The child called exit(): WEXITSTATUS is the code (0~255). */
+#define WIFEXITED(s)   (((s) & 0x7F) == 0)
+#define WEXITSTATUS(s) (((s) >> 8) & 0xFF)
 
-/* The signal that ended a process, or 0 if it exited normally (by its exit code). */
-#define WTERMSIG_CODE(code) ((code) > 128 && (code) < 128 + NSIG ? (code) - 128 : 0)
+/* A signal ended it: WTERMSIG is the signal. */
+#define WIFSIGNALED(s) (((s) & 0x7F) != 0 && ((s) & 0x7F) != 0x7F)
+#define WTERMSIG(s)    ((s) & 0x7F)
+
+/* It stopped (WUNTRACED only): WSTOPSIG is the signal. */
+#define WIFSTOPPED(s)  (((s) & 0xFF) == 0x7F)
+#define WSTOPSIG(s)    WEXITSTATUS(s)
+
+/* RoxyOS: the status as a shell's $? : the exit code, or 128 + the signal. */
+#define WEXITCODE(s)   (WIFSIGNALED(s) ? 128 + WTERMSIG(s) : WEXITSTATUS(s))
 
 /* waitpid(-1, status, 0) */
 pid_t wait(int *status);

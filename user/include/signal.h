@@ -5,7 +5,8 @@
 
 /*
  * Signals have their default actions only (no handlers yet, see abi.h):
- * end the process with exit code 128 + n, stop it, continue it (SIGCONT)
+ * end the process (the wait status says by signal n; exit code 128 + n,
+ * sys/wait.h WEXITCODE), stop it, continue it (SIGCONT)
  * or nothing (SIGCHLD, SIGURG, SIGWINCH).
  */
 

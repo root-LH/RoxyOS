@@ -54,12 +54,9 @@ int isatty(int fd);
 
 /*
  * Whether path exists (F_OK). There are no permissions, so R_OK and W_OK
- * always pass; X_OK needs a regular file (or a directory).
+ * always pass; X_OK needs a regular file (or a directory). F_OK ... R_OK
+ * come from abi.h.
  */
-#define F_OK 0
-#define X_OK 1
-#define W_OK 2
-#define R_OK 4
 int access(const char *path, int mode);
 
 pid_t getpid(void);

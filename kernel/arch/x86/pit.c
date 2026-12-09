@@ -1,5 +1,6 @@
 #include "../../include/pit.h"
 #include "../../include/io.h"
+#include "../../include/cpu.h"
 
 #define PIT_CHANNEL0   0x40
 #define PIT_COMMAND    0x43
@@ -62,4 +63,14 @@ uint32_t pit_uptime_ms(void)
 uint32_t pit_uptime_seconds(void)
 {
     return uptime_seconds;
+}
+
+void pit_uptime_split(uint32_t *seconds, uint32_t *millis)
+{
+    uint32_t flags = irq_save();
+
+    *seconds = uptime_seconds;
+    *millis = ms_in_second;
+
+    irq_restore(flags);
 }

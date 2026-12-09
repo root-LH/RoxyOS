@@ -558,9 +558,10 @@ int elf_exec(registers_t *frame, const char *path, const exec_args_t *args)
     proc->heap_start = proc->brk = img.brk;
     process_set_name(proc, path);
 
-    /* The new program starts with a clean FPU on its first use, and no TLS. */
+    /* The new program starts with a clean FPU on its first use, no TLS and no signal handlers. */
     fpu_release(proc);
     process_clear_tls(proc, frame);
+    process_reset_signals(proc);
 
     /* Return from this int 0x80 into the new program, registers cleared. */
     frame->edi = frame->esi = frame->ebp = frame->esp = 0;

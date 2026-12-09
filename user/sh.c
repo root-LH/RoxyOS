@@ -1203,7 +1203,7 @@ typedef struct
     int done[MAX_PIPE];     /* this process has exited */
     int count;
     int remaining;          /* processes not yet exited */
-    int status;             /* exit code of the last command */
+    int status;             /* wait status of the last command (sys/wait.h) */
     int stopped;
     int foreground;         /* the shell is waiting for it */
     char text[48];
@@ -1318,10 +1318,10 @@ static int job_event(int pid, int status)
 
                 if (job->status == 0)
                     strcpy(state, "Done");
-                else if (WTERMSIG_CODE(job->status))
-                    snprintf(state, sizeof(state), "%s", strsignal(WTERMSIG_CODE(job->status)));
+                else if (WIFSIGNALED(job->status))
+                    snprintf(state, sizeof(state), "%s", strsignal(WTERMSIG(job->status)));
                 else
-                    snprintf(state, sizeof(state), "Exit %d", job->status);
+                    snprintf(state, sizeof(state), "Exit %d", WEXITSTATUS(job->status));
 
                 job_print(j, state);
                 job_free(j);
@@ -1379,8 +1379,8 @@ static int job_wait(int j)
         return 128 + (stop_sig ? stop_sig : SIGTSTP);
     }
 
-    int status = job->remaining > 0 ? 1 : job->status;
-    int sig = WTERMSIG_CODE(status);
+    int status = job->remaining > 0 ? WEXIT_STATUS(1) : job->status;
+    int sig = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
 
     interrupted = sig == SIGINT || sig == SIGQUIT || sig == SIGKILL;
 
@@ -1390,7 +1390,7 @@ static int job_wait(int j)
 
     job_free(j);
 
-    return status;
+    return WEXITCODE(status);
 }
 
 /* A job number from "%n", "n", "%+" / "%%" or nothing (the current job); -1 if none. */
@@ -2416,7 +2416,7 @@ static int run_pipeline(pipeline_t *p, int background)
         }
 
         if (i == started - 1)
-            status = code;
+            status = WEXITCODE(code);
     }
 
     if (interactive)

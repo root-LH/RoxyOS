@@ -40,7 +40,7 @@ static int run(char *const argv[])
 
     int status;
 
-    return pid > 0 && waitpid(pid, &status, 0) == pid ? status : -1;
+    return pid > 0 && waitpid(pid, &status, 0) == pid ? WEXITCODE(status) : -1;
 }
 
 /* ------------------------------------------------------------------ */

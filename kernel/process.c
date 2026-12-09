@@ -112,6 +112,7 @@ static process_t *process_alloc(process_type_t type)
         proc->state = PROCESS_READY;
 
         strcpy(proc->cwd, "/");
+        proc->umask = 022;
 
         proc->kernel_stack = kernel_stacks[i];
         proc->trapframe = (registers_t *)
@@ -216,6 +217,9 @@ int process_fork(registers_t *frame)
     fd_copy(child, parent);
     fpu_copy(child, parent);
     memcpy(child->tls, parent->tls, sizeof(child->tls));
+    memcpy(child->sig_actions, parent->sig_actions, sizeof(child->sig_actions));
+    memcpy(child->sig_mask, parent->sig_mask, sizeof(child->sig_mask));
+    child->umask = parent->umask;
 
     /* The child resumes from the same int 0x80, with fork() returning 0. */
     *child->trapframe = *frame;
@@ -248,7 +252,9 @@ int process_waitpid(int pid, int *status, int options)
             if (child->state == PROCESS_UNUSED || child->parent != self)
                 continue;
 
-            if (pid != -1 && child->pid != (uint32_t)pid)
+            if (pid > 0 ? child->pid != (uint32_t)pid
+                : pid == 0 ? child->pgid != self->pgid
+                : pid < -1 ? child->pgid != (uint32_t)-pid : 0)
                 continue;
 
             found = 1;
@@ -271,7 +277,8 @@ int process_waitpid(int pid, int *status, int options)
             int child_pid = (int)child->pid;
 
             if (status)
-                *status = child->exit_code;
+                *status = child->term_sig ? WTERM_STATUS(child->term_sig)
+                                          : WEXIT_STATUS(child->exit_code);
 
             /* Exit code collected: let process_reap() free the slot. */
             child->parent = 0;
@@ -298,6 +305,28 @@ int process_waitpid(int pid, int *status, int options)
     }
 }
 
+/*
+ * Ends proc, which was killed (proc->killed), with its kill_code: 128 +
+ * the signal, which the wait status reports as the signal.
+ */
+static void kill_with_code(process_t *proc)
+{
+    if (!proc->kill_code)
+        proc->kill_code = EXIT_KILLED;
+
+    if (proc->kill_code > 128 && proc->kill_code < 128 + NSIG)
+        proc->term_sig = proc->kill_code - 128;
+
+    process_kill(proc, proc->kill_code);
+}
+
+void process_kill_by_signal(process_t *proc, int sig)
+{
+    proc->killed = 1;
+    proc->kill_code = 128 + sig;
+    kill_with_code(proc);
+}
+
 /* Ends proc with exit code `code` (128 + signal); see process_send_signal. */
 static void terminate(process_t *proc, int code)
 {
@@ -318,7 +347,7 @@ static void terminate(process_t *proc, int code)
          * Running or preempted in user mode: it holds no kernel state, so
          * it can go right away. (Ourselves: the trap path switches away.)
          */
-        process_kill(proc, proc->kill_code);
+        kill_with_code(proc);
     }
     else if (proc->state == PROCESS_WAITING && proc->wait_interruptible)
     {
@@ -376,6 +405,10 @@ static void signal_process(process_t *proc, int sig)
         }
         return;
     }
+
+    /* Ignored with rt_sigaction (SIGKILL and SIGSTOP cannot be). Handlers do not run yet. */
+    if (proc->sig_actions[sig].handler == SIG_IGN)
+        return;
 
     if (is_stop_signal(sig))
     {
@@ -478,7 +511,7 @@ void process_syscall_exit(process_t *proc, registers_t *r, uint32_t nr)
     /* A process killed while inside the kernel exits here, holding no kernel state. */
     if (proc->killed)
     {
-        process_kill(proc, proc->kill_code ? proc->kill_code : EXIT_KILLED);
+        kill_with_code(proc);
         return;
     }
 
@@ -751,6 +784,17 @@ void process_clear_tls(process_t *proc, registers_t *frame)
         gdt_load_tls(proc->tls);
 }
 
+void process_reset_signals(process_t *proc)
+{
+    for (int sig = 1; sig < NSIG; sig++)
+    {
+        struct k_sigaction *act = &proc->sig_actions[sig];
+
+        if (act->handler != SIG_IGN)
+            memset(act, 0, sizeof(*act));
+    }
+}
+
 void process_block(void)
 {
     scheduler_request_resched();
@@ -821,10 +865,8 @@ int process_wait(process_t *child)
         if (process_waitpid(pid, &code, WUNTRACED) < 0)
             return -1;
 
-        int sig = code >> 8;
-
-        if ((code & 0xFF) != 0x7F || sig <= 0 || sig >= NSIG)
-            return code;
+        if ((code & 0xFF) != 0x7F)
+            return (code & 0x7F) ? 128 + (code & 0x7F) : (code >> 8) & 0xFF;
 
         process_send_signal(pid, SIGCONT);
     }

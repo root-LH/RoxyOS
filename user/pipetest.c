@@ -96,7 +96,7 @@ static void broken(void)
     int status = 0;
 
     waitpid(pid, &status, 0);
-    check("write with no reader ends the writer (EXIT_PIPE)", status == EXIT_PIPE);
+    check("write with no reader ends the writer (SIGPIPE)", WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE);
 }
 
 static void capture(void)
@@ -174,7 +174,7 @@ static void kill_blocked_writer(void)
 
     int status;
     check("writer blocked on a full pipe killed",
-          waitpid(pid, &status, 0) == pid && status == EXIT_KILLED);
+          waitpid(pid, &status, 0) == pid && WEXITCODE(status) == EXIT_KILLED);
 
     close(fds[0]);
     close(fds[1]);

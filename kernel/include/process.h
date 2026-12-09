@@ -81,6 +81,18 @@ typedef struct process
     int killed;
     /* Exit code for that exit: 128 + the signal (EXIT_KILLED, EXIT_PIPE, ...). */
     int kill_code;
+    /* The signal that ended the process (wait status WTERM_STATUS), 0 = it exited. */
+    int term_sig;
+
+    /*
+     * rt_sigaction / rt_sigprocmask (abi.h): handlers are kept for ROADMAP
+     * L3; only SIG_IGN has an effect so far. sig_mask is kept, blocks nothing.
+     */
+    struct k_sigaction sig_actions[NSIG];
+    uint32_t sig_mask[2];
+
+    /* umask(): kept and returned; files have no permissions to apply it to. */
+    uint32_t umask;
 
     /*
      * Job control (process_send_signal). A stop signal takes effect at once
@@ -144,20 +156,29 @@ process_t *process_find(uint32_t pid);
 int process_fork(registers_t *frame);
 
 /*
- * Waits for a child of the caller to exit (pid -1 = any child), reaps it
- * and stores its exit code in *status (if not 0). With WUNTRACED a child
- * that has stopped also counts (once per stop; *status = WSTOP_STATUS(sig),
- * not reaped). Returns the child's pid, 0 if WNOHANG is set and nothing
- * has happened yet, -ECHILD if there is no such child, or -EINTR if the
- * caller is interrupted while waiting.
+ * Waits for a child of the caller to exit (pid -1 = any child, < -1 = any
+ * in group -pid, 0 = any in the caller's group), reaps it and stores its
+ * Linux wait status in *status (if not 0): WEXIT_STATUS(code) or
+ * WTERM_STATUS(sig). With WUNTRACED a child that has stopped also counts
+ * (once per stop; *status = WSTOP_STATUS(sig), not reaped). Returns the
+ * child's pid, 0 if WNOHANG is set and nothing has happened yet, -ECHILD
+ * if there is no such child, or -EINTR if the caller is interrupted while
+ * waiting.
  */
 int process_waitpid(int pid, int *status, int options);
 
 /*
- * process_waitpid() on one child: returns its exit code, or -1. A child
- * stopped meanwhile (Ctrl+Z) is continued: the kernel shell has no jobs.
+ * process_waitpid() on one child: returns its exit code (0~255, 128 + n
+ * if signal n ended it), or -1. A child stopped meanwhile (Ctrl+Z) is
+ * continued: the kernel shell has no jobs.
  */
 int process_wait(process_t *child);
+
+/* Ends proc as signal sig would (a fault in user mode): exit code 128 + sig. */
+void process_kill_by_signal(process_t *proc, int sig);
+
+/* exec: handlers go back to SIG_DFL, except ignored signals (the mask stays). */
+void process_reset_signals(process_t *proc);
 
 /*
  * kill(pid, sig): sends sig to user process pid, to every user process of

@@ -1867,10 +1867,8 @@ static int run_command(const char *cmd)
 
     if (waitpid(pid, &status, 0) < 0)
         status = 127;
-#ifdef WEXITSTATUS
-    else    /* a host build, for testing; RoxyOS returns the exit code */
+    else
         status = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-#endif
 
     free(argv);
     free(copy);

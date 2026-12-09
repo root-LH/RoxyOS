@@ -23,6 +23,9 @@ void pit_tick(void);
 uint32_t pit_uptime_ms(void);
 uint32_t pit_uptime_seconds(void);
 
+/* Whole seconds since boot and the milliseconds past them (0~999), read together. */
+void pit_uptime_split(uint32_t *seconds, uint32_t *millis);
+
 /* Milliseconds -> ticks, rounded up (so a short nonzero wait is not 0). */
 static inline uint32_t ms_to_ticks(uint32_t ms)
 {

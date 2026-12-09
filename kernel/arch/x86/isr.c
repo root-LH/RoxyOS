@@ -68,9 +68,26 @@ static int from_user_mode(registers_t *r)
     return (r->cs & 3) == 3;
 }
 
+/* The signal a fault in user mode stands for, as Linux sends it. */
+static int fault_signal(uint32_t int_no)
+{
+    switch (int_no)
+    {
+        case 0:  return SIGFPE;     /* divide error */
+        case 1:
+        case 3:  return SIGTRAP;    /* debug, breakpoint */
+        case 6:  return SIGILL;     /* invalid opcode */
+        case 16:
+        case 19: return SIGFPE;     /* x87, SIMD floating point */
+        case 17: return SIGBUS;     /* alignment check */
+        default: return SIGSEGV;    /* page fault, general protection, ... */
+    }
+}
+
 /*
- * Kills the current user process after a fault and returns the trap frame
- * of the next process to run.
+ * Kills the current user process after a fault, as the matching signal
+ * would (exit code 128 + n), and returns the trap frame of the next
+ * process to run.
  */
 static registers_t *kill_current_user(registers_t *r)
 {
@@ -78,7 +95,7 @@ static registers_t *kill_current_user(registers_t *r)
 
     kprintf("[fault] pid %u killed\n", proc->pid);
 
-    process_kill(proc, -1);
+    process_kill_by_signal(proc, fault_signal(r->int_no));
 
     registers_t *next = process_reschedule_from_trap(r);
     scheduler_clear_resched();

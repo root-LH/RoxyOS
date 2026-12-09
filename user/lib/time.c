@@ -4,16 +4,11 @@
 #include <unistd.h>
 #include <sys/time.h>
 
-long sys_clock(void);
+long __time(time_t *t);
 
 time_t time(time_t *t)
 {
-    time_t now = sys_clock();
-
-    if (t)
-        *t = now;
-
-    return now;
+    return __time(t);
 }
 
 static int is_leap(int year)

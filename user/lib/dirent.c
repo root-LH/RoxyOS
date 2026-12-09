@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-int sys_getcwd(char *buf, size_t size);
+int __getcwd(char *buf, size_t size);
 
 DIR *opendir(const char *path)
 {
@@ -21,13 +21,29 @@ DIR *opendir(const char *path)
     }
 
     dir->fd = fd;
+    dir->pos = dir->len = 0;
 
     return dir;
 }
 
 struct dirent *readdir(DIR *dir)
 {
-    return getdirent(dir->fd, &dir->entry) == 1 ? &dir->entry : NULL;
+    if (dir->pos >= dir->len)
+    {
+        int n = getdents64(dir->fd, dir->buf, sizeof(dir->buf));
+
+        if (n <= 0)
+            return NULL;
+
+        dir->len = n;
+        dir->pos = 0;
+    }
+
+    struct dirent *e = (struct dirent *)(dir->buf + dir->pos);
+
+    dir->pos += e->d_reclen;
+
+    return e;
 }
 
 int closedir(DIR *dir)
@@ -41,5 +57,5 @@ int closedir(DIR *dir)
 
 char *getcwd(char *buf, size_t size)
 {
-    return sys_getcwd(buf, size) < 0 ? NULL : buf;
+    return __getcwd(buf, size) < 0 ? NULL : buf;
 }

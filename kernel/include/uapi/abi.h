@@ -5,60 +5,14 @@
  * Kernel <-> user ABI, shared by the kernel and user/ (libc).
  * Plain C types only: this header is compiled on both sides.
  *
- * System calls: int 0x80, eax = number, args in ebx, ecx, edx.
- * The result comes back in eax. On failure it is -errno (one of the E*
+ * System calls: int 0x80, eax = number (sysnum.h), args in ebx, ecx, edx.
+ * The result comes back in eax. Numbers, structures and flag values
+ * follow Linux i386, so static Linux programs can run (ROADMAP 10). On failure it is -errno (one of the E*
  * codes below, -4095..-1); the libc wrappers turn that into -1 and set
  * errno, so user code still checks for -1.
  */
 
-#define SYS_WRITE     0   /* write(fd, buf, len) -> bytes written           */
-#define SYS_GETCHAR   1   /* getchar() -> raw key, no echo                  */
-#define SYS_OPEN      2   /* open(path, flags) -> fd                        */
-#define SYS_READ      3   /* read(fd, buf, len) -> bytes read, 0 at EOF     */
-#define SYS_CLOSE     4   /* close(fd)                                      */
-#define SYS_EXIT      5   /* exit(code), does not return                    */
-#define SYS_SLEEP     6   /* sleep(milliseconds)                            */
-#define SYS_FORK      7   /* fork() -> child pid in parent, 0 in child      */
-#define SYS_EXEC      8   /* execve(path, argv, envp), returns only on failure */
-#define SYS_WAITPID   9   /* waitpid(pid, &status, options) -> pid          */
-#define SYS_GETPID    10  /* getpid()                                       */
-#define SYS_SBRK      11  /* sbrk(increment) -> old break                   */
-#define SYS_LSEEK     12  /* lseek(fd, offset, whence) -> new offset        */
-#define SYS_STAT      13  /* stat(path, &st)                                */
-#define SYS_KILL      14  /* kill(pid, sig): pid < 0 = group -pid, 0 = own group */
-#define SYS_YIELD     15  /* yield()                                        */
-#define SYS_TIME      16  /* time() -> milliseconds since boot              */
-#define SYS_MKDIR     17  /* mkdir(path)                                    */
-#define SYS_UNLINK    18  /* unlink(path): remove a file                    */
-#define SYS_RMDIR     19  /* rmdir(path): remove an empty directory         */
-#define SYS_RENAME    20  /* rename(old, new)                               */
-#define SYS_CHDIR     21  /* chdir(path)                                    */
-#define SYS_GETCWD    22  /* getcwd(buf, size) -> length                    */
-#define SYS_READDIR   23  /* readdir(fd, &dirent) -> 1, 0 at the end       */
-#define SYS_DUP       24  /* dup(fd) -> new fd                              */
-#define SYS_DUP2      25  /* dup2(fd, newfd) -> newfd                       */
-#define SYS_PIPE      26  /* pipe(int fds[2]): fds[0] read, fds[1] write    */
-#define SYS_FSTAT     27  /* fstat(fd, &st)                                 */
-#define SYS_CLOCK     28  /* clock() -> seconds since 1970 (RTC, local time) */
-#define SYS_SETPGID   29  /* setpgid(pid, pgid): 0 = self / pgid = pid      */
-#define SYS_GETPGID   30  /* getpgid(pid) -> process group, 0 = self        */
-#define SYS_TCSETPGRP 31  /* tcsetpgrp(pgid): group that gets Ctrl+C, 0 = none */
-#define SYS_TCGETPGRP 32  /* tcgetpgrp() -> foreground group (0 = none)     */
-#define SYS_PROCINFO  33  /* procinfo(slot, &info) -> 1, 0 if free, -1 past the end */
-#define SYS_MEMINFO   34  /* meminfo(&info)                                 */
-#define SYS_STATFS    35  /* statfs(path, &info)                            */
-#define SYS_PCIINFO   36  /* pciinfo(index, &info) -> 0, -1 past the end    */
-#define SYS_REBOOT    37  /* reboot(REBOOT_*), returns only on failure      */
-#define SYS_ISATTY    38  /* isatty(fd) -> 1, or -ENOTTY / -EBADF           */
-#define SYS_NETINFO   39  /* netinfo(index, &info) -> 0, -ENODEV past the end */
-#define SYS_ARPINFO   40  /* arpinfo(slot, &info) -> 1, 0 if free, -ENOENT past the end */
-#define SYS_NETCONFIG 41  /* netconfig(ifname, &config): address, up/down    */
-#define SYS_SOCKETCALL 42 /* socketcall(SOCKOP_*, args[]): the socket calls  */
-#define SYS_SOCKINFO  43  /* sockinfo(index, &info) -> 0, -ENOENT past the end */
-#define SYS_POLL      44  /* poll(fds, nfds, timeout_ms) -> descriptors ready, 0 on timeout */
-#define SYS_FCNTL     45  /* fcntl(fd, F_*, arg)                            */
-
-#define SYSCALL_COUNT 46
+#include "sysnum.h"   /* SYS_* numbers (Linux i386 where Linux has the call) */
 
 /*
  * Error codes (errno). Numbered as on Linux so ported code that prints
@@ -136,7 +90,7 @@
 #define O_WRONLY  0x001
 #define O_RDWR    0x002
 #define O_ACCMODE 0x003
-#define O_CREAT   0x100
+#define O_CREAT   0x040
 #define O_TRUNC   0x200
 #define O_APPEND  0x400
 #define O_NONBLOCK 0x800  /* reads/writes/accept/connect fail with EAGAIN (EINPROGRESS) instead of waiting */
@@ -187,35 +141,99 @@ struct pollfd
  */
 #define WSTOP_STATUS(sig) (0x7F | ((sig) << 8))
 
-/* stat() / dirent types */
-#define S_IFREG 1   /* regular file */
-#define S_IFCHR 2   /* character device (/dev/tty, /dev/null, ...) */
-#define S_IFDIR 3   /* directory */
-#define S_IFIFO 4   /* pipe */
-#define S_IFSOCK 5  /* socket */
+/*
+ * stat(): Linux i386 struct stat (the one of system calls 106/108). The
+ * type is in st_mode & S_IFMT. There are no owners or permissions: uid
+ * and gid are 0 and the permission bits are fixed per type (0755 for
+ * files and directories, 0666 for devices, 0600 for pipes and sockets).
+ * Times are seconds since 1970-01-01 of the RTC's (local) clock.
+ */
+#define S_IFMT   0170000
+#define S_IFSOCK 0140000
+#define S_IFREG  0100000
+#define S_IFDIR  0040000
+#define S_IFCHR  0020000
+#define S_IFIFO  0010000
 
-/* Times are seconds since 1970-01-01 of the RTC's (local) clock. */
+#define S_ISREG(m)  (((m) & S_IFMT) == S_IFREG)
+#define S_ISDIR(m)  (((m) & S_IFMT) == S_IFDIR)
+#define S_ISCHR(m)  (((m) & S_IFMT) == S_IFCHR)
+#define S_ISFIFO(m) (((m) & S_IFMT) == S_IFIFO)
+#define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
+
 struct stat
 {
-    unsigned int st_size;
-    unsigned int st_mode;
-    unsigned int st_ino;
-    unsigned int st_nlink;
-    long st_atime;          /* = st_mtime: access times are not kept */
-    long st_mtime;          /* contents last changed */
-    long st_ctime;          /* contents or inode last changed */
+    unsigned long  st_dev;          /* which mounted file system (0 = pipe, socket) */
+    unsigned long  st_ino;
+    unsigned short st_mode;         /* S_IF* | permission bits */
+    unsigned short st_nlink;
+    unsigned short st_uid;
+    unsigned short st_gid;
+    unsigned long  st_rdev;
+    unsigned long  st_size;
+    unsigned long  st_blksize;      /* preferred I/O size */
+    unsigned long  st_blocks;       /* 512-byte units */
+    long           st_atime;        /* = st_mtime: access times are not kept */
+    unsigned long  st_atime_nsec;
+    long           st_mtime;        /* contents last changed */
+    unsigned long  st_mtime_nsec;
+    long           st_ctime;        /* contents or inode last changed */
+    unsigned long  st_ctime_nsec;
+    unsigned long  __unused4;
+    unsigned long  __unused5;
 };
 
 /* Longest file name (one path component), without the NUL */
 #define NAME_MAX 27
 
-/* readdir() */
-struct dirent
+/*
+ * getdents64(): the buffer is filled with records laid out like this
+ * (Linux struct linux_dirent64), each d_reclen bytes long (a multiple
+ * of 8). d_name is NUL-terminated. d_off is the position after the
+ * entry.
+ */
+#define DT_UNKNOWN 0
+#define DT_FIFO    1
+#define DT_CHR     2
+#define DT_DIR     4
+#define DT_REG     8
+#define DT_SOCK    12
+
+struct linux_dirent64
 {
-    unsigned int d_ino;
-    unsigned int d_type;            /* S_IF* */
-    char d_name[NAME_MAX + 1];
+    unsigned long long d_ino;
+    long long          d_off;
+    unsigned short     d_reclen;
+    unsigned char      d_type;      /* DT_* */
+    char               d_name[];
 };
+
+/* Offset of d_name in a record (sizeof would add padding). */
+#define DIRENT64_NAME_OFFSET 19
+
+/*
+ * Start of a program (Linux i386): esp points at argc, then argv[0..argc-1],
+ * NULL, envp[...], NULL, then the auxiliary vector: (type, value) pairs of
+ * 32-bit words ending with AT_NULL.
+ */
+#define AT_NULL     0
+#define AT_PHDR     3       /* program headers in memory */
+#define AT_PHENT    4       /* size of one */
+#define AT_PHNUM    5       /* how many */
+#define AT_PAGESZ   6
+#define AT_BASE     7       /* interpreter base (0: none) */
+#define AT_FLAGS    8
+#define AT_ENTRY    9       /* the program's entry point */
+#define AT_UID      11
+#define AT_EUID     12
+#define AT_GID      13
+#define AT_EGID     14
+#define AT_PLATFORM 15      /* "i686" */
+#define AT_HWCAP    16      /* CPUID 1 edx */
+#define AT_CLKTCK   17      /* times() ticks per second */
+#define AT_SECURE   23
+#define AT_RANDOM   25      /* 16 random bytes */
+#define AT_EXECFN   31      /* the path given to execve */
 
 /*
  * Signals (Linux i386 numbers). There are no handlers yet: each signal has

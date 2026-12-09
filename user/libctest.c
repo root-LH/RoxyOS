@@ -55,7 +55,7 @@ static void test_errno(void)
     check("stat missing -> ENOENT", stat("/no/such", &st) == -1 && errno == ENOENT);
     check("open missing -> ENOENT", open("nope", O_RDONLY) == -1 && errno == ENOENT);
     check("close bad fd -> EBADF", close(42) == -1 && errno == EBADF);
-    check("mkdir existing -> EEXIST", mkdir("/bin") == -1 && errno == EEXIST);
+    check("mkdir existing -> EEXIST", mkdir("/bin", 0755) == -1 && errno == EEXIST);
     check("rmdir non-empty -> ENOTEMPTY", rmdir("/bin") == -1 && errno == ENOTEMPTY);
     check("unlink a dir -> EISDIR", unlink("/bin") == -1 && errno == EISDIR);
     check("chdir to a file -> ENOTDIR", chdir("/bin/sh") == -1 && errno == ENOTDIR);
@@ -66,7 +66,7 @@ static void test_errno(void)
     check("waitpid no child -> ECHILD", waitpid(-1, NULL, 0) == -1 && errno == ECHILD);
     check("exec missing -> ENOENT", exec("/bin/nothing", NULL) == -1 && errno == ENOENT);
     check("name too long -> ENAMETOOLONG",
-          mkdir("abcdefghijklmnopqrstuvwxyz0123") == -1 && errno == ENAMETOOLONG);
+          mkdir("abcdefghijklmnopqrstuvwxyz0123", 0755) == -1 && errno == ENAMETOOLONG);
     check("strerror(ENOENT)", strcmp(strerror(ENOENT), "No such file or directory") == 0);
     check("strerror(unknown)", strcmp(strerror(999), "Unknown error 999") == 0);
 }

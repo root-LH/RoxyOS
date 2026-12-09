@@ -108,13 +108,14 @@ $(USER_BUILD)/%.o: user/%.c
 	@mkdir -p $(@D)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
+# -Ikernel/include/uapi: syscall.S가 sysnum.h(시스템 콜 번호)를 include
 $(USER_BUILD)/crt0.o: user/crt0.S
 	@mkdir -p $(@D)
-	$(CC) -m32 -c $< -o $@
+	$(CC) -m32 -MMD -MP -Ikernel/include/uapi -c $< -o $@
 
 $(USER_BUILD)/lib/%.o: user/lib/%.S
 	@mkdir -p $(@D)
-	$(CC) -m32 -c $< -o $@
+	$(CC) -m32 -MMD -MP -Ikernel/include/uapi -c $< -o $@
 
 $(USER_LIBC): $(USER_LIBC_OBJS)
 	@rm -f $@
@@ -196,9 +197,9 @@ $(BUILD)/stage2.bin: boot/stage2.asm boot/gdt.inc
 # ---- Disk image ----
 
 # 개발용 파일 (OS 안의 컴파일러가 씀): libc 헤더 → /usr/include, libc.a와 crt0.o → /usr/lib
-# 유저 헤더가 "abi.h"를 include하므로 abi.h도 같이 넣음
+# 유저 헤더가 "abi.h"를, syscall.S가 "sysnum.h"를 include하므로 uapi 헤더도 같이 넣음
 DEV_HEADERS := $(wildcard user/include/*.h user/include/sys/*.h user/include/netinet/*.h \
-                          user/include/arpa/*.h) kernel/include/uapi/abi.h
+                          user/include/arpa/*.h kernel/include/uapi/*.h)
 DEV_LIBS     = $(USER_LIBC) $(USER_BUILD)/crt0.o
 
 # fsadd.py에 넘길 "<OS 안 경로> <호스트 파일>" 목록

@@ -135,13 +135,13 @@ int main(void)
     char cwd[PATH_MAX];
     struct stat st, st2;
 
-    mkdir("/tmp/fst");
+    mkdir("/tmp/fst", 0755);
     check("chdir /tmp/fst", chdir("/tmp/fst") == 0);
     check("getcwd = /tmp/fst", getcwd(cwd, sizeof(cwd)) && strcmp(cwd, "/tmp/fst") == 0);
     check("chdir to a file fails", chdir("/bin/hello") == -1);
 
-    check("mkdir sub", mkdir("sub") == 0);
-    check("mkdir existing fails", mkdir("sub") == -1);
+    check("mkdir sub", mkdir("sub", 0755) == 0);
+    check("mkdir existing fails", mkdir("sub", 0755) == -1);
     check("create sub/a.txt", write_file("sub/a.txt", "alpha\n") == 0);
     check("stat via ../fst/./sub//a.txt",
           stat("../fst/./sub//a.txt", &st) == 0 && st.st_size == 6 && S_ISREG(st.st_mode));
@@ -156,8 +156,8 @@ int main(void)
     check("read() on a dir fails", read(fd, &c, 1) == -1);
     close(fd);
 
-    check("name of 28 chars fails", mkdir("abcdefghijklmnopqrstuvwxyz01") == -1);
-    check("name of 27 chars works", mkdir("abcdefghijklmnopqrstuvwxyz0") == 0);
+    check("name of 28 chars fails", mkdir("abcdefghijklmnopqrstuvwxyz01", 0755) == -1);
+    check("name of 27 chars works", mkdir("abcdefghijklmnopqrstuvwxyz0", 0755) == 0);
     rmdir("abcdefghijklmnopqrstuvwxyz0");
 
     big_file();
@@ -172,7 +172,7 @@ int main(void)
     check("replaced contents", stat("b.txt", &st) == 0 && st.st_size == 6 &&
                                stat("c.txt", &st2) == -1);
 
-    mkdir("other");
+    mkdir("other", 0755);
     check("move a dir into another", rename("sub", "other/sub") == 0);
     check("moved dir's .. is its new parent",
           stat("other/sub/..", &st) == 0 && stat("other", &st2) == 0 && st.st_ino == st2.st_ino);

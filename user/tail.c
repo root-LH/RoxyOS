@@ -280,7 +280,7 @@ int main(int argc, char **argv)
 
         last = f;
 
-        if (fstat(fd, &st) == 0 && st.st_mode == S_IFREG)
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
         {
             long size = (long)st.st_size;
             long start = from_start ? start_offset(fd) : tail_offset(fd, size);

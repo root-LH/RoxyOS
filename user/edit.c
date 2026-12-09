@@ -758,7 +758,7 @@ int main(int argc, char **argv)
 
         struct stat st;
 
-        if (stat(filename, &st) == 0 && st.st_mode == S_IFDIR)
+        if (stat(filename, &st) == 0 && S_ISDIR(st.st_mode))
         {
             fprintf(stderr, "edit: %s is a directory\n", filename);
             return 1;

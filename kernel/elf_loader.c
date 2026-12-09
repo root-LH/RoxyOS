@@ -8,6 +8,7 @@
 #include "include/scheduler.h"
 #include "include/printk.h"
 #include "include/file.h"
+#include "include/pit.h"
 
 #ifndef PF_W
 #define PF_W 0x2
@@ -188,43 +189,80 @@ static int map_user_stack(uint32_t *pd)
     return 0;
 }
 
-/*
- * Copies the strings of vec[0..count) below *sp and stores a
- * NULL-terminated array of their user addresses at array (user address).
- */
-static int push_vector(uint32_t *pd, int count, char *const vec[], uint32_t *sp,
-                       uint32_t array)
+/* Copies len bytes below *sp; returns the user address of the copy, 0 on failure. */
+static uint32_t push_bytes(uint32_t *pd, uint32_t *sp, const void *data, uint32_t len)
 {
-    for (int i = 0; i < count; i++)
-    {
-        uint32_t len = strlen(vec[i]) + 1;
+    *sp -= len;
 
-        *sp -= len;
+    return copy_to_user(pd, *sp, data, len) == 0 ? *sp : 0;
+}
 
-        if (copy_to_user(pd, *sp, vec[i], len) != 0 ||
-            copy_to_user(pd, array + i * 4, sp, 4) != 0)
-            return -1;
-    }
-
-    uint32_t null = 0;
-
-    return copy_to_user(pd, array + count * 4, &null, 4);
+static uint32_t push_string(uint32_t *pd, uint32_t *sp, const char *str)
+{
+    return push_bytes(pd, sp, str, strlen(str) + 1);
 }
 
 /*
- * Lays out the arguments and environment at the top of the new stack:
+ * 16 bytes for AT_RANDOM (libc seeds its stack protector and pointer
+ * guard with them). There is no entropy pool: the TSC and the tick
+ * count are mixed, which differs from one exec to the next.
+ */
+static void random_bytes(uint8_t out[16])
+{
+    static uint32_t state = 0x9E3779B9u;
+    uint32_t lo, hi;
+
+    asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    state ^= lo ^ (hi << 16) ^ (pit_get_ticks() * 2654435761u);
+
+    for (int i = 0; i < 16; i += 4)
+    {
+        /* xorshift32 */
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        memcpy(out + i, &state, 4);
+    }
+}
+
+static uint32_t cpuid_edx(void)
+{
+    uint32_t eax = 1, ebx, ecx, edx;
+
+    asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+
+    return edx;
+}
+
+/* What the new program needs to know about its image, for the auxiliary vector. */
+typedef struct
+{
+    const char *path;           /* AT_EXECFN */
+    uint32_t entry;
+    uint32_t phdr;              /* user address of the program headers, 0 = not loaded */
+    const void *phdr_data;      /* the headers in the file, copied to the stack if phdr is 0 */
+    uint32_t phnum;
+} start_info_t;
+
+/* Most (type, value) pairs push_args puts in the auxiliary vector, AT_NULL included. */
+#define AUXV_MAX 20
+
+/*
+ * Lays out the start of the new program as Linux i386 does:
  *
- *   USER_STACK_TOP -> argument and environment strings
+ *   USER_STACK_TOP -> path, argument and environment strings, "i686",
+ *                     16 random bytes (and the program headers if no
+ *                     loaded segment holds them)
+ *                     auxv: (AT_*, value) pairs, AT_NULL
  *                     envp[0..envc-1], NULL
  *                     argv[0..argc-1], NULL
- *   esp + 8        -> envp (pointer to the array above)
- *   esp + 4        -> argv
- *   esp            -> argc
+ *   esp            -> argc                 (esp is 16-byte aligned)
  *
- * crt0 calls main(argc, argv, envp) and sets environ = envp. Pages below
- * the mapped top of the stack are grown by copy_to_user as needed.
+ * crt0 finds argv at esp + 4 and envp after argv's NULL. Pages below the
+ * mapped top of the stack are grown by copy_to_user as needed.
  */
-static int push_args(uint32_t *pd, const exec_args_t *args, uint32_t *esp)
+static int push_args(uint32_t *pd, const exec_args_t *args, const start_info_t *info,
+                     uint32_t *esp)
 {
     uint32_t total = 0;
 
@@ -241,26 +279,83 @@ static int push_args(uint32_t *pd, const exec_args_t *args, uint32_t *esp)
     if (total > EXEC_MAX_ARGLEN)
         return -1;
 
-    /* Arrays below the strings, then the three words crt0 reads. */
-    uint32_t arrays = (USER_STACK_TOP - total) & ~3u;
-    uint32_t uenvp = arrays - (args->envc + 1) * 4;
-    uint32_t uargv = uenvp - (args->argc + 1) * 4;
+    uint32_t nwords = 1 + (args->argc + 1) + (args->envc + 1) + 2 * AUXV_MAX;
+    uint32_t *words = kmalloc(nwords * 4);
+
+    if (!words)
+        return -1;
+
     uint32_t sp = USER_STACK_TOP;
+    uint32_t *argv = words + 1;
+    uint32_t *envp = argv + args->argc + 1;
+    uint32_t *auxv = envp + args->envc + 1;
+    uint8_t random[16];
+    int result = -1;
 
-    if (push_vector(pd, args->argc, args->argv, &sp, uargv) != 0 ||
-        push_vector(pd, args->envc, args->envp, &sp, uenvp) != 0)
-        return -1;
+    uint32_t execfn = push_string(pd, &sp, info->path);
 
-    uint32_t frame[3] = { (uint32_t)args->argc, uargv, uenvp };
+    for (int i = 0; i < args->argc; i++)
+        if (!(argv[i] = push_string(pd, &sp, args->argv[i])))
+            goto out;
 
-    sp = (uargv - sizeof(frame)) & ~15u;
+    for (int i = 0; i < args->envc; i++)
+        if (!(envp[i] = push_string(pd, &sp, args->envp[i])))
+            goto out;
 
-    if (copy_to_user(pd, sp, frame, sizeof(frame)) != 0)
-        return -1;
+    uint32_t platform = push_string(pd, &sp, "i686");
+
+    sp &= ~15u;
+    random_bytes(random);
+
+    uint32_t random_at = push_bytes(pd, &sp, random, sizeof(random));
+    uint32_t phdr = info->phdr;
+
+    if (!phdr)
+        phdr = push_bytes(pd, &sp, info->phdr_data, info->phnum * sizeof(Elf32_Phdr));
+
+    if (!execfn || !platform || !random_at || !phdr)
+        goto out;
+
+    words[0] = (uint32_t)args->argc;
+    argv[args->argc] = 0;
+    envp[args->envc] = 0;
+
+    int n = 0;
+
+#define AUX(type, value) (auxv[n++] = (type), auxv[n++] = (value))
+    AUX(AT_PHDR, phdr);
+    AUX(AT_PHENT, sizeof(Elf32_Phdr));
+    AUX(AT_PHNUM, info->phnum);
+    AUX(AT_PAGESZ, PAGE_SIZE);
+    AUX(AT_BASE, 0);
+    AUX(AT_FLAGS, 0);
+    AUX(AT_ENTRY, info->entry);
+    AUX(AT_UID, 0);
+    AUX(AT_EUID, 0);
+    AUX(AT_GID, 0);
+    AUX(AT_EGID, 0);
+    AUX(AT_SECURE, 0);
+    AUX(AT_HWCAP, cpuid_edx());
+    AUX(AT_CLKTCK, 100);           /* Linux USER_HZ: what times() would count in */
+    AUX(AT_PLATFORM, platform);
+    AUX(AT_RANDOM, random_at);
+    AUX(AT_EXECFN, execfn);
+    AUX(AT_NULL, 0);
+#undef AUX
+
+    uint32_t used = (uint32_t)(auxv + n - words) * 4;
+
+    sp = (sp - used) & ~15u;
+
+    if (copy_to_user(pd, sp, words, used) != 0)
+        goto out;
 
     *esp = sp;
+    result = 0;
 
-    return 0;
+out:
+    kfree(words);
+    return result;
 }
 
 typedef struct
@@ -272,6 +367,41 @@ typedef struct
 } elf_image_t;
 
 /*
+ * Where the program headers are once the segments are loaded: PT_PHDR,
+ * or a PT_LOAD segment whose file range holds them (*phdr = 0 if none
+ * does). Fails for a dynamically linked program (PT_INTERP).
+ */
+static int find_phdr(const uint8_t *image, uint32_t *phdr)
+{
+    const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
+    const Elf32_Phdr *ph = (const Elf32_Phdr *)(image + ehdr->e_phoff);
+    uint32_t len = (uint32_t)ehdr->e_phnum * sizeof(Elf32_Phdr);
+
+    *phdr = 0;
+
+    for (uint16_t i = 0; i < ehdr->e_phnum; i++)
+        if (ph[i].p_type == PT_INTERP)
+            return -1;
+
+    for (uint16_t i = 0; i < ehdr->e_phnum; i++)
+        if (ph[i].p_type == PT_PHDR)
+        {
+            *phdr = ph[i].p_vaddr;
+            return 0;
+        }
+
+    for (uint16_t i = 0; i < ehdr->e_phnum; i++)
+        if (ph[i].p_type == PT_LOAD && ph[i].p_offset <= ehdr->e_phoff &&
+            ehdr->e_phoff + len <= ph[i].p_offset + ph[i].p_filesz)
+        {
+            *phdr = ph[i].p_vaddr + (ehdr->e_phoff - ph[i].p_offset);
+            return 0;
+        }
+
+    return 0;
+}
+
+/*
  * A bare program name ("ls") that is not in the working directory is
  * looked up in /bin. Writes the path to use into out[PATH_MAX].
  */
@@ -279,7 +409,7 @@ static int resolve_program(const char *path, char *out)
 {
     struct stat st;
 
-    if (strchr(path, '/') || (vfs_stat(path, &st) == 0 && st.st_mode == S_IFREG))
+    if (strchr(path, '/') || (vfs_stat(path, &st) == 0 && S_ISREG(st.st_mode)))
     {
         if (strlen(path) >= PATH_MAX)
             return -1;
@@ -322,11 +452,20 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
         goto out;
     }
 
-    uint32_t entry = ((const Elf32_Ehdr *)image)->e_entry;
+    const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
+    uint32_t entry = ehdr->e_entry;
 
     if (!user_range_valid(entry, 1, USER_STACK_BOTTOM))
     {
         kprintf("elf: entry %p outside user space\n", (void *)entry);
+        goto out;
+    }
+
+    start_info_t info = { path, entry, 0, image + ehdr->e_phoff, ehdr->e_phnum };
+
+    if (find_phdr(image, &info.phdr) != 0)
+    {
+        kprintf("elf: %s is dynamically linked (not supported: build it with -static)\n", path);
         goto out;
     }
 
@@ -342,7 +481,7 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
 
     result = -E2BIG;
 
-    if (push_args(pd, args, &out->esp) != 0)
+    if (push_args(pd, args, &info, &out->esp) != 0)
         goto out;
 
     out->pd = pd;

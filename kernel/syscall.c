@@ -319,7 +319,7 @@ static int32_t sys_rename(registers_t *r)
     return vfs_rename(old_path, new_path);
 }
 
-/* getcwd(buf, size): copies the NUL-terminated path, returns its length. */
+/* getcwd(buf, size): copies the NUL-terminated path, returns its length with the NUL (Linux). */
 static int32_t sys_getcwd(registers_t *r)
 {
     const char *cwd = vfs_getcwd();
@@ -330,25 +330,70 @@ static int32_t sys_getcwd(registers_t *r)
 
     int err = to_caller(r->ebx, cwd, len + 1);
 
-    return err != 0 ? err : (int32_t)len;
+    return err != 0 ? err : (int32_t)(len + 1);
 }
 
-static int32_t sys_readdir(registers_t *r)
+/*
+ * getdents64(fd, buf, size): as many entries as fit in buf, as struct
+ * linux_dirent64 records. Returns the bytes filled, 0 at the end of the
+ * directory, -EINVAL if not even the next entry fits.
+ */
+static int32_t sys_getdents64(registers_t *r)
 {
     file_t *file = fd_get(process_current(), (int)r->ebx);
-    struct dirent entry;
+    uint32_t size = r->edx;
+    uint32_t used = 0;
+    int32_t err = 0;
 
     if (!file)
         return -EBADF;
 
-    memset(&entry, 0, sizeof(entry));
+    /* Room for the largest record. */
+    uint8_t rec[(DIRENT64_NAME_OFFSET + NAME_MAX + 1 + 7) & ~7u];
 
-    int n = file_readdir(file, &entry);
+    for (;;)
+    {
+        vfs_dirent_t entry;
+        uint32_t pos = file->offset;
+        int n = file_readdir(file, &entry);
 
-    if (n == 1 && to_caller(r->ecx, &entry, sizeof(entry)) != 0)
-        return -EFAULT;
+        if (n <= 0)
+        {
+            err = n;
+            break;
+        }
 
-    return n;
+        uint32_t name_len = strlen(entry.name) + 1;
+        uint32_t reclen = (DIRENT64_NAME_OFFSET + name_len + 7) & ~7u;
+
+        /* Does not fit: give it back for the next call. */
+        if (used + reclen > size)
+        {
+            file->offset = pos;
+            err = used ? 0 : -EINVAL;
+            break;
+        }
+
+        struct linux_dirent64 *d = (struct linux_dirent64 *)rec;
+
+        memset(rec, 0, reclen);
+        d->d_ino = entry.ino;
+        d->d_off = file->offset;
+        d->d_reclen = (unsigned short)reclen;
+        d->d_type = (unsigned char)vfs_inode_dtype(entry.type);
+        memcpy(rec + DIRENT64_NAME_OFFSET, entry.name, name_len);
+
+        if (to_caller(r->ecx + used, rec, reclen) != 0)
+        {
+            file->offset = pos;
+            err = -EFAULT;
+            break;
+        }
+
+        used += reclen;
+    }
+
+    return used ? (int32_t)used : err;
 }
 
 static int32_t sys_exit(registers_t *r)
@@ -388,18 +433,22 @@ static int32_t sys_yield(registers_t *r)
     return 0;
 }
 
-static int32_t sys_time(registers_t *r)
+static int32_t sys_uptime(registers_t *r)
 {
     (void)r;
 
     return (int32_t)pit_uptime_ms();
 }
 
-static int32_t sys_clock(registers_t *r)
+/* time(&t): seconds since 1970, also stored in t unless it is 0. */
+static int32_t sys_time(registers_t *r)
 {
-    (void)r;
+    uint32_t now = rtc_now();
 
-    return (int32_t)rtc_now();
+    if (r->ebx && to_caller(r->ebx, &now, sizeof(now)) != 0)
+        return -EFAULT;
+
+    return (int32_t)now;
 }
 
 static int32_t sys_fork(registers_t *r)
@@ -517,14 +566,15 @@ static int32_t sys_waitpid(registers_t *r)
     return pid;
 }
 
-static int32_t sys_sbrk(registers_t *r)
+/* brk(addr): moves the heap end to addr; returns the end after the call (Linux: never -errno). */
+static int32_t sys_brk(registers_t *r)
 {
     process_t *proc = process_current();
 
     if (!is_user(proc))
         return -EPERM;
 
-    return process_sbrk(proc, (int32_t)r->ebx);
+    return (int32_t)process_brk(proc, r->ebx);
 }
 
 static int32_t sys_kill(registers_t *r)
@@ -1421,55 +1471,72 @@ static int32_t sys_sockinfo(registers_t *r)
     return to_caller(r->ecx, &info, sizeof(info)) == 0 ? 0 : -EFAULT;
 }
 
-static const syscall_fn syscall_table[SYSCALL_COUNT] =
+/* Linux i386 numbers. */
+static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
 {
-    [SYS_WRITE]   = sys_write,
-    [SYS_GETCHAR] = sys_getchar,
-    [SYS_OPEN]    = sys_open,
-    [SYS_READ]    = sys_read,
-    [SYS_CLOSE]   = sys_close,
-    [SYS_EXIT]    = sys_exit,
-    [SYS_SLEEP]   = sys_sleep,
-    [SYS_FORK]    = sys_fork,
-    [SYS_EXEC]    = sys_exec,
-    [SYS_WAITPID] = sys_waitpid,
-    [SYS_GETPID]  = sys_getpid,
-    [SYS_SBRK]    = sys_sbrk,
-    [SYS_LSEEK]   = sys_lseek,
-    [SYS_STAT]    = sys_stat,
-    [SYS_KILL]    = sys_kill,
-    [SYS_YIELD]   = sys_yield,
-    [SYS_TIME]    = sys_time,
-    [SYS_MKDIR]   = sys_mkdir,
-    [SYS_UNLINK]  = sys_unlink,
-    [SYS_RMDIR]   = sys_rmdir,
-    [SYS_RENAME]  = sys_rename,
-    [SYS_CHDIR]   = sys_chdir,
-    [SYS_GETCWD]  = sys_getcwd,
-    [SYS_READDIR] = sys_readdir,
-    [SYS_DUP]     = sys_dup,
-    [SYS_DUP2]    = sys_dup2,
-    [SYS_PIPE]    = sys_pipe,
-    [SYS_FSTAT]   = sys_fstat,
-    [SYS_CLOCK]   = sys_clock,
-    [SYS_SETPGID]   = sys_setpgid,
-    [SYS_GETPGID]   = sys_getpgid,
-    [SYS_TCSETPGRP] = sys_tcsetpgrp,
-    [SYS_TCGETPGRP] = sys_tcgetpgrp,
-    [SYS_PROCINFO]  = sys_procinfo,
-    [SYS_MEMINFO]   = sys_meminfo,
-    [SYS_STATFS]    = sys_statfs,
-    [SYS_PCIINFO]   = sys_pciinfo,
-    [SYS_REBOOT]    = sys_reboot,
-    [SYS_ISATTY]    = sys_isatty,
-    [SYS_NETINFO]   = sys_netinfo,
-    [SYS_ARPINFO]   = sys_arpinfo,
-    [SYS_NETCONFIG] = sys_netconfig,
-    [SYS_SOCKETCALL] = sys_socketcall,
-    [SYS_SOCKINFO]  = sys_sockinfo,
-    [SYS_POLL]      = sys_poll,
-    [SYS_FCNTL]     = sys_fcntl,
+    [SYS_EXIT]        = sys_exit,
+    [SYS_FORK]        = sys_fork,
+    [SYS_READ]        = sys_read,
+    [SYS_WRITE]       = sys_write,
+    [SYS_OPEN]        = sys_open,
+    [SYS_CLOSE]       = sys_close,
+    [SYS_WAITPID]     = sys_waitpid,
+    [SYS_UNLINK]      = sys_unlink,
+    [SYS_EXECVE]      = sys_exec,
+    [SYS_CHDIR]       = sys_chdir,
+    [SYS_TIME]        = sys_time,
+    [SYS_LSEEK]       = sys_lseek,
+    [SYS_GETPID]      = sys_getpid,
+    [SYS_KILL]        = sys_kill,
+    [SYS_RENAME]      = sys_rename,
+    [SYS_MKDIR]       = sys_mkdir,
+    [SYS_RMDIR]       = sys_rmdir,
+    [SYS_DUP]         = sys_dup,
+    [SYS_PIPE]        = sys_pipe,
+    [SYS_BRK]         = sys_brk,
+    [SYS_FCNTL]       = sys_fcntl,
+    [SYS_SETPGID]     = sys_setpgid,
+    [SYS_DUP2]        = sys_dup2,
+    [SYS_SOCKETCALL]  = sys_socketcall,
+    [SYS_STAT]        = sys_stat,
+    [SYS_FSTAT]       = sys_fstat,
+    [SYS_GETPGID]     = sys_getpgid,
+    [SYS_SCHED_YIELD] = sys_yield,
+    [SYS_POLL]        = sys_poll,
+    [SYS_GETCWD]      = sys_getcwd,
+    [SYS_GETDENTS64]  = sys_getdents64,
 };
+
+/* RoxyOS-only calls, from SYS_ROXY_BASE. */
+static const syscall_fn roxy_syscall_table[SYSCALL_ROXY_COUNT] =
+{
+    [SYS_ROXY_GETKEY - SYS_ROXY_BASE]    = sys_getchar,
+    [SYS_ROXY_SLEEP - SYS_ROXY_BASE]     = sys_sleep,
+    [SYS_ROXY_UPTIME - SYS_ROXY_BASE]    = sys_uptime,
+    [SYS_ROXY_TCSETPGRP - SYS_ROXY_BASE] = sys_tcsetpgrp,
+    [SYS_ROXY_TCGETPGRP - SYS_ROXY_BASE] = sys_tcgetpgrp,
+    [SYS_ROXY_PROCINFO - SYS_ROXY_BASE]  = sys_procinfo,
+    [SYS_ROXY_MEMINFO - SYS_ROXY_BASE]   = sys_meminfo,
+    [SYS_ROXY_STATFS - SYS_ROXY_BASE]    = sys_statfs,
+    [SYS_ROXY_PCIINFO - SYS_ROXY_BASE]   = sys_pciinfo,
+    [SYS_ROXY_REBOOT - SYS_ROXY_BASE]    = sys_reboot,
+    [SYS_ROXY_ISATTY - SYS_ROXY_BASE]    = sys_isatty,
+    [SYS_ROXY_NETINFO - SYS_ROXY_BASE]   = sys_netinfo,
+    [SYS_ROXY_ARPINFO - SYS_ROXY_BASE]   = sys_arpinfo,
+    [SYS_ROXY_NETCONFIG - SYS_ROXY_BASE] = sys_netconfig,
+    [SYS_ROXY_SOCKINFO - SYS_ROXY_BASE]  = sys_sockinfo,
+};
+
+static syscall_fn syscall_lookup(uint32_t nr)
+{
+    if (nr < SYSCALL_LINUX_COUNT)
+        return syscall_table[nr];
+
+    if (nr - SYS_ROXY_BASE < SYSCALL_ROXY_COUNT)
+        return roxy_syscall_table[nr - SYS_ROXY_BASE];
+
+    return 0;
+}
 
 void syscall_handler(registers_t *r)
 {
@@ -1478,17 +1545,19 @@ void syscall_handler(registers_t *r)
     if (is_user(proc))
         proc->trapframe = r;
 
-    if (r->eax >= SYSCALL_COUNT || !syscall_table[r->eax])
+    uint32_t nr = r->eax;
+    syscall_fn fn = syscall_lookup(nr);
+
+    /* Not implemented (yet): logged, so the list of what to add next is in the serial log. */
+    if (!fn)
     {
-        klog("[syscall] pid %u: unknown syscall %u\n",
-             proc ? proc->pid : 0, r->eax);
+        klog("[syscall] pid %u (%s): unknown syscall %u (0x%x)\n",
+             proc ? proc->pid : 0, proc ? proc->name : "?", nr, nr);
         r->eax = (uint32_t)-ENOSYS;
         return;
     }
 
-    uint32_t nr = r->eax;
-
-    r->eax = (uint32_t)syscall_table[nr](r);
+    r->eax = (uint32_t)fn(r);
 
     /*
      * On the way back to user mode, holding no kernel state: a process

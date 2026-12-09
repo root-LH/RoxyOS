@@ -14,7 +14,7 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; i++)
     {
-        if (mkdir(argv[i]) != 0)
+        if (mkdir(argv[i], 0755) != 0)
         {
             fprintf(stderr, "mkdir: cannot create %s\n", argv[i]);
             status = 1;

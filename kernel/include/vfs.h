@@ -26,9 +26,21 @@
  * system calls pass straight back to user space.
  */
 
-#define INODE_FILE  S_IFREG
-#define INODE_CHAR  S_IFCHR
-#define INODE_DIR   S_IFDIR
+/*
+ * Inode types. RXFS stores them on disk (tools/fsadd.py too), so they
+ * keep these values; stat() turns them into S_IF* (vfs_inode_stat).
+ */
+#define INODE_FILE  1
+#define INODE_CHAR  2
+#define INODE_DIR   3
+
+/* One directory entry, as fs_ops.readdir gives it. */
+typedef struct
+{
+    uint32_t ino;
+    int type;               /* INODE_*, 0 = unknown */
+    char name[NAME_MAX + 1];
+} vfs_dirent_t;
 
 struct fs;
 
@@ -70,7 +82,7 @@ typedef struct fs_ops
      * Next entry at or after *pos: fills out, advances *pos and returns 1,
      * or returns 0 at the end (-1 on error).
      */
-    int (*readdir)(inode_t *dir, uint32_t *pos, struct dirent *out);
+    int (*readdir)(inode_t *dir, uint32_t *pos, vfs_dirent_t *out);
 
     /* Data. read returns 0 at the end of the file. */
     int (*read)(inode_t *inode, uint32_t offset, void *buf, uint32_t len);
@@ -84,6 +96,7 @@ typedef struct fs_ops
 typedef struct fs
 {
     const char *type;       /* "rxfs", "devfs" */
+    uint32_t dev;           /* st_dev: 1, 2, ... in mount order (vfs_mount) */
     const fs_ops_t *ops;
     inode_t *root;
     void *priv;
@@ -150,6 +163,10 @@ int vfs_rmdir(const char *path);
 int vfs_rename(const char *old_path, const char *new_path);
 int vfs_stat(const char *path, struct stat *st);
 void vfs_inode_stat(inode_t *inode, struct stat *st);
+
+/* An INODE_* type as st_mode (S_IF* | permissions) and as a DT_* code. */
+uint32_t vfs_inode_mode(int type);
+int vfs_inode_dtype(int type);
 
 /* Working directory of the calling process. */
 int vfs_chdir(const char *path);

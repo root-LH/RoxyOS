@@ -1020,7 +1020,7 @@ static void glob_walk(char *path, int len, const char *pat)
 
         if (!slash)
             glob_add(path);
-        else if (e->d_type == S_IFDIR)
+        else if (e->d_type == DT_DIR)
         {
             path[len + nlen] = '/';
             path[len + nlen + 1] = '\0';
@@ -1829,10 +1829,10 @@ static void collect_dir(const char *dir, const char *prefix, int files_only)
         if (strncmp(e->d_name, prefix, (size_t)plen) != 0)
             continue;
 
-        if (files_only && e->d_type != S_IFREG)
+        if (files_only && e->d_type != DT_REG)
             continue;
 
-        cand_add(e->d_name, (int)strlen(e->d_name), e->d_type == S_IFDIR);
+        cand_add(e->d_name, (int)strlen(e->d_name), e->d_type == DT_DIR);
     }
 
     closedir(d);

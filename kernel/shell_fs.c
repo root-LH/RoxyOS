@@ -7,14 +7,16 @@
 
 #define COPY_CHUNK 4096
 
+/* st_mode as the first column of ls. */
 static char type_char(unsigned int mode)
 {
-    switch (mode)
+    switch (mode & S_IFMT)
     {
-        case S_IFDIR: return 'd';
-        case S_IFCHR: return 'c';
-        case S_IFIFO: return 'p';
-        default:      return '-';
+        case S_IFDIR:  return 'd';
+        case S_IFCHR:  return 'c';
+        case S_IFIFO:  return 'p';
+        case S_IFSOCK: return 's';
+        default:       return '-';
     }
 }
 
@@ -64,7 +66,7 @@ static int target_path(const char *src, const char *dst, char *out)
 {
     struct stat st;
 
-    if (vfs_stat(dst, &st) == 0 && st.st_mode == S_IFDIR)
+    if (vfs_stat(dst, &st) == 0 && S_ISDIR(st.st_mode))
         return join(dst, basename(src), out);
 
     if (strlen(dst) >= PATH_MAX)
@@ -106,28 +108,28 @@ void cmd_ls(int argc, char **argv)
     struct stat st;
     file_stat(dir, &st);
 
-    if (st.st_mode != S_IFDIR)
+    if (!S_ISDIR(st.st_mode))
     {
-        kprintf("%c %8u  %s\n", type_char(st.st_mode), st.st_size, path);
+        kprintf("%c %8u  %s\n", type_char(st.st_mode), (unsigned int)st.st_size, path);
         file_close(dir);
         return;
     }
 
-    struct dirent entry;
+    vfs_dirent_t entry;
     char full[PATH_MAX];
 
     while (file_readdir(dir, &entry) == 1)
     {
-        if (strcmp(entry.d_name, ".") == 0 || strcmp(entry.d_name, "..") == 0)
+        if (strcmp(entry.name, ".") == 0 || strcmp(entry.name, "..") == 0)
             continue;
 
         uint32_t size = 0;
 
-        if (join(path, entry.d_name, full) == 0 && vfs_stat(full, &st) == 0)
+        if (join(path, entry.name, full) == 0 && vfs_stat(full, &st) == 0)
             size = st.st_size;
 
-        kprintf("%c %8u  %s%s\n", type_char(entry.d_type), size, entry.d_name,
-                entry.d_type == S_IFDIR ? "/" : "");
+        kprintf("%c %8u  %s%s\n", type_char(vfs_inode_mode(entry.type)), size, entry.name,
+                entry.type == INODE_DIR ? "/" : "");
     }
 
     file_close(dir);
@@ -335,10 +337,11 @@ void cmd_stat(int argc, char **argv)
         return;
     }
 
-    static const char *const types[] = { "?", "file", "device", "directory", "pipe" };
+    const char *type = S_ISREG(st.st_mode) ? "file" : S_ISDIR(st.st_mode) ? "directory"
+                     : S_ISCHR(st.st_mode) ? "device" : "?";
 
-    kprintf("%s: %s, %u bytes, inode %u, %u link(s)\n", argv[1],
-            st.st_mode < 5 ? types[st.st_mode] : "?", st.st_size, st.st_ino, st.st_nlink);
+    kprintf("%s: %s, %u bytes, inode %u, %u link(s)\n", argv[1], type,
+            (unsigned int)st.st_size, (unsigned int)st.st_ino, (unsigned int)st.st_nlink);
 }
 
 void cmd_df(int argc, char **argv)

@@ -28,8 +28,11 @@
 #define EV_CURRENT 1
 
 /* Program Header Type */
-#define PT_NULL 0
-#define PT_LOAD 1
+#define PT_NULL   0
+#define PT_LOAD   1
+#define PT_INTERP 3     /* dynamically linked: names its interpreter */
+#define PT_PHDR   6     /* where the program headers are in memory */
+#define PT_TLS    7
 
 typedef struct
 {

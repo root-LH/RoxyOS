@@ -86,7 +86,7 @@ int access(const char *path, int mode)
     }
 
     /* but only regular files and directories can be "executed". */
-    if ((mode & X_OK) && st.st_mode != S_IFREG && st.st_mode != S_IFDIR)
+    if ((mode & X_OK) && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
     {
         errno = EACCES;
         return -1;

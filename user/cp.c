@@ -29,14 +29,14 @@ int main(int argc, char **argv)
     char to[PATH_MAX];
     struct stat st, src_st;
 
-    if (stat(argv[2], &st) == 0 && st.st_mode == S_IFDIR)
+    if (stat(argv[2], &st) == 0 && S_ISDIR(st.st_mode))
         snprintf(to, sizeof(to), "%s/%s", argv[2], base_name(argv[1]));
     else
         snprintf(to, sizeof(to), "%s", argv[2]);
 
     int src = open(argv[1], O_RDONLY);
 
-    if (src < 0 || fstat(src, &src_st) != 0 || src_st.st_mode != S_IFREG)
+    if (src < 0 || fstat(src, &src_st) != 0 || !S_ISREG(src_st.st_mode))
     {
         fprintf(stderr, "cp: cannot read %s\n", argv[1]);
         return 1;

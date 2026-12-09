@@ -565,7 +565,7 @@ int process_setpgid(uint32_t pid, uint32_t pgid)
     return result;
 }
 
-int32_t process_sbrk(process_t *proc, int32_t increment)
+static int32_t process_sbrk(process_t *proc, int32_t increment)
 {
     uint32_t old_brk = proc->brk;
     uint32_t new_brk = old_brk + (uint32_t)increment;
@@ -630,12 +630,24 @@ int32_t process_sbrk(process_t *proc, int32_t increment)
     return (int32_t)old_brk;
 }
 
+uint32_t process_brk(process_t *proc, uint32_t addr)
+{
+    /* Growth past 2 GB could never be backed by memory anyway. */
+    if (addr < proc->heap_start || addr > USER_HEAP_LIMIT ||
+        (addr > proc->brk && addr - proc->brk > 0x7FFFFFFFu))
+        return proc->brk;
+
+    process_sbrk(proc, (int32_t)(addr - proc->brk));
+
+    return proc->brk;
+}
+
 void process_block(void)
 {
     scheduler_request_resched();
 
     /* isr128 sees the resched request and switches to the next process. */
-    asm volatile("int $0x80" : : "a"(SYS_YIELD) : "memory");
+    asm volatile("int $0x80" : : "a"(SYS_SCHED_YIELD) : "memory");
 }
 
 void process_yield(void)

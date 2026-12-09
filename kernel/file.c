@@ -278,7 +278,7 @@ int file_seek(file_t *file, int32_t offset, int whence)
     return pos;
 }
 
-int file_readdir(file_t *file, struct dirent *out)
+int file_readdir(file_t *file, vfs_dirent_t *out)
 {
     inode_t *inode = file->inode;
 
@@ -293,7 +293,7 @@ int file_stat(file_t *file, struct stat *st)
     if (file->type == FILE_PIPE)
     {
         memset(st, 0, sizeof(*st));
-        st->st_mode = S_IFIFO;
+        st->st_mode = S_IFIFO | 0600;
         st->st_size = file->pipe->count;    /* bytes waiting to be read */
         st->st_nlink = 1;
         st->st_atime = st->st_mtime = st->st_ctime = (long)rtc_now();
@@ -303,7 +303,7 @@ int file_stat(file_t *file, struct stat *st)
     if (file->type == FILE_SOCKET)
     {
         memset(st, 0, sizeof(*st));
-        st->st_mode = S_IFSOCK;
+        st->st_mode = S_IFSOCK | 0600;
         st->st_size = sock_pending(file->socket);
         st->st_nlink = 1;
         st->st_atime = st->st_mtime = st->st_ctime = (long)rtc_now();

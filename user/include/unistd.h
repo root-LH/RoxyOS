@@ -64,8 +64,13 @@ int access(const char *path, int mode);
 
 pid_t getpid(void);
 
-/* Moves the heap break by increment bytes; returns the old break or (void *)-1. */
+/*
+ * The heap break (user/lib/malloc.c, on the brk system call). sbrk moves
+ * it by increment bytes and returns the old break, or (void *)-1 with
+ * errno ENOMEM. brk sets it to addr: 0, or -1 with errno ENOMEM.
+ */
 void *sbrk(int increment);
+int brk(void *addr);
 
 /*
  * Sends signal sig (SIG*, abi.h / <signal.h>) to process pid, to every
@@ -85,7 +90,8 @@ pid_t getpgid(pid_t pid);
 int tcsetpgrp(pid_t pgid);
 pid_t tcgetpgrp(void);
 
-int yield(void);
+/* Lets the other ready processes run first. */
+int sched_yield(void);
 
 /* Milliseconds since boot. */
 unsigned int uptime_ms(void);

@@ -7,7 +7,6 @@
 /* stat path...: type, size, inode, link count and modification time. */
 int main(int argc, char **argv)
 {
-    static const char *const types[] = { "?", "file", "device", "directory", "pipe" };
     int status = 0;
 
     if (argc < 2)
@@ -33,9 +32,12 @@ int main(int argc, char **argv)
         if (mtime)
             strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", gmtime(&mtime));
 
-        printf("%s: %s, %u bytes, inode %u, %u link(s), modified %s\n", argv[i],
-               st.st_mode < 5 ? types[st.st_mode] : "?", st.st_size, st.st_ino,
-               st.st_nlink, when);
+        const char *type = S_ISREG(st.st_mode) ? "file" : S_ISDIR(st.st_mode) ? "directory"
+                         : S_ISCHR(st.st_mode) ? "device" : S_ISFIFO(st.st_mode) ? "pipe"
+                         : S_ISSOCK(st.st_mode) ? "socket" : "?";
+
+        printf("%s: %s, %lu bytes, inode %lu, %u link(s), mode %o, modified %s\n", argv[i],
+               type, st.st_size, st.st_ino, st.st_nlink, st.st_mode & 07777u, when);
     }
 
     return status;

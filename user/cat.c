@@ -49,7 +49,7 @@ int main(int argc, char **argv)
         struct stat st;
         int fd = open(argv[i], O_RDONLY);
 
-        if (fd < 0 || (fstat(fd, &st) == 0 && st.st_mode == S_IFDIR))
+        if (fd < 0 || (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)))
         {
             fprintf(stderr, "cat: %s: cannot read\n", argv[i]);
 

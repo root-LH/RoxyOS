@@ -7,11 +7,25 @@
 /* ls [-a] [path...]: type, size, modification time and name of each entry (dirs end in '/'). */
 static char type_char(unsigned int mode)
 {
-    switch (mode)
+    switch (mode & S_IFMT)
     {
-        case S_IFDIR: return 'd';
-        case S_IFCHR: return 'c';
-        case S_IFIFO: return 'p';
+        case S_IFDIR:  return 'd';
+        case S_IFCHR:  return 'c';
+        case S_IFIFO:  return 'p';
+        case S_IFSOCK: return 's';
+        default:       return '-';
+    }
+}
+
+/* A readdir d_type as the same letter. */
+static char dtype_char(unsigned int type)
+{
+    switch (type)
+    {
+        case DT_DIR:  return 'd';
+        case DT_CHR:  return 'c';
+        case DT_FIFO: return 'p';
+        case DT_SOCK: return 's';
         default:      return '-';
     }
 }
@@ -38,9 +52,9 @@ static int list(const char *path, int all, int header)
         return 1;
     }
 
-    if (st.st_mode != S_IFDIR)
+    if (!S_ISDIR(st.st_mode))
     {
-        printf("%c %8u  %s  %s\n", type_char(st.st_mode), st.st_size, when(st.st_mtime), path);
+        printf("%c %8lu  %s  %s\n", type_char(st.st_mode), st.st_size, when(st.st_mtime), path);
         return 0;
     }
 
@@ -75,8 +89,8 @@ static int list(const char *path, int all, int header)
             mtime = st.st_mtime;
         }
 
-        printf("%c %8u  %s  %s%s\n", type_char(e->d_type), size, when(mtime), e->d_name,
-               e->d_type == S_IFDIR ? "/" : "");
+        printf("%c %8u  %s  %s%s\n", dtype_char(e->d_type), size, when(mtime), e->d_name,
+               e->d_type == DT_DIR ? "/" : "");
     }
 
     closedir(dir);

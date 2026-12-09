@@ -114,7 +114,7 @@ static int dev_rename(inode_t *a, const char *an, inode_t *b, const char *bn)
     return -EROFS;
 }
 
-static int dev_readdir(inode_t *dir, uint32_t *pos, struct dirent *out)
+static int dev_readdir(inode_t *dir, uint32_t *pos, vfs_dirent_t *out)
 {
     (void)dir;
 
@@ -126,17 +126,17 @@ static int dev_readdir(inode_t *dir, uint32_t *pos, struct dirent *out)
 
     if (i < 2)
     {
-        out->d_ino = DEV_ROOT;
-        out->d_type = INODE_DIR;
-        strcpy(out->d_name, i == 0 ? "." : "..");
+        out->ino = DEV_ROOT;
+        out->type = INODE_DIR;
+        strcpy(out->name, i == 0 ? "." : "..");
     }
     else
     {
         uint32_t dev = DEV_TTY + (i - 2);
 
-        out->d_ino = dev;
-        out->d_type = INODE_CHAR;
-        strcpy(out->d_name, dev_names[dev]);
+        out->ino = dev;
+        out->type = INODE_CHAR;
+        strcpy(out->name, dev_names[dev]);
     }
 
     (*pos)++;

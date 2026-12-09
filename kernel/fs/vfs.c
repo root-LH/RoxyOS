@@ -118,6 +118,7 @@ int vfs_mount(const char *path, fs_t *fs)
 
     strcpy(mounts[mount_count].path, path);
     mounts[mount_count].fs = fs;
+    fs->dev = (uint32_t)mount_count + 1;
     mount_count++;
 
     klog("[vfs] %s mounted on %s\n", fs->type, path);
@@ -477,12 +478,38 @@ int vfs_rename(const char *old_path, const char *new_path)
     return r;
 }
 
+uint32_t vfs_inode_mode(int type)
+{
+    switch (type)
+    {
+        case INODE_FILE: return S_IFREG | 0755;
+        case INODE_DIR:  return S_IFDIR | 0755;
+        case INODE_CHAR: return S_IFCHR | 0666;
+        default:         return 0;
+    }
+}
+
+int vfs_inode_dtype(int type)
+{
+    switch (type)
+    {
+        case INODE_FILE: return DT_REG;
+        case INODE_DIR:  return DT_DIR;
+        case INODE_CHAR: return DT_CHR;
+        default:         return DT_UNKNOWN;
+    }
+}
+
 void vfs_inode_stat(inode_t *inode, struct stat *st)
 {
-    st->st_size = inode->size;
-    st->st_mode = (unsigned int)inode->type;
+    memset(st, 0, sizeof(*st));
+    st->st_dev = inode->fs->dev;
     st->st_ino = inode->ino;
+    st->st_mode = (unsigned short)vfs_inode_mode(inode->type);
     st->st_nlink = inode->nlink;
+    st->st_size = inode->size;
+    st->st_blksize = 4096;
+    st->st_blocks = (inode->size + 511) / 512;
     st->st_atime = inode->mtime;    /* access times are not kept */
     st->st_mtime = inode->mtime;
     st->st_ctime = inode->ctime;

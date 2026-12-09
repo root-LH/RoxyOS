@@ -864,7 +864,7 @@ out:
     return r;
 }
 
-static int rx_readdir(inode_t *dir, uint32_t *pos, struct dirent *out)
+static int rx_readdir(inode_t *dir, uint32_t *pos, vfs_dirent_t *out)
 {
     rxfs_t *rx = RX(dir->fs);
     rxfs_dirent_t entry;
@@ -890,9 +890,9 @@ static int rx_readdir(inode_t *dir, uint32_t *pos, struct dirent *out)
 
         rxfs_dinode_t d;
 
-        out->d_ino = entry.ino;
-        out->d_type = dinode_io(rx, entry.ino, &d, 0) == 0 ? d.type : 0;
-        strcpy(out->d_name, entry.name);
+        out->ino = entry.ino;
+        out->type = dinode_io(rx, entry.ino, &d, 0) == 0 ? d.type : 0;
+        strcpy(out->name, entry.name);
 
         r = 1;
         break;

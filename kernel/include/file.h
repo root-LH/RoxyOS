@@ -75,7 +75,7 @@ int file_poll(file_t *file);
 int file_seek(file_t *file, int32_t offset, int whence);
 
 /* Next directory entry: 1, or 0 at the end, -ENOTDIR if file is not a directory. */
-int file_readdir(file_t *file, struct dirent *out);
+int file_readdir(file_t *file, vfs_dirent_t *out);
 
 int file_stat(file_t *file, struct stat *st);
 

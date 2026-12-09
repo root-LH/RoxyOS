@@ -316,7 +316,7 @@ static char *list_directory(const char *path, const char *url, size_t *len)
 
         memset(en, 0, sizeof(*en));
         strncpy(en->name, e->d_name, NAME_MAX);
-        en->dir = e->d_type == S_IFDIR;
+        en->dir = e->d_type == DT_DIR;
 
         snprintf(full, sizeof(full), "%s/%s", strcmp(path, "/") == 0 ? "" : path, e->d_name);
 

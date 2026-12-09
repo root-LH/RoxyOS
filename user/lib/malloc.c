@@ -1,6 +1,40 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+
+/* The brk system call (lib/syscall.S): the break after the call, which is addr if it moved. */
+unsigned int __brk(unsigned int addr);
+
+int brk(void *addr)
+{
+    if (__brk((unsigned int)addr) != (unsigned int)addr)
+    {
+        errno = ENOMEM;
+        return -1;
+    }
+
+    return 0;
+}
+
+void *sbrk(int increment)
+{
+    unsigned int old = __brk(0);
+    unsigned int want = old + (unsigned int)increment;
+
+    if (increment == 0)
+        return (void *)old;
+
+    /* Past the top or below zero of the address space. */
+    if ((increment > 0 && want < old) || (increment < 0 && want > old) ||
+        __brk(want) != want)
+    {
+        errno = ENOMEM;
+        return (void *)-1;
+    }
+
+    return (void *)old;
+}
 
 /*
  * First-fit allocator on the sbrk() heap. Blocks are kept in address order

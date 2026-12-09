@@ -191,10 +191,12 @@ int process_signal_foreground(int sig);
 int process_setpgid(uint32_t pid, uint32_t pgid);
 
 /*
- * Moves proc's heap break by increment bytes, mapping zeroed pages or
- * freeing them. Returns the old break, or -ENOMEM (-EINVAL below the start).
+ * brk(): moves proc's heap end to addr, mapping zeroed pages or freeing
+ * them. Returns the end after the call: addr if it moved, the old end if
+ * addr is out of range (below the heap start, into the stack area) or
+ * memory ran out. addr 0 just reads it.
  */
-int32_t process_sbrk(process_t *proc, int32_t increment);
+uint32_t process_brk(process_t *proc, uint32_t addr);
 
 process_t *process_current(void);
 

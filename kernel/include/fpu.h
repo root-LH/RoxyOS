@@ -36,4 +36,12 @@ void fpu_release(struct process *proc);
 /* fork: child gets a copy of parent's FPU state. */
 void fpu_copy(struct process *child, struct process *parent);
 
+/*
+ * Signal frames: copies proc's FPU state (an fxsave image, or fnsave
+ * without FXSR) to out[FPU_STATE_SIZE] and returns 1, or returns 0 if it
+ * has not used the FPU. fpu_set gives it that state back (sigreturn).
+ */
+int fpu_get(struct process *proc, uint8_t *out);
+void fpu_set(struct process *proc, const uint8_t *state);
+
 #endif

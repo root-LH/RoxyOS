@@ -25,6 +25,7 @@
 #include "include/poll.h"
 #include "include/mman.h"
 #include "include/vga.h"
+#include "include/signal.h"
 
 /* Largest transfer of one read/write call; callers loop for more. */
 #define IO_CHUNK 4096
@@ -546,17 +547,14 @@ static int32_t sys_exit(registers_t *r)
     return 0;
 }
 
+static int nap(uint32_t sec, uint32_t nsec, uint32_t *left_sec, uint32_t *left_ms);
+
+/* sleep(milliseconds): -EINTR if a caught signal cuts it short. */
 static int32_t sys_sleep(registers_t *r)
 {
-    process_t *proc = process_current();
+    uint32_t left_sec, left_ms;
 
-    proc->wakeup_tick = pit_get_ticks() + ms_to_ticks(r->ebx);
-    proc->state = PROCESS_BLOCKED;
-
-    /* Switched away on the way out of isr128; scheduler_wakeup() resumes us. */
-    scheduler_request_resched();
-
-    return 0;
+    return nap(r->ebx / 1000, r->ebx % 1000 * 1000000, &left_sec, &left_ms);
 }
 
 static int32_t sys_getpid(registers_t *r)
@@ -1962,7 +1960,7 @@ static int32_t sys_tkill(registers_t *r)
     if ((int32_t)r->ebx <= 0)
         return -EINVAL;
 
-    return process_send_signal((int)r->ebx, (int)r->ecx);
+    return process_send_signal_code((int)r->ebx, (int)r->ecx, SI_TKILL);
 }
 
 /* tgkill(tgid, tid, sig) */
@@ -1974,13 +1972,13 @@ static int32_t sys_tgkill(registers_t *r)
     if (r->ebx != r->ecx)
         return -ESRCH;
 
-    return process_send_signal((int)r->ecx, (int)r->edx);
+    return process_send_signal_code((int)r->ecx, (int)r->edx, SI_TKILL);
 }
 
 /*
- * pause(): sleeps until a signal ends the process. A stop ends the sleep
- * too, and the call starts again on SIGCONT (process_syscall_exit), so
- * it only returns once handlers exist (ROADMAP L3).
+ * pause(): sleeps until a signal is caught (-EINTR, after the handler) or
+ * ends the process. A stop ends the sleep too, and the call starts again
+ * on SIGCONT (process_syscall_exit).
  */
 static int32_t sys_pause(registers_t *r)
 {
@@ -2257,7 +2255,18 @@ static int32_t sys_clock_nanosleep_time64(registers_t *r)
     return do_nanosleep(r->ebx, r->ecx, r->edx, r->esi, 1);
 }
 
-/* ---- Signal handlers and mask (kept; see abi.h) ---- */
+/* ---- Signals (abi.h, kernel/signal.c) ---- */
+
+static uint32_t sig_bit(int sig)
+{
+    return 1u << (sig - 1);
+}
+
+/* Whether sig's default action is to do nothing. */
+static int ignored_by_default(int sig)
+{
+    return sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT;
+}
 
 /* rt_sigaction(sig, &act, &oldact, sigsetsize) */
 static int32_t sys_rt_sigaction(registers_t *r)
@@ -2285,9 +2294,183 @@ static int32_t sys_rt_sigaction(registers_t *r)
         return -EFAULT;
 
     if (r->ecx && sig < NSIG)
+    {
+        uint32_t flags = irq_save();
+
         proc->sig_actions[sig] = act;
 
+        /* Now ignored: a pending one is dropped (POSIX). */
+        if (act.handler == SIG_IGN || (act.handler == SIG_DFL && ignored_by_default(sig)))
+            proc->sig_pending &= ~sig_bit(sig);
+
+        irq_restore(flags);
+    }
+
     return 0;
+}
+
+/* rt_sigpending(&set, sigsetsize): blocked signals that are waiting. */
+static int32_t sys_rt_sigpending(registers_t *r)
+{
+    process_t *proc = process_current();
+    uint32_t set[2] = { proc->sig_pending & proc->sig_mask[0], 0 };
+
+    if (r->ecx != KSIGSET_SIZE)
+        return -EINVAL;
+
+    return to_caller(r->ebx, set, sizeof(set));
+}
+
+/*
+ * rt_sigsuspend(&mask, sigsetsize): sets the mask and sleeps until a
+ * signal is caught (or ends the process). Always -EINTR; the old mask
+ * comes back when the handler returns (signal_deliver keeps it).
+ */
+static int32_t sys_rt_sigsuspend(registers_t *r)
+{
+    process_t *proc = process_current();
+    uint32_t set[2];
+
+    if (r->ecx != KSIGSET_SIZE)
+        return -EINVAL;
+
+    if (from_caller(set, r->ebx, sizeof(set)) != 0)
+        return -EFAULT;
+
+    uint32_t flags = irq_save();
+
+    /* Restarted after a stop: the mask to go back to is already saved. */
+    if (!proc->sig_restore_mask)
+    {
+        proc->sig_saved_mask[0] = proc->sig_mask[0];
+        proc->sig_saved_mask[1] = proc->sig_mask[1];
+        proc->sig_restore_mask = 1;
+    }
+
+    proc->sig_mask[0] = set[0] & ~(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
+    proc->sig_mask[1] = set[1];
+
+    wait_queue_t wq = WAIT_QUEUE_INIT;
+
+    while (wait_queue_sleep(&wq, 1) == 0)
+        ;
+
+    irq_restore(flags);
+
+    return -EINTR;
+}
+
+static int32_t sys_sigreturn(registers_t *r)
+{
+    return signal_sigreturn(r, 0);
+}
+
+static int32_t sys_rt_sigreturn(registers_t *r)
+{
+    return signal_sigreturn(r, 1);
+}
+
+/* ---- ITIMER_REAL: setitimer, getitimer, alarm ---- */
+
+/* A timeval -> timer ticks, rounded up; at most about 24 days. */
+static uint32_t timeval_ticks(const struct linux_timeval *tv)
+{
+    uint32_t sec = tv->tv_sec > 2000000 ? 2000000 : (uint32_t)tv->tv_sec;
+    uint32_t usec = (uint32_t)tv->tv_usec;
+
+    return ms_to_ticks(sec * 1000 + usec / 1000 + (usec % 1000 != 0));
+}
+
+static void ticks_timeval(uint32_t ticks, struct linux_timeval *tv)
+{
+    uint32_t ms = ticks_to_ms(ticks);
+
+    tv->tv_sec = (long)(ms / 1000);
+    tv->tv_usec = (long)(ms % 1000 * 1000);
+}
+
+/* The process's ITIMER_REAL now: time left and period. */
+static void itimer_get(process_t *proc, struct linux_itimerval *out)
+{
+    uint32_t now = pit_get_ticks();
+    uint32_t left = 0;
+
+    if (proc->itimer_deadline && (int32_t)(proc->itimer_deadline - now) > 0)
+        left = proc->itimer_deadline - now;
+    else if (proc->itimer_deadline)
+        left = 1;               /* due: fires on the next tick */
+
+    ticks_timeval(left, &out->it_value);
+    ticks_timeval(proc->itimer_interval, &out->it_interval);
+}
+
+static void itimer_set(process_t *proc, uint32_t value, uint32_t interval)
+{
+    uint32_t flags = irq_save();
+
+    proc->itimer_interval = interval;
+    proc->itimer_deadline = value ? pit_get_ticks() + value : 0;
+
+    if (value && proc->itimer_deadline == 0)
+        proc->itimer_deadline = 1;
+
+    irq_restore(flags);
+}
+
+/* setitimer(which, &new, &old) */
+static int32_t sys_setitimer(registers_t *r)
+{
+    process_t *proc = process_current();
+    struct linux_itimerval nv, old;
+
+    if (r->ebx != ITIMER_REAL)
+        return -EINVAL;
+
+    if (r->ecx && from_caller(&nv, r->ecx, sizeof(nv)) != 0)
+        return -EFAULT;
+
+    if (r->ecx && (nv.it_value.tv_sec < 0 || nv.it_value.tv_usec < 0 || nv.it_value.tv_usec >= 1000000 ||
+                   nv.it_interval.tv_sec < 0 || nv.it_interval.tv_usec < 0 ||
+                   nv.it_interval.tv_usec >= 1000000))
+        return -EINVAL;
+
+    itimer_get(proc, &old);
+
+    if (r->edx && to_caller(r->edx, &old, sizeof(old)) != 0)
+        return -EFAULT;
+
+    if (r->ecx)
+        itimer_set(proc, timeval_ticks(&nv.it_value), timeval_ticks(&nv.it_interval));
+
+    return 0;
+}
+
+/* getitimer(which, &value) */
+static int32_t sys_getitimer(registers_t *r)
+{
+    struct linux_itimerval cur;
+
+    if (r->ebx != ITIMER_REAL)
+        return -EINVAL;
+
+    itimer_get(process_current(), &cur);
+
+    return to_caller(r->ecx, &cur, sizeof(cur));
+}
+
+/* alarm(seconds): SIGALRM after that long (0 cancels); returns the seconds left on the old one. */
+static int32_t sys_alarm(registers_t *r)
+{
+    process_t *proc = process_current();
+    struct linux_itimerval old;
+
+    itimer_get(proc, &old);
+
+    uint32_t sec = r->ebx > 2000000 ? 2000000 : r->ebx;
+
+    itimer_set(proc, ms_to_ticks(sec * 1000), 0);
+
+    return (int32_t)(old.it_value.tv_sec + (old.it_value.tv_usec != 0));
 }
 
 /* rt_sigprocmask(how, &set, &oldset, sigsetsize) */
@@ -2355,6 +2538,7 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_LSEEK]       = sys_lseek,
     [SYS_GETPID]      = sys_getpid,
     [SYS_GETUID]      = sys_getid,
+    [SYS_ALARM]       = sys_alarm,
     [SYS_PAUSE]       = sys_pause,
     [SYS_ACCESS]      = sys_access,
     [SYS_KILL]        = sys_kill,
@@ -2378,9 +2562,12 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_READLINK]    = sys_readlink,
     [SYS_MUNMAP]      = sys_munmap,
     [SYS_SOCKETCALL]  = sys_socketcall,
+    [SYS_SETITIMER]   = sys_setitimer,
+    [SYS_GETITIMER]   = sys_getitimer,
     [SYS_STAT]        = sys_stat,
     [SYS_FSTAT]       = sys_fstat,
     [SYS_WAIT4]       = sys_wait4,
+    [SYS_SIGRETURN]   = sys_sigreturn,
     [SYS_UNAME]       = sys_uname,
     [SYS_GETPGID]     = sys_getpgid,
     [SYS__LLSEEK]     = sys_llseek,
@@ -2389,8 +2576,11 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_SCHED_YIELD] = sys_yield,
     [SYS_NANOSLEEP]   = sys_nanosleep,
     [SYS_POLL]        = sys_poll,
+    [SYS_RT_SIGRETURN] = sys_rt_sigreturn,
     [SYS_RT_SIGACTION] = sys_rt_sigaction,
     [SYS_RT_SIGPROCMASK] = sys_rt_sigprocmask,
+    [SYS_RT_SIGPENDING] = sys_rt_sigpending,
+    [SYS_RT_SIGSUSPEND] = sys_rt_sigsuspend,
     [SYS_GETCWD]      = sys_getcwd,
     [SYS_VFORK]       = sys_fork,
     [SYS_MMAP2]       = sys_mmap2,
@@ -2452,6 +2642,50 @@ static syscall_fn syscall_lookup(uint32_t nr)
     return 0;
 }
 
+/* Calls that end with EINTR after a handler even with SA_RESTART (as on Linux). */
+static int restartable(uint32_t nr)
+{
+    switch (nr)
+    {
+        case SYS_PAUSE:
+        case SYS_NANOSLEEP:
+        case SYS_CLOCK_NANOSLEEP:
+        case SYS_CLOCK_NANOSLEEP_TIME64:
+        case SYS_POLL:
+        case SYS_RT_SIGSUSPEND:
+        case SYS_ROXY_SLEEP:
+            return 0;
+        default:
+            return 1;
+    }
+}
+
+/*
+ * A call failed with -EINTR because a signal came. If that signal is
+ * caught, the handler runs and the call fails with EINTR, unless the
+ * handler has SA_RESTART and the call may restart: it then starts again
+ * after the handler (back to the int 0x80, call number in eax). A signal
+ * with its default action (ignored now that it is unblocked, or one that
+ * ends the process) restarts the call. A stop is handled by
+ * process_syscall_exit.
+ */
+static void restart_after_signal(process_t *proc, registers_t *r, uint32_t nr)
+{
+    int sig = process_next_signal(proc);
+
+    if (!sig)
+        return;
+
+    const struct k_sigaction *act = &proc->sig_actions[sig];
+    int caught = act->handler != SIG_DFL && act->handler != SIG_IGN;
+
+    if (caught && !((act->flags & SA_RESTART) && restartable(nr)))
+        return;
+
+    r->eip -= 2;
+    r->eax = nr;
+}
+
 void syscall_handler(registers_t *r)
 {
     process_t *proc = process_current();
@@ -2472,6 +2706,10 @@ void syscall_handler(registers_t *r)
     }
 
     r->eax = (uint32_t)fn(r);
+
+    if (is_user(proc) && (r->cs & 3) == 3 && (int32_t)r->eax == -EINTR &&
+        nr != SYS_SIGRETURN && nr != SYS_RT_SIGRETURN)
+        restart_after_signal(proc, r, nr);
 
     /*
      * On the way back to user mode, holding no kernel state: a process

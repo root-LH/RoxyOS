@@ -83,6 +83,46 @@ SYSCALL(getpgid,     SYS_GETPGID)    /* pid (0 = self) */
 SYSCALL(socketcall,  SYS_SOCKETCALL) /* SOCKOP_*, args[] (lib/socket.c) */
 SYSCALL(poll,        SYS_POLL)       /* fds, nfds, timeout_ms -> ready count */
 SYSCALL(fcntl,       SYS_FCNTL)      /* fd, F_*, arg */
+SYSCALL(pause,       SYS_PAUSE)      /* -> -1, errno EINTR after a handler */
+SYSCALL_RAW(alarm,   SYS_ALARM)      /* seconds -> seconds left on the old alarm */
+
+/*
+ * __syscall4(nr, a, b, c, d): a call with four arguments (ebx, ecx, edx,
+ * esi), the result as the kernel gives it (-errno on failure). Used by
+ * lib/signal.c for rt_sigaction and friends.
+ */
+    .globl __syscall4
+    .type __syscall4, @function
+__syscall4:
+    push %ebx
+    push %esi
+    mov 12(%esp), %eax
+    mov 16(%esp), %ebx
+    mov 20(%esp), %ecx
+    mov 24(%esp), %edx
+    mov 28(%esp), %esi
+    int $0x80
+    pop %esi
+    pop %ebx
+    ret
+
+/*
+ * Where a signal handler returns to (sa_restorer, set by sigaction): the
+ * kernel's signal frame is just above. Without SA_SIGINFO the signal
+ * number is still on the stack.
+ */
+    .globl __sig_restore
+    .type __sig_restore, @function
+__sig_restore:
+    pop %eax
+    mov $SYS_SIGRETURN, %eax
+    int $0x80
+
+    .globl __sig_restore_rt
+    .type __sig_restore_rt, @function
+__sig_restore_rt:
+    mov $SYS_RT_SIGRETURN, %eax
+    int $0x80
 
 /* RoxyOS-only calls */
 SYSCALL(getkey,      SYS_ROXY_GETKEY)     /* raw key, no echo */

@@ -24,6 +24,13 @@ static int has_sse;
 /* Whose state is in the registers right now (0 = nobody's). */
 static struct process *owner;
 
+/* MXCSR bits the CPU accepts (fxrstor of any other raises #GP). */
+static uint32_t mxcsr_mask = 0xFFBF;
+
+/* Byte offsets in the fxsave image. */
+#define FX_MXCSR      24
+#define FX_MXCSR_MASK 28
+
 static uint32_t read_cr0(void)
 {
     uint32_t v;
@@ -101,6 +108,19 @@ void fpu_init(void)
 
     clts();
     reset();
+
+    if (has_fxsr)
+    {
+        static uint8_t probe[FPU_STATE_SIZE] __attribute__((aligned(16)));
+        uint32_t mask;
+
+        memset(probe, 0, sizeof(probe));
+        save(probe);
+        memcpy(&mask, probe + FX_MXCSR_MASK, sizeof(mask));
+
+        if (mask)
+            mxcsr_mask = mask;
+    }
 
     /* Nobody owns it yet: the first user traps and gets a clean state. */
     stts();
@@ -189,6 +209,68 @@ void fpu_copy(process_t *child, process_t *parent)
         }
 
         memcpy(child->fpu_state, parent->fpu_state, FPU_STATE_SIZE);
+    }
+
+    irq_restore(flags);
+}
+
+/* Brings proc's registers into proc->fpu_state if they are live. Interrupts off. */
+static void sync_state(process_t *proc)
+{
+    if (owner != proc)
+        return;
+
+    clts();
+    save(proc->fpu_state);
+
+    /* fnsave re-initialised the FPU: the owner keeps using it. */
+    if (!has_fxsr)
+        restore(proc->fpu_state);
+
+    if (proc != process_current())
+        stts();
+}
+
+int fpu_get(process_t *proc, uint8_t *out)
+{
+    uint32_t flags = irq_save();
+    int used = proc->fpu_used;
+
+    if (used)
+    {
+        sync_state(proc);
+        memcpy(out, proc->fpu_state, FPU_STATE_SIZE);
+    }
+
+    irq_restore(flags);
+    return used;
+}
+
+void fpu_set(process_t *proc, const uint8_t *state)
+{
+    uint32_t flags = irq_save();
+
+    memcpy(proc->fpu_state, state, FPU_STATE_SIZE);
+
+    if (has_fxsr)
+    {
+        /* From user memory: reserved MXCSR bits would make fxrstor fault in the kernel. */
+        uint32_t mxcsr;
+
+        memcpy(&mxcsr, proc->fpu_state + FX_MXCSR, sizeof(mxcsr));
+        mxcsr &= mxcsr_mask;
+        memcpy(proc->fpu_state + FX_MXCSR, &mxcsr, sizeof(mxcsr));
+    }
+
+    proc->fpu_used = 1;
+
+    /* The registers hold something else now: load the new state on the next use. */
+    if (owner == proc)
+    {
+        owner = 0;
+
+        if (proc == process_current())
+            stts();
     }
 
     irq_restore(flags);

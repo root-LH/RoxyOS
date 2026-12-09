@@ -275,7 +275,7 @@ static void test_cloexec(void)
     int st = -1;
 
     waitpid(pid, &st, 0);
-    check("exec closes the FD_CLOEXEC descriptor", st == 1);
+    check("exec closes the FD_CLOEXEC descriptor", WIFEXITED(st) && WEXITSTATUS(st) == 1);
 
     pid = fork();
 

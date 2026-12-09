@@ -5,6 +5,7 @@ extern syscall_handler
 extern scheduler_need_resched
 extern scheduler_clear_resched
 extern process_reschedule_from_trap
+extern signal_deliver
 
 section .text
 
@@ -46,6 +47,13 @@ isr128:
     call scheduler_clear_resched
 
 .no_resched:
+
+    ; Pending signals of the process about to be resumed (kernel/signal.c).
+    push esp
+    call signal_deliver
+    add esp, 4
+    mov esp, eax
+
 
     pop gs
     pop fs

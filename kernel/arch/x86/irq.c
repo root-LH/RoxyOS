@@ -5,6 +5,7 @@
 #include "../../include/cpu.h"
 #include "../../include/ktimer.h"
 #include "../../include/scheduler.h"
+#include "../../include/process.h"
 
 typedef struct
 {
@@ -70,6 +71,7 @@ registers_t *irq_handler(registers_t *r)
 
         ktimer_run(timer_ticks);
         scheduler_wakeup();
+        process_check_itimers(timer_ticks);
         scheduler_tick();
     }
     else

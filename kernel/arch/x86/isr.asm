@@ -1,6 +1,7 @@
 [BITS 32]
 
 extern isr_handler
+extern signal_deliver
 
 %macro ISR_NOERR 1
 
@@ -91,6 +92,12 @@ isr_common_stub:
     add esp, 4
 
     mov esp, eax            ; may be another process (faulting user proc killed)
+
+    ; Pending signals of the process about to be resumed (kernel/signal.c).
+    push esp
+    call signal_deliver
+    add esp, 4
+    mov esp, eax
 
     pop gs
     pop fs

@@ -26,7 +26,8 @@
 #define SYS_LSEEK       19   /* lseek(fd, offset, whence) -> new offset        */
 #define SYS_GETPID      20   /* getpid()                                       */
 #define SYS_GETUID      24   /* getuid() -> 0: everything runs as root         */
-#define SYS_PAUSE       29   /* pause(): sleeps until a signal ends or stops the process */
+#define SYS_ALARM       27   /* alarm(seconds) -> seconds left on the previous one (ITIMER_REAL) */
+#define SYS_PAUSE       29   /* pause(): sleeps until a caught signal (-EINTR) or one that ends it */
 #define SYS_ACCESS      33   /* access(path, mode): exists; X_OK needs a file or directory */
 #define SYS_KILL        37   /* kill(pid, sig): pid < 0 = group -pid, 0 = own group */
 #define SYS_RENAME      38   /* rename(old, new)                               */
@@ -49,9 +50,12 @@
 #define SYS_READLINK    85   /* readlink(path, buf, size): -EINVAL, there are no symbolic links */
 #define SYS_MUNMAP      91   /* munmap(addr, len)                              */
 #define SYS_SOCKETCALL 102   /* socketcall(SOCKOP_*, args[]): the socket calls  */
+#define SYS_SETITIMER  104   /* setitimer(ITIMER_REAL, &new, &old)            */
+#define SYS_GETITIMER  105   /* getitimer(ITIMER_REAL, &value)                */
 #define SYS_STAT       106   /* stat(path, &st)                                */
 #define SYS_FSTAT      108   /* fstat(fd, &st)                                 */
 #define SYS_WAIT4      114   /* wait4(pid, &status, options, &rusage) -> pid (rusage zeros) */
+#define SYS_SIGRETURN  119   /* sigreturn(): end of a handler without SA_SIGINFO (restorer) */
 #define SYS_UNAME      122   /* uname(&utsname)                                */
 #define SYS_GETPGID    132   /* getpgid(pid) -> process group, 0 = self        */
 #define SYS__LLSEEK    140   /* _llseek(fd, high, low, &result64, whence)      */
@@ -60,8 +64,11 @@
 #define SYS_SCHED_YIELD 158  /* sched_yield()                                  */
 #define SYS_NANOSLEEP  162   /* nanosleep(&req, &rem): 32-bit timespec         */
 #define SYS_POLL       168   /* poll(fds, nfds, timeout_ms) -> descriptors ready, 0 on timeout */
-#define SYS_RT_SIGACTION 174 /* rt_sigaction(sig, &act, &oldact, 8): kept, see abi.h */
-#define SYS_RT_SIGPROCMASK 175 /* rt_sigprocmask(how, &set, &old, 8): kept, blocks nothing yet */
+#define SYS_RT_SIGRETURN 173 /* rt_sigreturn(): end of a SA_SIGINFO handler    */
+#define SYS_RT_SIGACTION 174 /* rt_sigaction(sig, &act, &oldact, 8): see abi.h  */
+#define SYS_RT_SIGPROCMASK 175 /* rt_sigprocmask(how, &set, &old, 8)          */
+#define SYS_RT_SIGPENDING 176  /* rt_sigpending(&set, 8): blocked signals waiting */
+#define SYS_RT_SIGSUSPEND 179  /* rt_sigsuspend(&mask, 8): wait for a caught signal with mask set */
 #define SYS_GETCWD     183   /* getcwd(buf, size) -> length with the NUL       */
 #define SYS_VFORK      190   /* vfork() = fork() (the address space is copied) */
 #define SYS_MMAP2      192   /* mmap2(addr, len, prot, flags, fd, pgoff): anonymous only */

@@ -84,18 +84,45 @@ static int fault_signal(uint32_t int_no)
     }
 }
 
+/* si_code for the signal of exception int_no. */
+static int fault_code(uint32_t int_no)
+{
+    switch (int_no)
+    {
+        case 0:  return FPE_INTDIV;
+        case 3:  return TRAP_BRKPT;
+        case 6:  return ILL_ILLOPN;
+        case 16:
+        case 19: return FPE_FLTINV;
+        case 17: return BUS_ADRALN;
+        default: return SI_KERNEL;
+    }
+}
+
+/* Whether proc has a handler for sig that it does not block (the fault is then not reported). */
+static int catches(process_t *proc, int sig)
+{
+    void (*handler)(int) = proc->sig_actions[sig].handler;
+
+    return handler != SIG_DFL && handler != SIG_IGN &&
+           !(proc->sig_mask[0] & (1u << (sig - 1)));
+}
+
 /*
- * Kills the current user process after a fault, as the matching signal
- * would (exit code 128 + n), and returns the trap frame of the next
- * process to run.
+ * A fault of the current user process: signal sig goes to its handler
+ * (the frame is resumed and signal_deliver calls the handler), or the
+ * process ends as sig would and the next process's frame is returned.
  */
-static registers_t *kill_current_user(registers_t *r)
+static registers_t *user_fault(registers_t *r, int sig, int code, uint32_t addr)
 {
     process_t *proc = process_current();
 
-    kprintf("[fault] pid %u killed\n", proc->pid);
+    process_fault_signal(proc, sig, code, addr);
 
-    process_kill_by_signal(proc, fault_signal(r->int_no));
+    if (proc->state != PROCESS_EXITED)
+        return r;
+
+    kprintf("[fault] pid %u killed\n", proc->pid);
 
     registers_t *next = process_reschedule_from_trap(r);
     scheduler_clear_resched();
@@ -121,12 +148,13 @@ static registers_t *page_fault_handler(registers_t *r)
 
     if (from_user_mode(r) && proc && proc->type == PROCESS_USER)
     {
-        kprintf("\n[page fault] pid %u: %s %s at %p (%s%s), eip=%p\n",
-                proc->pid, mode, access, (void *)addr, cause,
-                (err & PF_RSVD) ? ", reserved bit" : "",
-                (void *)r->eip);
+        if (!catches(proc, SIGSEGV))
+            kprintf("\n[page fault] pid %u: %s %s at %p (%s%s), eip=%p\n",
+                    proc->pid, mode, access, (void *)addr, cause,
+                    (err & PF_RSVD) ? ", reserved bit" : "",
+                    (void *)r->eip);
 
-        return kill_current_user(r);
+        return user_fault(r, SIGSEGV, (err & PF_PRESENT) ? SEGV_ACCERR : SEGV_MAPERR, addr);
     }
 
     panic_regs(r, "Page Fault: %s %s at %p (%s%s)\npid=%u",
@@ -153,10 +181,14 @@ registers_t *isr_handler(registers_t *r)
     /* Any other CPU exception raised by a user process kills only that process. */
     if (from_user_mode(r) && proc && proc->type == PROCESS_USER)
     {
-        kprintf("\n[exception] pid %u: %s (err=%08x) at eip=%p\n",
-                proc->pid, name, r->err_code, (void *)r->eip);
+        int sig = fault_signal(r->int_no);
 
-        return kill_current_user(r);
+        if (!catches(proc, sig))
+            kprintf("\n[exception] pid %u: %s (err=%08x) at eip=%p\n",
+                    proc->pid, name, r->err_code, (void *)r->eip);
+
+        return user_fault(r, sig, fault_code(r->int_no),
+                          sig == SIGSEGV ? 0 : r->eip);
     }
 
     panic_regs(r, "%s", name);

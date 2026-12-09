@@ -635,9 +635,16 @@ char *realpath(const char *path, char *resolved)
 
 unsigned int sleep(unsigned int seconds)
 {
-    sys_sleep((int)(seconds * 1000));
+    unsigned int start = uptime_ms();
 
-    return 0;
+    if (sys_sleep((int)(seconds * 1000)) == 0)
+        return 0;
+
+    /* Cut short by a signal handler: the seconds left, rounded up. */
+    unsigned int slept = uptime_ms() - start;
+    unsigned int total = seconds * 1000;
+
+    return slept >= total ? 0 : (total - slept + 999) / 1000;
 }
 
 int msleep(unsigned int ms)

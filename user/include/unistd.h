@@ -110,10 +110,16 @@ int getkey(void);
 
 void _exit(int code) __attribute__((noreturn));
 
-/* Sleeps ms milliseconds (rounded up to the timer tick). */
+/* Sleeps ms milliseconds (rounded up to the timer tick); -1 with EINTR if a handler runs. */
 int sys_sleep(int ms);
 
-/* user/lib/stdlib.c */
+/* Waits for a signal that runs a handler (then -1, EINTR) or ends the process. */
+int pause(void);
+
+/* SIGALRM after seconds (0 cancels); returns the seconds that were left on the old alarm. */
+unsigned int alarm(unsigned int seconds);
+
+/* user/lib/stdlib.c. A handler cuts these short: sleep returns the seconds left, msleep -1 (EINTR). */
 unsigned int sleep(unsigned int seconds);
 int msleep(unsigned int ms);
 

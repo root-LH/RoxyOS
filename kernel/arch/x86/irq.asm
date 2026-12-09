@@ -1,6 +1,7 @@
 [BITS 32]
 
 extern irq_handler
+extern signal_deliver
 
 %macro IRQ 2
 global irq%1
@@ -47,6 +48,12 @@ irq_common_stub:
     call irq_handler
     add esp, 4
 
+    mov esp, eax
+
+    ; Pending signals of the process about to be resumed (kernel/signal.c).
+    push esp
+    call signal_deliver
+    add esp, 4
     mov esp, eax
 
     pop gs

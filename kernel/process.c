@@ -14,7 +14,12 @@
 
 extern void process_start_asm(registers_t *frame) __attribute__((noreturn));
 
-static uint8_t kernel_stacks[MAX_PROCESS][PROCESS_STACK_SIZE];
+/*
+ * Kernel stack of each slot: taken from the kernel heap the first time the
+ * slot is used and kept for its next processes (not in .bss: the image
+ * with its .bss must stay below the EBDA, kernel/linker.ld).
+ */
+static uint8_t *kernel_stacks[MAX_PROCESS];
 
 static process_t process_table[MAX_PROCESS];
 static process_t *current_process = 0;
@@ -103,6 +108,9 @@ static process_t *process_alloc(process_type_t type)
 
         if (proc->state != PROCESS_UNUSED)
             continue;
+
+        if (!kernel_stacks[i] && !(kernel_stacks[i] = kmalloc(PROCESS_STACK_SIZE)))
+            break;
 
         memset(proc, 0, sizeof(process_t));
 
@@ -219,6 +227,7 @@ int process_fork(registers_t *frame)
     memcpy(child->tls, parent->tls, sizeof(child->tls));
     memcpy(child->sig_actions, parent->sig_actions, sizeof(child->sig_actions));
     memcpy(child->sig_mask, parent->sig_mask, sizeof(child->sig_mask));
+    /* Pending signals and the interval timer are not inherited. */
     child->umask = parent->umask;
 
     /* The child resumes from the same int 0x80, with fork() returning 0. */
@@ -320,13 +329,6 @@ static void kill_with_code(process_t *proc)
     process_kill(proc, proc->kill_code);
 }
 
-void process_kill_by_signal(process_t *proc, int sig)
-{
-    proc->killed = 1;
-    proc->kill_code = 128 + sig;
-    kill_with_code(proc);
-}
-
 /* Ends proc with exit code `code` (128 + signal); see process_send_signal. */
 static void terminate(process_t *proc, int code)
 {
@@ -359,6 +361,68 @@ static void terminate(process_t *proc, int code)
     /* Otherwise it exits when its current syscall returns (syscall_handler). */
 }
 
+static uint32_t sig_bit(int sig)
+{
+    return 1u << (sig - 1);
+}
+
+static int is_caught(const struct k_sigaction *act)
+{
+    return act->handler != SIG_DFL && act->handler != SIG_IGN;
+}
+
+/* A sleep that a signal may cut short ends now: the syscall fails with -EINTR. */
+static void interrupt_sleep(process_t *proc)
+{
+    if (proc->state == PROCESS_WAITING && proc->wait_interruptible)
+    {
+        wait_queue_cancel(proc);
+        proc->state = PROCESS_READY;
+        scheduler_request_resched();
+    }
+}
+
+/* Leaves sig pending on proc until it is delivered (signal_deliver). */
+static void queue_signal(process_t *proc, int sig, const sig_source_t *src)
+{
+    proc->sig_pending |= sig_bit(sig);
+    proc->sig_info[sig] = *src;
+
+    if (!(proc->sig_mask[0] & sig_bit(sig)))
+        interrupt_sleep(proc);
+}
+
+static int is_stop_signal(int sig)
+{
+    return sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU;
+}
+
+static void signal_process(process_t *proc, int sig, const sig_source_t *src);
+
+/*
+ * Tells proc's parent that proc exited, was killed, stopped or continued
+ * (SIGCHLD, CLD_*), and wakes it if it waits.
+ */
+static void notify_parent(process_t *proc, int code, int status)
+{
+    process_t *parent = proc->parent;
+
+    if (!parent)
+        return;
+
+    const struct k_sigaction *act = &parent->sig_actions[SIGCHLD];
+
+    if (!((code == CLD_STOPPED || code == CLD_CONTINUED) && (act->flags & SA_NOCLDSTOP)))
+    {
+        sig_source_t src = { code, proc->pid, status, 0 };
+
+        if (parent->state != PROCESS_EXITED && parent->type == PROCESS_USER)
+            signal_process(parent, SIGCHLD, &src);
+    }
+
+    wait_queue_wake_all(&parent->child_wq);
+}
+
 /* Freezes proc where it is (in user mode) and tells its parent. */
 static void stop_now(process_t *proc, int sig)
 {
@@ -369,47 +433,18 @@ static void stop_now(process_t *proc, int sig)
 
     klog("[proc] pid %u stopped (signal %d)\n", proc->pid, sig);
 
-    if (proc->parent)
-        wait_queue_wake_all(&proc->parent->child_wq);
+    notify_parent(proc, CLD_STOPPED, sig);
 
     if (proc == current_process)
         scheduler_request_resched();
 }
 
-static int is_stop_signal(int sig)
+/*
+ * The default action of sig on a live user process: ignore, stop or end
+ * it. Interrupts are off.
+ */
+static void default_action(process_t *proc, int sig)
 {
-    return sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU;
-}
-
-/* The default action of sig on one live user process. Interrupts are off. */
-static void signal_process(process_t *proc, int sig)
-{
-    if (sig == 0)
-        return;
-
-    if (sig == SIGKILL)
-    {
-        terminate(proc, 128 + SIGKILL);
-        return;
-    }
-
-    if (sig == SIGCONT)
-    {
-        proc->sig_stop = 0;
-
-        if (proc->stopped)
-        {
-            proc->stopped = 0;
-            klog("[proc] pid %u continued\n", proc->pid);
-            scheduler_request_resched();
-        }
-        return;
-    }
-
-    /* Ignored with rt_sigaction (SIGKILL and SIGSTOP cannot be). Handlers do not run yet. */
-    if (proc->sig_actions[sig].handler == SIG_IGN)
-        return;
-
     if (is_stop_signal(sig))
     {
         if (proc->stopped || proc->killed)
@@ -423,27 +458,120 @@ static void signal_process(process_t *proc, int sig)
 
         /* Inside a syscall: it stops on the way out (process_syscall_exit). */
         proc->sig_stop = sig;
-
-        if (proc->state == PROCESS_WAITING && proc->wait_interruptible)
-        {
-            wait_queue_cancel(proc);
-            proc->state = PROCESS_READY;
-            scheduler_request_resched();
-        }
+        interrupt_sleep(proc);
         return;
     }
 
-    if (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH)
+    if (sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT)
         return;
 
     terminate(proc, 128 + sig);
 }
 
-int process_send_signal(int pid, int sig)
+/*
+ * Sends sig to one live user process. Interrupts are off. SIGKILL ends it
+ * and SIGCONT continues it whatever its handlers say; otherwise a caught
+ * or blocked signal waits to be delivered, an ignored one is dropped and
+ * the rest take their default action now.
+ */
+static void signal_process(process_t *proc, int sig, const sig_source_t *src)
+{
+    if (sig == 0)
+        return;
+
+    if (sig == SIGKILL)
+    {
+        terminate(proc, 128 + SIGKILL);
+        return;
+    }
+
+    struct k_sigaction *act = &proc->sig_actions[sig];
+
+    if (sig == SIGCONT)
+    {
+        proc->sig_stop = 0;
+
+        /* A stop signal waiting behind a mask is cancelled. */
+        proc->sig_pending &= ~(sig_bit(SIGSTOP) | sig_bit(SIGTSTP) | sig_bit(SIGTTIN) | sig_bit(SIGTTOU));
+
+        if (proc->stopped)
+        {
+            proc->stopped = 0;
+            klog("[proc] pid %u continued\n", proc->pid);
+            notify_parent(proc, CLD_CONTINUED, SIGCONT);
+            scheduler_request_resched();
+        }
+
+        if (is_caught(act))
+            queue_signal(proc, sig, src);
+
+        return;
+    }
+
+    if (act->handler == SIG_IGN)
+        return;
+
+    /* A stop signal cancels a pending SIGCONT. */
+    if (is_stop_signal(sig))
+        proc->sig_pending &= ~sig_bit(SIGCONT);
+
+    if (is_caught(act) || (proc->sig_mask[0] & sig_bit(sig)))
+    {
+        queue_signal(proc, sig, src);
+        return;
+    }
+
+    default_action(proc, sig);
+}
+
+void process_fault_signal(process_t *proc, int sig, int code, uint32_t addr)
+{
+    uint32_t flags = irq_save();
+    const struct k_sigaction *act = &proc->sig_actions[sig];
+
+    if (is_caught(act) && !(proc->sig_mask[0] & sig_bit(sig)))
+    {
+        sig_source_t src = { code, 0, 0, addr };
+
+        queue_signal(proc, sig, &src);
+    }
+    else
+    {
+        /* Ignored, blocked or not caught: a fault cannot be skipped, the process ends. */
+        proc->killed = 1;
+        proc->kill_code = 128 + sig;
+        kill_with_code(proc);
+    }
+
+    irq_restore(flags);
+}
+
+int process_next_signal(process_t *proc)
+{
+    uint32_t ready = proc->sig_pending & ~proc->sig_mask[0];
+
+    return ready ? __builtin_ctz(ready) + 1 : 0;
+}
+
+sig_source_t process_take_signal(process_t *proc, int sig)
+{
+    proc->sig_pending &= ~sig_bit(sig);
+
+    return proc->sig_info[sig];
+}
+
+void process_default_signal(process_t *proc, int sig)
+{
+    default_action(proc, sig);
+}
+
+int process_send_signal_code(int pid, int sig, int code)
 {
     if (sig < 0 || sig >= NSIG)
         return -EINVAL;
 
+    process_t *self = current_process;
+    sig_source_t src = { code, code != SI_KERNEL && self && self->type == PROCESS_USER ? self->pid : 0, 0, 0 };
     uint32_t flags = irq_save();
 
     if (pid > 0)
@@ -456,7 +584,7 @@ int process_send_signal(int pid, int sig)
         else if (proc->type != PROCESS_USER)
             err = -EPERM;
         else
-            signal_process(proc, sig);
+            signal_process(proc, sig, &src);
 
         irq_restore(flags);
         return err;
@@ -465,7 +593,7 @@ int process_send_signal(int pid, int sig)
     uint32_t pgid = (uint32_t)-pid;
 
     if (pid == 0)
-        pgid = current_process ? current_process->pgid : 0;
+        pgid = self ? self->pgid : 0;
 
     /* Collect first: ending a process changes the table. */
     uint32_t members[MAX_PROCESS];
@@ -485,12 +613,17 @@ int process_send_signal(int pid, int sig)
         process_t *proc = process_find(members[i]);
 
         if (proc && proc->state != PROCESS_EXITED)
-            signal_process(proc, sig);
+            signal_process(proc, sig, &src);
     }
 
     irq_restore(flags);
 
     return count ? 0 : -ESRCH;
+}
+
+int process_send_signal(int pid, int sig)
+{
+    return process_send_signal_code(pid, sig, SI_USER);
 }
 
 int process_signal_kill(uint32_t pid)
@@ -500,7 +633,28 @@ int process_signal_kill(uint32_t pid)
 
 int process_interrupted(process_t *proc)
 {
-    return proc->killed || proc->sig_stop;
+    return proc->killed || proc->sig_stop || process_next_signal(proc) != 0;
+}
+
+void process_check_itimers(uint32_t now)
+{
+    for (int i = 0; i < MAX_PROCESS; i++)
+    {
+        process_t *proc = &process_table[i];
+
+        if (proc->state == PROCESS_UNUSED || proc->state == PROCESS_EXITED ||
+            !proc->itimer_deadline || (int32_t)(now - proc->itimer_deadline) < 0)
+            continue;
+
+        proc->itimer_deadline = proc->itimer_interval ? now + proc->itimer_interval : 0;
+
+        if (proc->itimer_deadline == 0 && proc->itimer_interval)
+            proc->itimer_deadline = 1;
+
+        sig_source_t src = { SI_KERNEL, 0, 0, 0 };
+
+        signal_process(proc, SIGALRM, &src);
+    }
 }
 
 void process_syscall_exit(process_t *proc, registers_t *r, uint32_t nr)
@@ -524,7 +678,7 @@ void process_syscall_exit(process_t *proc, registers_t *r, uint32_t nr)
          * process continues: back to the int 0x80 (2 bytes) with the call
          * number in eax. The argument registers are unchanged.
          */
-        if ((int32_t)r->eax == -EINTR)
+        if ((int32_t)r->eax == -EINTR && nr != SYS_SIGRETURN && nr != SYS_RT_SIGRETURN)
         {
             r->eip -= 2;
             r->eax = nr;
@@ -568,7 +722,7 @@ int process_signal_foreground(int sig)
         }
 
         if (count)
-            process_send_signal(-(int)foreground_pgid, sig);
+            process_send_signal_code(-(int)foreground_pgid, sig, SI_KERNEL);
     }
 
     irq_restore(flags);
@@ -786,6 +940,8 @@ void process_clear_tls(process_t *proc, registers_t *frame)
 
 void process_reset_signals(process_t *proc)
 {
+    proc->sig_restore_mask = 0;
+
     for (int sig = 1; sig < NSIG; sig++)
     {
         struct k_sigaction *act = &proc->sig_actions[sig];
@@ -845,8 +1001,24 @@ void process_kill(process_t *proc, int code)
             terminate(child, 128 + SIGHUP);
     }
 
-    if (proc->parent)
-        wait_queue_wake_all(&proc->parent->child_wq);
+    /*
+     * A parent that ignores SIGCHLD (or set SA_NOCLDWAIT) does not collect
+     * exit codes: the child is reaped by itself, as in POSIX.
+     */
+    process_t *parent = proc->parent;
+
+    if (parent && parent->type == PROCESS_USER &&
+        (parent->sig_actions[SIGCHLD].handler == SIG_IGN ||
+         (parent->sig_actions[SIGCHLD].flags & SA_NOCLDWAIT)))
+    {
+        proc->parent = 0;
+        wait_queue_wake_all(&parent->child_wq);
+    }
+    else
+    {
+        notify_parent(proc, proc->term_sig ? CLD_KILLED : CLD_EXITED,
+                      proc->term_sig ? proc->term_sig : (code & 0xFF));
+    }
 
     if (proc == current_process)
         scheduler_request_resched();

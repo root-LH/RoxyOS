@@ -299,6 +299,13 @@ struct linux_timeval
     long tv_usec;
 };
 
+/* setitimer(): the time left and the period (0 = once), 1 ms steps. */
+struct linux_itimerval
+{
+    struct linux_timeval it_interval;
+    struct linux_timeval it_value;
+};
+
 /* wait4(): resource usage of the child. Not measured: all zeros. */
 struct linux_rusage
 {
@@ -432,11 +439,12 @@ struct user_desc
 #define AT_EXECFN   31      /* the path given to execve */
 
 /*
- * Signals (Linux i386 numbers). Handlers do not run yet: each signal has
- * its default action unless rt_sigaction set it to SIG_IGN (below).
- * SIGCHLD, SIGURG and SIGWINCH are ignored, SIGSTOP, SIGTSTP, SIGTTIN and
- * SIGTTOU stop the process until SIGCONT, and the rest end it: the wait
- * status says which signal (WTERM_STATUS), the exit code is 128 + it.
+ * Signals (Linux i386 numbers). Each has a default action unless a handler
+ * or SIG_IGN is set with rt_sigaction (below): SIGCHLD, SIGURG and SIGWINCH
+ * are ignored, SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU stop the process until
+ * SIGCONT, and the rest end it: the wait status says which signal
+ * (WTERM_STATUS), the exit code is 128 + it. SIGKILL and SIGSTOP cannot be
+ * caught, ignored or blocked. Only one of each signal can be pending.
  */
 #define SIGHUP    1
 #define SIGINT    2     /* Ctrl+C */
@@ -472,13 +480,23 @@ struct user_desc
 #define NSIG      32    /* signals are 1 .. NSIG - 1 */
 
 /*
- * rt_sigaction / rt_sigprocmask (174/175), the kernel side of Linux's
- * sigaction(). Handlers are kept but not run yet (ROADMAP L3): a signal
- * whose handler is SIG_IGN is ignored (except SIGKILL, SIGSTOP; SIGCONT
- * still continues), any other still has its default action. The mask is
- * kept and returned, but blocks nothing yet. sigsetsize must be 8 (64
- * signal bits, of which RoxyOS has the first 31). fork copies both, exec
- * resets handlers to SIG_DFL except ignored ones and keeps the mask.
+ * rt_sigaction / rt_sigprocmask (174/175), the kernel side of sigaction()
+ * and sigprocmask(). sigsetsize must be 8: 64 signal bits (bit n - 1 for
+ * signal n), of which RoxyOS has the first 31; real-time signals 32~64
+ * are accepted by rt_sigaction but never sent.
+ *
+ * A caught signal is delivered on the way back to user mode: the kernel
+ * pushes a Linux i386 signal frame on the user stack (struct sigcontext,
+ * with SA_SIGINFO also siginfo_t and a ucontext) and calls the handler,
+ * whose return address is sa_restorer (SA_RESTORER; libc's, calling
+ * sigreturn / rt_sigreturn), or else a small trampoline in the frame. The
+ * handler runs with sa_mask and the signal itself blocked (not with
+ * SA_NODEFER) and a clean FPU; sigreturn puts back the registers, FPU and
+ * mask. A system call cut short by a caught signal fails with EINTR, or
+ * starts again with SA_RESTART (not sleeps, pause, poll, sigsuspend).
+ *
+ * fork copies handlers, mask and SIG_IGN; exec keeps the mask and SIG_IGN
+ * and resets handlers to SIG_DFL. Pending signals survive exec, not fork.
  */
 #define SIG_DFL ((void (*)(int))0)
 #define SIG_IGN ((void (*)(int))1)
@@ -487,7 +505,14 @@ struct user_desc
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
 
-#define SA_RESTORER 0x04000000
+#define SA_NOCLDSTOP 0x00000001     /* SIGCHLD: not when a child stops */
+#define SA_NOCLDWAIT 0x00000002     /* SIGCHLD: children are reaped by themselves */
+#define SA_SIGINFO   0x00000004     /* handler(sig, siginfo_t *, ucontext *) */
+#define SA_ONSTACK   0x08000000     /* accepted; there is no sigaltstack */
+#define SA_RESTART   0x10000000     /* restart interrupted system calls */
+#define SA_NODEFER   0x40000000     /* do not block the signal in its handler */
+#define SA_RESETHAND 0x80000000     /* back to SIG_DFL once delivered */
+#define SA_RESTORER  0x04000000     /* restorer is the return address of the handler */
 
 struct k_sigaction
 {
@@ -496,6 +521,72 @@ struct k_sigaction
     void (*restorer)(void);
     unsigned int mask[2];
 };
+
+/* si_code values */
+#define SI_USER     0       /* kill() */
+#define SI_KERNEL   0x80    /* the kernel (Ctrl+C, alarm, a broken pipe) */
+#define SI_TKILL    (-6)    /* tkill() / tgkill() (raise) */
+#define CLD_EXITED  1       /* SIGCHLD: si_status = exit code */
+#define CLD_KILLED  2       /*          si_status = the signal */
+#define CLD_STOPPED 5
+#define CLD_CONTINUED 6
+#define SEGV_MAPERR 1       /* SIGSEGV: nothing mapped at si_addr */
+#define SEGV_ACCERR 2       /*          not allowed there */
+#define ILL_ILLOPN  2       /* SIGILL: illegal operand */
+#define FPE_INTDIV  1       /* SIGFPE: integer division by zero */
+#define FPE_FLTINV  7
+#define BUS_ADRALN  1
+#define TRAP_BRKPT  1
+
+/* What a SA_SIGINFO handler is told (Linux layout, 128 bytes). */
+typedef struct
+{
+    int si_signo;
+    int si_errno;
+    int si_code;
+    union
+    {
+        int _pad[29];
+        struct { int pid; unsigned int uid; } _kill;
+        struct { int pid; unsigned int uid; int status; long utime, stime; } _chld;
+        struct { void *addr; } _fault;
+    } _sifields;
+} siginfo_t;
+
+#define si_pid    _sifields._kill.pid       /* sender (kill), the child (SIGCHLD) */
+#define si_uid    _sifields._kill.uid
+#define si_status _sifields._chld.status
+#define si_addr   _sifields._fault.addr     /* SIGSEGV, SIGBUS, SIGILL, SIGFPE */
+
+/*
+ * The registers when the signal came, in the signal frame (Linux i386
+ * struct sigcontext). sigreturn takes them back from here: a handler may
+ * change them (eip, eax, ...); segment registers must stay user ones.
+ */
+struct sigcontext
+{
+    unsigned int gs, fs, es, ds;
+    unsigned int edi, esi, ebp, esp, ebx, edx, ecx, eax;
+    unsigned int trapno, err, eip, cs, eflags, esp_at_signal, ss;
+    unsigned int fpstate;   /* user address of the saved FPU state (fxsave / fnsave image), 0 = none */
+    unsigned int oldmask;   /* signals 1~32 blocked before the handler */
+    unsigned int cr2;       /* faulting address (page fault) */
+};
+
+/* The third argument of a SA_SIGINFO handler (Linux i386 struct ucontext). */
+struct ucontext_k
+{
+    unsigned long uc_flags;
+    struct ucontext_k *uc_link;
+    struct { void *ss_sp; int ss_flags; unsigned int ss_size; } uc_stack;
+    struct sigcontext uc_mcontext;
+    unsigned int uc_sigmask[2];     /* the mask before the handler (restored by rt_sigreturn) */
+};
+
+/* setitimer / getitimer (104/105): ITIMER_REAL only, sends SIGALRM. alarm() (27) sets it too. */
+#define ITIMER_REAL    0
+#define ITIMER_VIRTUAL 1
+#define ITIMER_PROF    2
 
 #define KSIGSET_SIZE 8
 

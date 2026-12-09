@@ -15,6 +15,15 @@
 
 struct file;
 
+/* Where a pending signal came from (siginfo_t when it is delivered). */
+typedef struct
+{
+    int code;           /* SI_USER, SI_KERNEL, CLD_*, SEGV_* ... */
+    uint32_t pid;       /* sender, or the child for SIGCHLD */
+    int status;         /* SIGCHLD: exit code or signal */
+    uint32_t addr;      /* faults: the address */
+} sig_source_t;
+
 typedef enum
 {
     PROCESS_UNUSED = 0,
@@ -85,11 +94,24 @@ typedef struct process
     int term_sig;
 
     /*
-     * rt_sigaction / rt_sigprocmask (abi.h): handlers are kept for ROADMAP
-     * L3; only SIG_IGN has an effect so far. sig_mask is kept, blocks nothing.
+     * Signals (kernel/signal.c, abi.h). Bit n - 1 of a mask is signal n.
+     * A signal that is caught or blocked waits in sig_pending (one of each)
+     * with what sig_info says about it, and is delivered on the way back
+     * to user mode (signal_deliver). sig_mask[1] holds the real-time
+     * signals 33~64, which never come.
      */
     struct k_sigaction sig_actions[NSIG];
     uint32_t sig_mask[2];
+    uint32_t sig_pending;
+    sig_source_t sig_info[NSIG];
+
+    /* rt_sigsuspend: the mask to put back once a handler has run. */
+    uint32_t sig_saved_mask[2];
+    int sig_restore_mask;
+
+    /* ITIMER_REAL (setitimer, alarm): SIGALRM at tick itimer_deadline (0 = off), then every itimer_interval ticks. */
+    uint32_t itimer_deadline;
+    uint32_t itimer_interval;
 
     /* umask(): kept and returned; files have no permissions to apply it to. */
     uint32_t umask;
@@ -174,11 +196,37 @@ int process_waitpid(int pid, int *status, int options);
  */
 int process_wait(process_t *child);
 
-/* Ends proc as signal sig would (a fault in user mode): exit code 128 + sig. */
-void process_kill_by_signal(process_t *proc, int sig);
+/*
+ * A CPU exception in user mode raised signal sig (SIGSEGV, ...) for the
+ * current process at addr: delivered to its handler on the way back to
+ * user mode if it has one and does not block it, otherwise the process
+ * ends as sig would (exit code 128 + sig).
+ */
+void process_fault_signal(process_t *proc, int sig, int code, uint32_t addr);
 
 /* exec: handlers go back to SIG_DFL, except ignored signals (the mask stays). */
 void process_reset_signals(process_t *proc);
+
+/* The lowest pending signal proc does not block (what it gets next), 0 if none. */
+int process_next_signal(process_t *proc);
+
+/*
+ * Takes signal sig off proc's pending set and returns where it came from.
+ * Interrupts off.
+ */
+sig_source_t process_take_signal(process_t *proc, int sig);
+
+/*
+ * The default action of sig for proc, now: nothing, stop or end. proc is
+ * the current process, on its way back to user mode. Interrupts off.
+ */
+void process_default_signal(process_t *proc, int sig);
+
+/* Sends sig with si_code code (SI_USER, SI_TKILL, SI_KERNEL); like process_send_signal. */
+int process_send_signal_code(int pid, int sig, int code);
+
+/* Timer IRQ: sends SIGALRM to processes whose ITIMER_REAL ran out. */
+void process_check_itimers(uint32_t now);
 
 /*
  * kill(pid, sig): sends sig to user process pid, to every user process of

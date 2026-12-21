@@ -114,8 +114,11 @@ static uint32_t chunk_size(uint32_t left)
     return left < IO_CHUNK ? left : IO_CHUNK;
 }
 
-/* write(fd, ubuf, len) and each buffer of writev. */
-static int32_t do_write(int fd, uint32_t ubuf, uint32_t len)
+/*
+ * write(fd, ubuf, len) and each buffer of writev. With pos, writes there
+ * (pwrite) and advances *pos instead of the file offset.
+ */
+static int32_t do_write(int fd, uint32_t ubuf, uint32_t len, uint32_t *pos)
 {
     file_t *file = fd_get(process_current(), fd);
     uint32_t done = 0;
@@ -142,7 +145,10 @@ static int32_t do_write(int fd, uint32_t ubuf, uint32_t len)
         int32_t n = from_caller(buf, ubuf + done, chunk);
 
         if (n == 0)
-            n = file_write(file, buf, chunk);
+            n = pos ? file_write_at(file, buf, chunk, *pos) : file_write(file, buf, chunk);
+
+        if (n > 0 && pos)
+            *pos += (uint32_t)n;
 
         if (n < 0)
         {
@@ -162,8 +168,8 @@ static int32_t do_write(int fd, uint32_t ubuf, uint32_t len)
     return done > 0 ? (int32_t)done : error;
 }
 
-/* read(fd, ubuf, len) and each buffer of readv. */
-static int32_t do_read(int fd, uint32_t ubuf, uint32_t len)
+/* read(fd, ubuf, len) and each buffer of readv; pos as for do_write (pread). */
+static int32_t do_read(int fd, uint32_t ubuf, uint32_t len, uint32_t *pos)
 {
     process_t *proc = process_current();
     file_t *file = fd_get(proc, fd);
@@ -196,7 +202,10 @@ static int32_t do_read(int fd, uint32_t ubuf, uint32_t len)
             break;
         }
 
-        int32_t n = file_read(file, buf, chunk);
+        int32_t n = pos ? file_read_at(file, buf, chunk, *pos) : file_read(file, buf, chunk);
+
+        if (n > 0 && pos)
+            *pos += (uint32_t)n;
 
         if (n > 0 && to_caller(dst, buf, (uint32_t)n) != 0)
             n = -EFAULT;
@@ -220,12 +229,12 @@ static int32_t do_read(int fd, uint32_t ubuf, uint32_t len)
 
 static int32_t sys_write(registers_t *r)
 {
-    return do_write((int)r->ebx, r->ecx, r->edx);
+    return do_write((int)r->ebx, r->ecx, r->edx, 0);
 }
 
 static int32_t sys_read(registers_t *r)
 {
-    return do_read((int)r->ebx, r->ecx, r->edx);
+    return do_read((int)r->ebx, r->ecx, r->edx, 0);
 }
 
 /*
@@ -246,15 +255,14 @@ static int32_t do_pio(registers_t *r, int write)
     if (r->edi != 0 || (int32_t)r->esi < 0)
         return (int32_t)r->edi < 0 ? -EINVAL : -EFBIG;
 
-    /* The offset is borrowed for the transfer (a syscall is not preempted mid-way). */
-    uint32_t saved = file->offset;
-    int32_t n;
+    /*
+     * The position is our own, never file->offset: the transfer may sleep
+     * on the disk while another thread or process sharing file reads.
+     */
+    uint32_t pos = r->esi;
 
-    file->offset = r->esi;
-    n = write ? do_write((int)r->ebx, r->ecx, r->edx) : do_read((int)r->ebx, r->ecx, r->edx);
-    file->offset = saved;
-
-    return n;
+    return write ? do_write((int)r->ebx, r->ecx, r->edx, &pos)
+                 : do_read((int)r->ebx, r->ecx, r->edx, &pos);
 }
 
 static int32_t sys_pread64(registers_t *r)
@@ -293,8 +301,8 @@ static int32_t vector_io(registers_t *r, int writing)
         if (iov.iov_len > 0x7FFFFFFFu - (uint32_t)total)
             return total ? total : -EINVAL;
 
-        int32_t n = writing ? do_write((int)r->ebx, (uint32_t)iov.iov_base, iov.iov_len)
-                            : do_read((int)r->ebx, (uint32_t)iov.iov_base, iov.iov_len);
+        int32_t n = writing ? do_write((int)r->ebx, (uint32_t)iov.iov_base, iov.iov_len, 0)
+                            : do_read((int)r->ebx, (uint32_t)iov.iov_base, iov.iov_len, 0);
 
         if (n < 0)
             return total ? total : n;

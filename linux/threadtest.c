@@ -526,6 +526,85 @@ static void endings(void)
     check("... SIGCONT: it finishes", WIFEXITED(st) && WEXITSTATUS(st) == 5);
 }
 
+/*
+ * pread in one thread while another reads the same descriptor in order:
+ * pread must not borrow the shared offset, even while it sleeps on the
+ * disk. The file is bigger than the block cache, so both go to the disk.
+ */
+#define PR_FILE  "/prtest.dat"
+#define PR_SIZE  (256 * 1024)
+
+static int pr_fd;
+static volatile int pr_done;
+
+static void *preader(void *arg)
+{
+    (void)arg;
+    unsigned seed = 12345;
+    long bad = 0;
+
+    for (int i = 0; i < 300; i++)
+    {
+        seed = seed * 1103515245u + 12345u;
+        unsigned off = (seed >> 4) % (PR_SIZE / 4 - 16) * 4;
+        unsigned words[16];
+
+        if (pread(pr_fd, words, sizeof(words), off) != (ssize_t)sizeof(words))
+            bad++;
+        else
+            for (int w = 0; w < 16; w++)
+                bad += words[w] != off + w * 4u;
+    }
+
+    pr_done = 1;
+    return (void *)bad;
+}
+
+static void pread_race(void)
+{
+    pr_fd = open(PR_FILE, O_RDWR | O_CREAT | O_TRUNC, 0644);
+
+    static unsigned words[PR_SIZE / 4];
+
+    for (unsigned i = 0; i < PR_SIZE / 4; i++)
+        words[i] = i * 4;
+
+    int made = pr_fd >= 0 && write(pr_fd, words, PR_SIZE) == PR_SIZE;
+
+    check("pread race: test file written", made);
+    if (!made)
+        return;
+
+    pthread_t t;
+    void *pbad;
+    long bad = 0, rounds = 0;
+
+    pr_done = 0;
+    pthread_create(&t, NULL, preader, NULL);
+
+    while (!pr_done)
+    {
+        unsigned pos = 0, chunk[128];
+        ssize_t n;
+
+        lseek(pr_fd, 0, SEEK_SET);
+        while (!pr_done && (n = read(pr_fd, chunk, sizeof(chunk))) > 0)
+        {
+            bad += chunk[0] != pos;
+            pos += (unsigned)n;
+            bad += lseek(pr_fd, 0, SEEK_CUR) != (off_t)pos;
+        }
+        rounds++;
+    }
+
+    pthread_join(t, &pbad);
+    check("pread from a thread reads its own offset", (long)pbad == 0);
+    check("... read() in another thread keeps the shared offset", bad == 0 && rounds > 0);
+
+    close(pr_fd);
+    unlink(PR_FILE);
+}
+
 int main(void)
 {
     basics();
@@ -534,6 +613,7 @@ int main(void)
     sharing();
     signals();
     endings();
+    pread_race();
     printf("%d failure(s)\n", failures);
     return failures != 0;
 }

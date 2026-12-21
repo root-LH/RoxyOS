@@ -197,6 +197,20 @@ int file_read(file_t *file, void *buf, uint32_t len)
     return n;
 }
 
+int file_read_at(file_t *file, void *buf, uint32_t len, uint32_t pos)
+{
+    if (!readable(file))
+        return -EBADF;
+
+    if (file->type != FILE_INODE || file->inode->type != INODE_FILE)
+        return -ESPIPE;
+
+    if (len == 0)
+        return 0;
+
+    return file->inode->fs->ops->read(file->inode, pos, buf, len);
+}
+
 int file_write(file_t *file, const void *buf, uint32_t len)
 {
     if (!writable(file))
@@ -222,6 +236,26 @@ int file_write(file_t *file, const void *buf, uint32_t len)
         file->offset += n;
 
     return n;
+}
+
+int file_write_at(file_t *file, const void *buf, uint32_t len, uint32_t pos)
+{
+    if (!writable(file))
+        return -EBADF;
+
+    if (file->type != FILE_INODE || file->inode->type != INODE_FILE)
+        return -ESPIPE;
+
+    if (len == 0)
+        return 0;
+
+    inode_t *inode = file->inode;
+
+    /* Like Linux: O_APPEND appends whatever offset pwrite was given. */
+    if (file->flags & O_APPEND)
+        pos = inode->size;
+
+    return inode->fs->ops->write(inode, pos, buf, len);
 }
 
 int file_poll(file_t *file)

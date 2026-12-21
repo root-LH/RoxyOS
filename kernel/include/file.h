@@ -65,6 +65,14 @@ int file_read(file_t *file, void *buf, uint32_t len);
 int file_write(file_t *file, const void *buf, uint32_t len);
 
 /*
+ * Same for a regular file at byte pos, leaving file->offset alone (pread,
+ * pwrite). Safe while another user of file moves its offset. -ESPIPE for
+ * anything but a regular file.
+ */
+int file_read_at(file_t *file, void *buf, uint32_t len, uint32_t pos);
+int file_write_at(file_t *file, const void *buf, uint32_t len, uint32_t pos);
+
+/*
  * What poll() would report for file now: POLLIN / POLLOUT / POLLERR /
  * POLLHUP (uapi/abi.h). Regular files and devices are always ready; the
  * console is readable when a key is waiting (a read then takes a line).

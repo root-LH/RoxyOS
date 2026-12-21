@@ -516,6 +516,25 @@ static int32_t sys_set_thread_area(registers_t *r)
     return err;
 }
 
+/* get_thread_area(&user_desc): fills in the entry named by entry_number. */
+static int32_t sys_get_thread_area(registers_t *r)
+{
+    process_t *proc = process_current();
+    struct user_desc desc;
+    int err;
+
+    if (!is_user(proc))
+        return -EPERM;
+
+    if (from_caller(&desc.entry_number, r->ebx, sizeof(desc.entry_number)) != 0)
+        return -EFAULT;
+
+    if ((err = process_get_thread_area(proc, &desc)) != 0)
+        return err;
+
+    return to_caller(r->ebx, &desc, sizeof(desc));
+}
+
 /* set_tid_address(&tid) -> the caller's thread id; tid is cleared (and woken) at its exit. */
 static int32_t sys_set_tid_address(registers_t *r)
 {
@@ -2459,10 +2478,9 @@ static int32_t sys_fchownat(registers_t *r) /* fchownat(dirfd, path, uid, gid, f
     return at_stat((int)r->ebx, r->ecx, (int)r->edi, &st);
 }
 
-/* readlink(path, buf, size): nothing is a symbolic link, so an existing path is -EINVAL. */
 /*
- * readlink: the only links are procfs's (/proc/self/exe); anything else
- * that exists is -EINVAL, as for a file that is not a link.
+ * readlink: the only links are procfs's (/proc/<pid>/exe, cwd, fd/N);
+ * anything else that exists is -EINVAL, as for a file that is not a link.
  */
 static int32_t do_readlink(const char *path, uint32_t ubuf, uint32_t size)
 {
@@ -2541,8 +2559,8 @@ static int32_t do_wait(int pid, uint32_t ustatus, uint32_t options, uint32_t uru
 {
     int status;
 
-    /* WCONTINUED and the thread flags (__WALL, __WCLONE) are accepted; a continue is never reported. */
-    int got = process_waitpid(pid, &status, (int)(options & (WNOHANG | WUNTRACED)));
+    /* The thread flags (__WALL, __WCLONE) are accepted and change nothing. */
+    int got = process_waitpid(pid, &status, (int)(options & (WNOHANG | WUNTRACED | WCONTINUED)));
 
     if (got > 0 && ustatus && to_caller(ustatus, &status, sizeof(status)) != 0)
         return -EFAULT;
@@ -2963,11 +2981,6 @@ static int32_t sys_clock_nanosleep_time64(registers_t *r)
 
 /* ---- Signals (abi.h, kernel/signal.c) ---- */
 
-static uint32_t sig_bit(int sig)
-{
-    return 1u << (sig - 1);
-}
-
 /* Whether sig's default action is to do nothing. */
 static int ignored_by_default(int sig)
 {
@@ -2990,24 +3003,20 @@ static int32_t sys_rt_sigaction(registers_t *r)
     if (r->ecx && from_caller(&act, r->ecx, sizeof(act)) != 0)
         return -EFAULT;
 
-    /* Real-time signals (32~64) are never sent: accepted, nothing is kept. */
-    if (sig >= NSIG)
-        memset(&old, 0, sizeof(old));
-    else
-        old = G(proc)->sig_actions[sig];
+    old = G(proc)->sig_actions[sig];
 
     if (r->edx && to_caller(r->edx, &old, sizeof(old)) != 0)
         return -EFAULT;
 
-    if (r->ecx && sig < NSIG)
+    if (r->ecx)
     {
         uint32_t flags = irq_save();
 
         G(proc)->sig_actions[sig] = act;
 
-        /* Now ignored: a pending one is dropped (POSIX). */
+        /* Now ignored: a pending one is dropped, in every thread (POSIX). */
         if (act.handler == SIG_IGN || (act.handler == SIG_DFL && ignored_by_default(sig)))
-            proc->sig_pending &= ~sig_bit(sig);
+            process_discard_signal(proc, sig);
 
         irq_restore(flags);
     }
@@ -3019,12 +3028,12 @@ static int32_t sys_rt_sigaction(registers_t *r)
 static int32_t sys_rt_sigpending(registers_t *r)
 {
     process_t *proc = process_current();
-    uint32_t set[2] = { proc->sig_pending & proc->sig_mask[0], 0 };
+    ksigset_t set = proc->sig_pending & proc->sig_mask;
 
     if (r->ecx != KSIGSET_SIZE)
         return -EINVAL;
 
-    return to_caller(r->ebx, set, sizeof(set));
+    return to_caller(r->ebx, &set, sizeof(set));
 }
 
 /*
@@ -3035,12 +3044,12 @@ static int32_t sys_rt_sigpending(registers_t *r)
 static int32_t sys_rt_sigsuspend(registers_t *r)
 {
     process_t *proc = process_current();
-    uint32_t set[2];
+    ksigset_t set;
 
     if (r->ecx != KSIGSET_SIZE)
         return -EINVAL;
 
-    if (from_caller(set, r->ebx, sizeof(set)) != 0)
+    if (from_caller(&set, r->ebx, sizeof(set)) != 0)
         return -EFAULT;
 
     uint32_t flags = irq_save();
@@ -3048,13 +3057,11 @@ static int32_t sys_rt_sigsuspend(registers_t *r)
     /* Restarted after a stop: the mask to go back to is already saved. */
     if (!proc->sig_restore_mask)
     {
-        proc->sig_saved_mask[0] = proc->sig_mask[0];
-        proc->sig_saved_mask[1] = proc->sig_mask[1];
+        proc->sig_saved_mask = proc->sig_mask;
         proc->sig_restore_mask = 1;
     }
 
-    proc->sig_mask[0] = set[0] & ~(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
-    proc->sig_mask[1] = set[1];
+    proc->sig_mask = set & ~(SIGBIT(SIGKILL) | SIGBIT(SIGSTOP));
 
     wait_queue_t wq = WAIT_QUEUE_INIT;
 
@@ -3074,6 +3081,67 @@ static int32_t sys_sigreturn(registers_t *r)
 static int32_t sys_rt_sigreturn(registers_t *r)
 {
     return signal_sigreturn(r, 1);
+}
+
+/* sigaltstack(&ss, &old): per thread; see abi.h. */
+static int32_t sys_sigaltstack(registers_t *r)
+{
+    process_t *proc = process_current();
+    stack_t ss, old;
+    int err;
+
+    if (!is_user(proc))
+        return -EPERM;
+
+    signal_get_altstack(proc, r->useresp, &old);
+
+    if (r->ebx)
+    {
+        if (from_caller(&ss, r->ebx, sizeof(ss)) != 0)
+            return -EFAULT;
+
+        if ((err = signal_set_altstack(proc, r->useresp, &ss)) != 0)
+            return err;
+    }
+
+    return r->ecx ? to_caller(r->ecx, &old, sizeof(old)) : 0;
+}
+
+/*
+ * rt_sigqueueinfo(tgid, sig, &info) / rt_tgsigqueueinfo(tgid, tid, sig,
+ * &info): sig with the caller's siginfo. To another process the code must
+ * be negative (SI_QUEUE ...): a program cannot pose as the kernel or kill().
+ */
+static int32_t do_sigqueueinfo(int tgid, int tid, int sig, uint32_t uinfo)
+{
+    process_t *proc = process_current();
+    siginfo_t info;
+
+    if (from_caller(&info, uinfo, sizeof(info)) != 0)
+        return -EFAULT;
+
+    if ((info.si_code >= 0 || info.si_code == SI_TKILL) && (uint32_t)tgid != G(proc)->pid)
+        return -EPERM;
+
+    if (tgid <= 0 || tid < 0)
+        return -EINVAL;
+
+    sig_source_t src = { info.si_code, (uint32_t)info.si_pid, 0, 0, (uint32_t)info.si_value.sival_int };
+
+    return process_queue_signal(tgid, tid, sig, &src);
+}
+
+static int32_t sys_rt_sigqueueinfo(registers_t *r)
+{
+    return do_sigqueueinfo((int)r->ebx, 0, (int)r->ecx, r->edx);
+}
+
+static int32_t sys_rt_tgsigqueueinfo(registers_t *r)
+{
+    if ((int)r->ecx <= 0)
+        return -EINVAL;
+
+    return do_sigqueueinfo((int)r->ebx, (int)r->ecx, (int)r->edx, r->esi);
 }
 
 /* ---- ITIMER_REAL: setitimer, getitimer, alarm ---- */
@@ -3187,26 +3255,24 @@ static int32_t sys_alarm(registers_t *r)
 static int32_t sys_rt_sigprocmask(registers_t *r)
 {
     process_t *proc = process_current();
-    uint32_t set[2], old[2] = { proc->sig_mask[0], proc->sig_mask[1] };
+    ksigset_t set, old = proc->sig_mask;
 
     if (r->esi != KSIGSET_SIZE)
         return -EINVAL;
 
     if (r->ecx)
     {
-        if (from_caller(set, r->ecx, sizeof(set)) != 0)
+        if (from_caller(&set, r->ecx, sizeof(set)) != 0)
             return -EFAULT;
 
         switch (r->ebx)
         {
             case SIG_BLOCK:
-                set[0] |= old[0];
-                set[1] |= old[1];
+                set |= old;
                 break;
 
             case SIG_UNBLOCK:
-                set[0] = old[0] & ~set[0];
-                set[1] = old[1] & ~set[1];
+                set = old & ~set;
                 break;
 
             case SIG_SETMASK:
@@ -3217,16 +3283,12 @@ static int32_t sys_rt_sigprocmask(registers_t *r)
         }
     }
 
-    if (r->edx && to_caller(r->edx, old, sizeof(old)) != 0)
+    if (r->edx && to_caller(r->edx, &old, sizeof(old)) != 0)
         return -EFAULT;
 
+    /* SIGKILL and SIGSTOP cannot be blocked. */
     if (r->ecx)
-    {
-        /* SIGKILL and SIGSTOP cannot be blocked. */
-        set[0] &= ~((1u << (SIGKILL - 1)) | (1u << (SIGSTOP - 1)));
-        proc->sig_mask[0] = set[0];
-        proc->sig_mask[1] = set[1];
-    }
+        proc->sig_mask = set & ~(SIGBIT(SIGKILL) | SIGBIT(SIGSTOP));
 
     return 0;
 }
@@ -3313,9 +3375,113 @@ static int futex_ticks(uint32_t uts, int time64, int absolute, uint32_t clk, uin
 }
 
 /*
+ * rt_sigtimedwait(&set, &info, &timeout, sigsetsize): takes a pending
+ * signal of set (as if delivered, without its handler), waiting for one
+ * up to timeout (NULL: forever). Returns the signal; -EAGAIN when the
+ * time is up, -EINTR if another signal's handler runs. The set's signals
+ * should be blocked; they wake the thread while it waits.
+ */
+static int32_t do_sigtimedwait(registers_t *r, int time64)
+{
+    process_t *proc = process_current();
+    ksigset_t set;
+    siginfo_t info;
+    uint32_t ticks = 0;
+    int poll_only = 0;
+    int err;
+
+    if (!is_user(proc))
+        return -EPERM;
+
+    if (r->esi != KSIGSET_SIZE)
+        return -EINVAL;
+
+    if (from_caller(&set, r->ebx, sizeof(set)) != 0)
+        return -EFAULT;
+
+    set &= ~(SIGBIT(SIGKILL) | SIGBIT(SIGSTOP));
+
+    if (r->edx)
+    {
+        long long sec, nsec;
+
+        if (time64)
+        {
+            struct linux_timespec64 ts;
+
+            if (from_caller(&ts, r->edx, sizeof(ts)) != 0)
+                return -EFAULT;
+            sec = ts.tv_sec;
+            nsec = ts.tv_nsec;
+        }
+        else
+        {
+            struct linux_timespec ts;
+
+            if (from_caller(&ts, r->edx, sizeof(ts)) != 0)
+                return -EFAULT;
+            sec = ts.tv_sec;
+            nsec = ts.tv_nsec;
+        }
+
+        /* A zero timeout only looks; futex_ticks would round it up to a tick. */
+        if (sec == 0 && nsec == 0)
+            poll_only = 1;
+        else if ((err = futex_ticks(r->edx, time64, 0, CLOCK_MONOTONIC, &ticks)) != 0)
+            return err;
+    }
+
+    uint32_t flags = irq_save();
+    uint32_t deadline = pit_get_ticks() + ticks;
+    int sig;
+
+    proc->sig_waitset = set;
+
+    while (!(sig = process_take_signal_in(proc, set, &info)))
+    {
+        int32_t left = (int32_t)(deadline - pit_get_ticks());
+
+        if (poll_only || (r->edx && left <= 0))
+        {
+            sig = -EAGAIN;
+            break;
+        }
+
+        wait_queue_t wq = WAIT_QUEUE_INIT;
+        int w = r->edx ? wait_queue_sleep_timeout(&wq, 1, (uint32_t)left)
+                       : wait_queue_sleep(&wq, 1);
+
+        /* Woken by a signal: one of set is taken above; another one runs its handler. */
+        if (w < 0 && !(proc->sig_pending & set))
+        {
+            sig = -EINTR;
+            break;
+        }
+    }
+
+    proc->sig_waitset = 0;
+    irq_restore(flags);
+
+    if (sig > 0 && r->ecx && to_caller(r->ecx, &info, sizeof(info)) != 0)
+        return -EFAULT;
+
+    return sig;
+}
+
+static int32_t sys_rt_sigtimedwait(registers_t *r)
+{
+    return do_sigtimedwait(r, 0);
+}
+
+static int32_t sys_rt_sigtimedwait_time64(registers_t *r)
+{
+    return do_sigtimedwait(r, 1);
+}
+
+/*
  * futex(addr, op, val, &timeout | val2, addr2, val3): WAIT, WAKE,
- * REQUEUE, CMP_REQUEUE, WAIT_BITSET, WAKE_BITSET (any bitset is "all").
- * Private and shared futexes are the same here.
+ * REQUEUE, CMP_REQUEUE, WAKE_OP, WAIT_BITSET, WAKE_BITSET. Private and
+ * shared futexes are the same here; there are no PI futexes.
  */
 static int32_t do_futex(registers_t *r, int time64)
 {
@@ -3340,14 +3506,20 @@ static int32_t do_futex(registers_t *r, int time64)
                                              &ticks)) != 0)
                 return err;
 
-            return futex_wait(proc->page_directory, addr, val, ticks);
+            return futex_wait(proc->page_directory, addr, val, ticks,
+                              cmd == FUTEX_WAIT ? FUTEX_BITSET_MATCH_ANY : r->ebp);
 
         case FUTEX_WAKE:
         case FUTEX_WAKE_BITSET:
             if (cmd == FUTEX_WAKE_BITSET && r->ebp == 0)
                 return -EINVAL;
 
-            return futex_wake(proc->page_directory, addr, (int)val);
+            return futex_wake_bitset(proc->page_directory, addr, (int)val,
+                                     cmd == FUTEX_WAKE ? FUTEX_BITSET_MATCH_ANY : r->ebp);
+
+        case FUTEX_WAKE_OP:
+            /* The timeout argument is the second count. */
+            return futex_wake_op(proc->page_directory, addr, (int)val, r->edi, (int)r->esi, r->ebp);
 
         case FUTEX_REQUEUE:
         case FUTEX_CMP_REQUEUE:
@@ -3370,10 +3542,48 @@ static int32_t sys_futex_time64(registers_t *r)
     return do_futex(r, 1);
 }
 
-/* set_robust_list(head, len): accepted; robust mutexes of a dying thread are not released. */
+/* set_robust_list(head, len): the caller's list, walked when it exits or execs. */
 static int32_t sys_set_robust_list(registers_t *r)
 {
-    return r->ecx == 12 ? 0 : -EINVAL;     /* sizeof(struct robust_list_head) */
+    if (r->ecx != sizeof(struct robust_list_head))
+        return -EINVAL;
+
+    process_current()->robust_list = r->ebx;
+
+    return 0;
+}
+
+/* get_robust_list(tid, &head, &len): of the caller (tid 0) or a thread of its process. */
+static int32_t sys_get_robust_list(registers_t *r)
+{
+    process_t *proc = process_current();
+    uint32_t len = sizeof(struct robust_list_head);
+    uint32_t head;
+
+    if ((int)r->ebx < 0)
+        return -EINVAL;
+
+    if (r->ebx)
+    {
+        uint32_t flags = irq_save();
+        process_t *t = process_find(r->ebx);
+        int ok = t && t->state != PROCESS_UNUSED && t->state != PROCESS_EXITED && G(t) == G(proc);
+
+        head = ok ? t->robust_list : 0;
+        irq_restore(flags);
+
+        if (!ok)
+            return -ESRCH;
+    }
+    else
+    {
+        head = proc->robust_list;
+    }
+
+    if (to_caller(r->ecx, &head, sizeof(head)) != 0 || to_caller(r->edx, &len, sizeof(len)) != 0)
+        return -EFAULT;
+
+    return 0;
 }
 
 static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
@@ -3461,6 +3671,13 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_FUTEX]       = sys_futex,
     [SYS_FUTEX_TIME64] = sys_futex_time64,
     [SYS_SET_ROBUST_LIST] = sys_set_robust_list,
+    [SYS_GET_ROBUST_LIST] = sys_get_robust_list,
+    [SYS_GET_THREAD_AREA] = sys_get_thread_area,
+    [SYS_SIGALTSTACK] = sys_sigaltstack,
+    [SYS_RT_SIGTIMEDWAIT] = sys_rt_sigtimedwait,
+    [SYS_RT_SIGTIMEDWAIT_TIME64] = sys_rt_sigtimedwait_time64,
+    [SYS_RT_SIGQUEUEINFO] = sys_rt_sigqueueinfo,
+    [SYS_RT_TGSIGQUEUEINFO] = sys_rt_tgsigqueueinfo,
     [SYS_SET_TID_ADDRESS] = sys_set_tid_address,
     [SYS_CLOCK_GETTIME] = sys_clock_gettime,
     [SYS_CLOCK_GETRES] = sys_clock_getres,
@@ -3550,6 +3767,8 @@ static int restartable(uint32_t nr)
         case SYS_CLOCK_NANOSLEEP_TIME64:
         case SYS_POLL:
         case SYS_RT_SIGSUSPEND:
+        case SYS_RT_SIGTIMEDWAIT:
+        case SYS_RT_SIGTIMEDWAIT_TIME64:
         case SYS_ROXY_SLEEP:
             return 0;
         default:

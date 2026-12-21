@@ -237,8 +237,11 @@ static process_t *copy_process(process_t *self, registers_t *frame, int *err)
     fpu_copy(child, self);
     memcpy(child->tls, self->tls, sizeof(child->tls));
     memcpy(child->sig_actions, parent->sig_actions, sizeof(child->sig_actions));
-    memcpy(child->sig_mask, self->sig_mask, sizeof(child->sig_mask));
-    /* Pending signals and the interval timer are not inherited. */
+    child->sig_mask = self->sig_mask;
+    child->ss_sp = self->ss_sp;
+    child->ss_size = self->ss_size;
+    child->ss_flags = self->ss_flags;
+    /* Pending signals, the interval timer and the robust list are not inherited. */
     child->umask = parent->umask;
 
     *child->trapframe = *frame;
@@ -287,7 +290,7 @@ static process_t *new_thread(process_t *self, registers_t *frame, int *err)
 
     fpu_copy(t, self);
     memcpy(t->tls, self->tls, sizeof(t->tls));
-    memcpy(t->sig_mask, self->sig_mask, sizeof(t->sig_mask));
+    t->sig_mask = self->sig_mask;     /* a new thread has no sigaltstack */
 
     *t->trapframe = *frame;
     t->trapframe->eax = 0;
@@ -411,6 +414,17 @@ int process_waitpid(int pid, int *status, int options)
                 return (int)child->pid;
             }
 
+            if ((options & WCONTINUED) && child->cont_pending && child->state != PROCESS_EXITED)
+            {
+                child->cont_pending = 0;
+
+                if (status)
+                    *status = WCONT_STATUS;
+
+                irq_restore(flags);
+                return (int)child->pid;
+            }
+
             /* A child's group is over once its last thread has exited. */
             if (child->state != PROCESS_EXITED || child->nr_threads > 0)
                 continue;
@@ -493,10 +507,7 @@ static void terminate(process_t *proc, int code)
     /* Otherwise it exits when its current syscall returns (syscall_handler). */
 }
 
-static uint32_t sig_bit(int sig)
-{
-    return 1u << (sig - 1);
-}
+#define sig_bit(sig) SIGBIT(sig)
 
 static int is_caught(const struct k_sigaction *act)
 {
@@ -542,14 +553,111 @@ static void interrupt_sleep(process_t *proc)
     }
 }
 
-/* Leaves sig pending on thread proc until it is delivered (signal_deliver). */
-static void queue_signal(process_t *proc, int sig, const sig_source_t *src)
-{
-    proc->sig_pending |= sig_bit(sig);
-    proc->sig_info[sig] = *src;
+/*
+ * Queued real-time signals: one entry per sending, from a pool shared by
+ * every process (Linux's RLIMIT_SIGPENDING, roughly). A free entry has
+ * sig 0.
+ */
+#define SIGQ_MAX 128
 
-    if (!(proc->sig_mask[0] & sig_bit(sig)))
+static sigq_t sigq_pool[SIGQ_MAX];
+
+static sigq_t *sigq_alloc(void)
+{
+    for (int i = 0; i < SIGQ_MAX; i++)
+        if (!sigq_pool[i].sig)
+            return &sigq_pool[i];
+
+    return 0;
+}
+
+/* Takes the oldest queued sig off proc (0 if none); its bit stays while more are left. */
+static int sigq_take(process_t *proc, int sig, sig_source_t *out)
+{
+    sigq_t **link = &proc->sig_queue;
+    int found = 0, more = 0;
+
+    while (*link)
+    {
+        sigq_t *q = *link;
+
+        if (q->sig == sig && !found)
+        {
+            *out = q->src;
+            *link = q->next;
+            q->sig = 0;
+            q->next = 0;
+            found = 1;
+            continue;
+        }
+
+        more |= q->sig == sig;
+        link = &q->next;
+    }
+
+    if (!more)
+        proc->sig_pending &= ~sig_bit(sig);
+
+    return found;
+}
+
+/* Drops every queued sig of proc (sig 0: all of them). */
+static void sigq_drop(process_t *proc, int sig)
+{
+    sigq_t **link = &proc->sig_queue;
+
+    while (*link)
+    {
+        sigq_t *q = *link;
+
+        if (sig && q->sig != sig)
+        {
+            link = &q->next;
+            continue;
+        }
+
+        *link = q->next;
+        q->sig = 0;
+        q->next = 0;
+    }
+}
+
+/*
+ * Leaves sig pending on thread proc until it is delivered (signal_deliver)
+ * or taken (rt_sigtimedwait). A real-time signal queues: -EAGAIN when no
+ * entry is left.
+ */
+static int queue_signal(process_t *proc, int sig, const sig_source_t *src)
+{
+    if (sig >= SIGRTMIN)
+    {
+        sigq_t *q = sigq_alloc();
+
+        if (!q)
+            return -EAGAIN;
+
+        q->sig = sig;
+        q->src = *src;
+        q->next = 0;
+
+        sigq_t **link = &proc->sig_queue;
+
+        while (*link)
+            link = &(*link)->next;
+
+        *link = q;
+    }
+    else
+    {
+        proc->sig_info[sig] = *src;
+    }
+
+    proc->sig_pending |= sig_bit(sig);
+
+    if (!(proc->sig_mask & sig_bit(sig)) || (proc->sig_waitset & sig_bit(sig)))
         interrupt_sleep(proc);
+
+    return 0;
 }
 
 static int is_stop_signal(int sig)
@@ -557,7 +665,7 @@ static int is_stop_signal(int sig)
     return sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU;
 }
 
-static void deliver(process_t *leader, process_t *target, int sig, const sig_source_t *src);
+static int deliver(process_t *leader, process_t *target, int sig, const sig_source_t *src);
 
 /*
  * Tells proc's parent that proc (a group leader) exited, was killed,
@@ -574,7 +682,7 @@ static void notify_parent(process_t *proc, int code, int status)
 
     if (!((code == CLD_STOPPED || code == CLD_CONTINUED) && (act->flags & SA_NOCLDSTOP)))
     {
-        sig_source_t src = { code, proc->pid, status, 0 };
+        sig_source_t src = { code, proc->pid, status, 0, 0 };
 
         if (group_alive(parent) && parent->type == PROCESS_USER)
             deliver(parent, 0, SIGCHLD, &src);
@@ -595,6 +703,7 @@ static void stop_now(process_t *proc, int sig)
     proc->sig_stop = 0;
     proc->stopped = 1;
     proc->stop_sig = sig;
+    leader->cont_pending = 0;
 
     klog("[proc] pid %u stopped (signal %d)\n", proc->pid, sig);
 
@@ -653,25 +762,30 @@ static void default_action(process_t *proc, int sig)
 /*
  * The thread that takes a signal sent to the whole process: the leader
  * if it is running and does not block sig, else the first such thread,
- * else (all block it) the first thread, where it waits.
+ * else (all block it) one in rt_sigtimedwait for it, or the first thread,
+ * where it waits.
  */
 static process_t *pick_thread(process_t *leader, int sig)
 {
-    process_t *first = 0;
+    process_t *first = 0, *waiter = 0;
 
-    if (leader->state != PROCESS_EXITED && !(leader->sig_mask[0] & sig_bit(sig)))
+    if (leader->state != PROCESS_EXITED && !(leader->sig_mask & sig_bit(sig)))
         return leader;
 
     for_each_thread(t, leader)
     {
-        if (!(t->sig_mask[0] & sig_bit(sig)))
+        if (!(t->sig_mask & sig_bit(sig)))
             return t;
+
+        if (!waiter && (t->sig_waitset & sig_bit(sig)))
+            waiter = t;
 
         if (!first)
             first = t;
     }
 
-    return first;
+    /* All block it: one waiting for it in rt_sigtimedwait takes it. */
+    return waiter ? waiter : first;
 }
 
 /*
@@ -680,17 +794,18 @@ static process_t *pick_thread(process_t *leader, int sig)
  * off. SIGKILL ends the group and SIGCONT continues it whatever the
  * handlers say; otherwise a caught or blocked signal waits to be
  * delivered, an ignored one is dropped and the rest take their default
- * action now.
+ * action now. Returns 0, or -EAGAIN if a real-time signal could not be
+ * queued.
  */
-static void deliver(process_t *leader, process_t *target, int sig, const sig_source_t *src)
+static int deliver(process_t *leader, process_t *target, int sig, const sig_source_t *src)
 {
     if (sig == 0 || !group_alive(leader))
-        return;
+        return 0;
 
     if (sig == SIGKILL)
     {
         terminate_group(leader, 0, SIGKILL);
-        return;
+        return 0;
     }
 
     struct k_sigaction *act = &leader->sig_actions[sig];
@@ -715,20 +830,26 @@ static void deliver(process_t *leader, process_t *target, int sig, const sig_sou
         if (continued)
         {
             klog("[proc] pid %u continued\n", leader->pid);
+            leader->cont_pending = 1;
             notify_parent(leader, CLD_CONTINUED, SIGCONT);
             scheduler_request_resched();
         }
 
         process_t *t = target ? target : pick_thread(leader, sig);
 
-        if (t && is_caught(act))
-            queue_signal(t, sig, src);
+        if (t && (is_caught(act) || (t->sig_mask & sig_bit(sig))))
+            return queue_signal(t, sig, src);
 
-        return;
+        return 0;
     }
 
     if (act->handler == SIG_IGN)
-        return;
+    {
+        /* Ignored, unless blocked: the handler may change before it is unblocked (as Linux). */
+        process_t *t = target ? target : pick_thread(leader, sig);
+
+        return t && (t->sig_mask & sig_bit(sig)) ? queue_signal(t, sig, src) : 0;
+    }
 
     /* A stop signal cancels a pending SIGCONT. */
     if (is_stop_signal(sig))
@@ -738,15 +859,13 @@ static void deliver(process_t *leader, process_t *target, int sig, const sig_sou
     process_t *t = target ? target : pick_thread(leader, sig);
 
     if (!t)
-        return;
+        return 0;
 
-    if (is_caught(act) || (t->sig_mask[0] & sig_bit(sig)))
-    {
-        queue_signal(t, sig, src);
-        return;
-    }
+    if (is_caught(act) || (t->sig_mask & sig_bit(sig)))
+        return queue_signal(t, sig, src);
 
     default_action(t, sig);
+    return 0;
 }
 
 void process_fault_signal(process_t *proc, int sig, int code, uint32_t addr)
@@ -754,9 +873,9 @@ void process_fault_signal(process_t *proc, int sig, int code, uint32_t addr)
     uint32_t flags = irq_save();
     const struct k_sigaction *act = &G(proc)->sig_actions[sig];
 
-    if (is_caught(act) && !(proc->sig_mask[0] & sig_bit(sig)))
+    if (is_caught(act) && !(proc->sig_mask & sig_bit(sig)))
     {
-        sig_source_t src = { code, 0, 0, addr };
+        sig_source_t src = { code, 0, 0, addr, 0 };
 
         queue_signal(proc, sig, &src);
     }
@@ -769,18 +888,85 @@ void process_fault_signal(process_t *proc, int sig, int code, uint32_t addr)
     irq_restore(flags);
 }
 
+static int lowest_signal(ksigset_t set)
+{
+    uint32_t lo = (uint32_t)set, hi = (uint32_t)(set >> 32);
+
+    return lo ? __builtin_ctz(lo) + 1 : hi ? __builtin_ctz(hi) + 33 : 0;
+}
+
 int process_next_signal(process_t *proc)
 {
-    uint32_t ready = proc->sig_pending & ~proc->sig_mask[0];
-
-    return ready ? __builtin_ctz(ready) + 1 : 0;
+    return lowest_signal(proc->sig_pending & ~proc->sig_mask);
 }
 
 sig_source_t process_take_signal(process_t *proc, int sig)
 {
+    sig_source_t src = { SI_USER, 0, 0, 0, 0 };
+
+    if (sig >= SIGRTMIN)
+    {
+        if (!sigq_take(proc, sig, &src))
+            proc->sig_pending &= ~sig_bit(sig);
+
+        return src;
+    }
+
     proc->sig_pending &= ~sig_bit(sig);
 
     return proc->sig_info[sig];
+}
+
+static int is_fault_signal(int sig)
+{
+    return sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP;
+}
+
+void process_fill_siginfo(siginfo_t *info, int sig, const sig_source_t *src)
+{
+    memset(info, 0, sizeof(*info));
+    info->si_signo = sig;
+    info->si_code = src->code;
+
+    if (sig == SIGCHLD && src->code > 0)
+    {
+        info->si_pid = (int)src->pid;
+        info->si_status = src->status;
+    }
+    else if (is_fault_signal(sig) && src->code > 0)
+    {
+        info->si_addr = (void *)src->addr;
+    }
+    else
+    {
+        info->si_pid = (int)src->pid;
+        info->si_value.sival_int = (int)src->value;
+    }
+}
+
+int process_take_signal_in(process_t *proc, ksigset_t set, siginfo_t *out)
+{
+    int sig = lowest_signal(proc->sig_pending & set);
+
+    if (sig)
+    {
+        sig_source_t src = process_take_signal(proc, sig);
+
+        process_fill_siginfo(out, sig, &src);
+    }
+
+    return sig;
+}
+
+void process_discard_signal(process_t *proc, int sig)
+{
+    for_each_thread(t, G(proc))
+    {
+        t->sig_pending &= ~sig_bit(sig);
+
+        if (sig >= SIGRTMIN)
+            sigq_drop(t, sig);
+    }
 }
 
 void process_default_signal(process_t *proc, int sig)
@@ -807,7 +993,7 @@ int process_send_signal_code(int pid, int sig, int code)
         return -EINVAL;
 
     process_t *self = current_process;
-    sig_source_t src = { code, code != SI_KERNEL && self && self->type == PROCESS_USER ? G(self)->pid : 0, 0, 0 };
+    sig_source_t src = { code, code != SI_KERNEL && self && self->type == PROCESS_USER ? G(self)->pid : 0, 0, 0, 0 };
     uint32_t flags = irq_save();
 
     if (pid > 0)
@@ -820,7 +1006,7 @@ int process_send_signal_code(int pid, int sig, int code)
         else if (leader->type != PROCESS_USER)
             err = -EPERM;
         else
-            deliver(leader, 0, sig, &src);
+            err = deliver(leader, 0, sig, &src);
 
         irq_restore(flags);
         return err;
@@ -857,27 +1043,38 @@ int process_send_signal_code(int pid, int sig, int code)
     return count ? 0 : -ESRCH;
 }
 
-int process_send_thread_signal(int tgid, int tid, int sig)
+int process_queue_signal(int tgid, int tid, int sig, const sig_source_t *src)
 {
     if (sig < 0 || sig >= NSIG)
         return -EINVAL;
 
-    process_t *self = current_process;
-    sig_source_t src = { SI_TKILL, self && self->type == PROCESS_USER ? G(self)->pid : 0, 0, 0 };
     uint32_t flags = irq_save();
-    process_t *t = process_find((uint32_t)tid);
+    process_t *t = process_find((uint32_t)(tid ? tid : tgid));
     int err = 0;
 
-    if (!t || t->state == PROCESS_EXITED || (tgid > 0 && G(t)->pid != (uint32_t)tgid))
+    if (!t || t->state == PROCESS_UNUSED || (tid && t->state == PROCESS_EXITED) ||
+        (tid && tgid > 0 && G(t)->pid != (uint32_t)tgid) || !group_alive(G(t)) ||
+        (!tid && G(t) != t))
         err = -ESRCH;
     else if (t->type != PROCESS_USER)
         err = -EPERM;
     else
-        deliver(G(t), t, sig, &src);
+        err = deliver(G(t), tid ? t : 0, sig, src);
 
     irq_restore(flags);
 
     return err;
+}
+
+int process_send_thread_signal(int tgid, int tid, int sig)
+{
+    process_t *self = current_process;
+    sig_source_t src = { SI_TKILL, self && self->type == PROCESS_USER ? G(self)->pid : 0, 0, 0, 0 };
+
+    if (tid <= 0)
+        return -EINVAL;
+
+    return process_queue_signal(tgid, tid, sig, &src);
 }
 
 int process_send_signal(int pid, int sig)
@@ -910,7 +1107,7 @@ void process_check_itimers(uint32_t now)
         if (proc->itimer_deadline == 0 && proc->itimer_interval)
             proc->itimer_deadline = 1;
 
-        sig_source_t src = { SI_KERNEL, 0, 0, 0 };
+        sig_source_t src = { SI_KERNEL, 0, 0, 0, 0 };
 
         deliver(proc, 0, SIGALRM, &src);
     }
@@ -1209,6 +1406,31 @@ int process_set_thread_area(process_t *proc, registers_t *frame, struct user_des
     return 0;
 }
 
+int process_get_thread_area(process_t *proc, struct user_desc *desc)
+{
+    int i = (int)desc->entry_number - GDT_TLS_FIRST;
+
+    if (i < 0 || i >= GDT_TLS_COUNT)
+        return -EINVAL;
+
+    /* Linux's fill_user_desc: an empty entry reads back as the "empty" user_desc. */
+    uint32_t lo = (uint32_t)proc->tls[i], hi = (uint32_t)(proc->tls[i] >> 32);
+    uint32_t type = (hi >> 8) & 0x0F;
+    uint32_t present = (hi >> 15) & 1;
+    uint32_t avl = (hi >> 20) & 1, db = (hi >> 22) & 1, gran = (hi >> 23) & 1;
+
+    desc->base_addr = (lo >> 16) | ((hi & 0xFF) << 16) | (hi & 0xFF000000);
+    desc->limit = (lo & 0xFFFF) | (hi & 0x000F0000);
+    desc->flags = (db ? USER_DESC_SEG_32BIT : 0) |
+                  ((type >> 2) << 1) |
+                  ((type & 2) ? 0 : USER_DESC_READ_EXEC_ONLY) |
+                  (gran ? USER_DESC_LIMIT_IN_PAGES : 0) |
+                  (present ? 0 : USER_DESC_SEG_NOT_PRESENT) |
+                  (avl ? USER_DESC_USEABLE : 0);
+
+    return 0;
+}
+
 void process_clear_tls(process_t *proc, registers_t *frame)
 {
     for (int i = 0; i < GDT_TLS_COUNT; i++)
@@ -1226,6 +1448,7 @@ void process_clear_tls(process_t *proc, registers_t *frame)
 void process_reset_signals(process_t *proc)
 {
     proc->sig_restore_mask = 0;
+    proc->ss_sp = proc->ss_size = proc->ss_flags = 0;
     proc = G(proc);
 
     for (int sig = 1; sig < NSIG; sig++)
@@ -1309,6 +1532,72 @@ static void group_finish(process_t *leader)
     }
 }
 
+/*
+ * One robust futex of thread proc that is going away (Linux's
+ * handle_futex_death). pending: it came from list_op_pending, so the
+ * thread may have died between taking the lock and listing it.
+ */
+static void robust_futex_died(process_t *proc, uint32_t addr, int pi, int pending)
+{
+    uint32_t *pd = proc->page_directory;
+    uint32_t val;
+
+    if ((addr & 3) || copy_from_user(pd, &val, addr, sizeof(val)) != 0)
+        return;
+
+    /* Died before storing its tid in a free lock: let a waiter try again. */
+    if (pending && !pi && val == 0)
+    {
+        futex_wake(pd, addr, 1);
+        return;
+    }
+
+    if ((val & FUTEX_TID_MASK) != proc->pid)
+        return;
+
+    uint32_t now = (val & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+
+    if (copy_to_user(pd, addr, &now, sizeof(now)) != 0)
+        return;
+
+    if (!pi && (val & FUTEX_WAITERS))
+        futex_wake(pd, addr, 1);
+}
+
+void process_exit_robust_list(process_t *proc)
+{
+    uint32_t head = proc->robust_list;
+    uint32_t *pd = proc->page_directory;
+    struct { uint32_t next; int32_t offset; uint32_t pending; } h;
+
+    proc->robust_list = 0;
+
+    if (!head || proc->type != PROCESS_USER || !pd ||
+        copy_from_user(pd, &h, head, sizeof(h)) != 0)
+        return;
+
+    uint32_t entry = h.next;
+    uint32_t pending = h.pending;
+
+    /* Bounded, as on Linux: a list that loops back on itself somewhere else ends here. */
+    for (int n = 0; entry != head && n < ROBUST_LIST_LIMIT; n++)
+    {
+        uint32_t next;
+
+        if (copy_from_user(pd, &next, entry & ~1u, sizeof(next)) != 0)
+            break;
+
+        /* The pending one is done below, once. */
+        if (entry != pending)
+            robust_futex_died(proc, (entry & ~1u) + (uint32_t)h.offset, entry & 1, 0);
+
+        entry = next;
+    }
+
+    if (pending)
+        robust_futex_died(proc, (pending & ~1u) + (uint32_t)h.offset, pending & 1, 1);
+}
+
 /* clear_child_tid: 0 there and one futex waiter woken (pthread_join). */
 static void clear_tid(process_t *proc)
 {
@@ -1336,7 +1625,10 @@ void process_kill(process_t *proc, int code)
 
     wait_queue_cancel(proc);
     fpu_release(proc);
+    process_exit_robust_list(proc);
     clear_tid(proc);
+    sigq_drop(proc, 0);
+    proc->sig_pending = 0;
 
     proc->state = PROCESS_EXITED;
     proc->exit_code = code;

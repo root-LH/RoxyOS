@@ -43,7 +43,7 @@ static int list(int argc, char **argv)
     }
 
     for (int i = 1; i < NSIG; i++)
-        printf("%2d) SIG%-8s%s", i, signal_name(i), i % 4 == 0 ? "\n" : "");
+        printf("%2d) SIG%-11s%s", i, signal_name(i), i % 4 == 0 ? "\n" : "");
 
     printf("\n");
     return 0;

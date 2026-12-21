@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <signal.h>
 #include <string.h>
 #include <stdlib.h>
@@ -31,17 +32,43 @@ int raise(int sig)
     return kill(getpid(), sig);
 }
 
+/* Real-time signals: "Real-time signal n" / RTMIN+n, RTMAX-n (as Linux's kill -l), RTMAX. */
+static char rt_text[24];
+
 char *strsignal(int sig)
 {
     if (sig <= 0 || sig >= NSIG)
         return (char *)"Unknown signal";
+
+    if (sig >= SIGRTMIN)
+    {
+        snprintf(rt_text, sizeof(rt_text), "Real-time signal %d", sig - SIGRTMIN);
+        return rt_text;
+    }
 
     return (char *)descriptions[sig];
 }
 
 const char *signal_name(int sig)
 {
-    return sig > 0 && sig < NSIG ? names[sig] : 0;
+    if (sig <= 0 || sig >= NSIG)
+        return 0;
+
+    if (sig < SIGRTMIN)
+        return names[sig];
+
+    if (sig == SIGRTMIN)
+        return "RTMIN";
+
+    if (sig == SIGRTMAX)
+        return "RTMAX";
+
+    if (sig - SIGRTMIN <= (SIGRTMAX - SIGRTMIN) / 2)
+        snprintf(rt_text, sizeof(rt_text), "RTMIN+%d", sig - SIGRTMIN);
+    else
+        snprintf(rt_text, sizeof(rt_text), "RTMAX-%d", SIGRTMAX - sig);
+
+    return rt_text;
 }
 
 int signal_number(const char *name)
@@ -57,10 +84,35 @@ int signal_number(const char *name)
     if (strncasecmp(name, "SIG", 3) == 0)
         name += 3;
 
-    for (int i = 1; i < NSIG; i++)
+    for (int i = 1; i < SIGRTMIN; i++)
     {
         if (strcasecmp(name, names[i]) == 0)
             return i;
+    }
+
+    /* RTMIN, RTMIN+n, RTMAX, RTMAX-n */
+    if (strncasecmp(name, "RTMIN", 5) == 0 || strncasecmp(name, "RTMAX", 5) == 0)
+    {
+        int base = toupper((unsigned char)name[4]) == 'N' ? SIGRTMIN : SIGRTMAX;
+        const char *p = name + 5;
+        long n = 0;
+
+        if (*p)
+        {
+            char *end;
+
+            if ((base == SIGRTMIN ? *p != '+' : *p != '-') || !isdigit((unsigned char)p[1]))
+                return -1;
+
+            n = strtol(p + 1, &end, 10);
+
+            if (*end)
+                return -1;
+        }
+
+        n = base == SIGRTMIN ? base + n : base - n;
+
+        return n >= SIGRTMIN && n <= SIGRTMAX ? (int)n : -1;
     }
 
     return -1;

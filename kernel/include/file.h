@@ -33,6 +33,7 @@ typedef struct file
     inode_t *inode;     /* FILE_INODE */
     pipe_t *pipe;       /* FILE_PIPE */
     struct socket *socket;  /* FILE_SOCKET */
+    char path[PATH_MAX];    /* FILE_INODE: the absolute path it was opened by (/proc/<pid>/fd) */
 } file_t;
 
 void file_init(void);
@@ -86,6 +87,12 @@ int file_seek(file_t *file, int32_t offset, int whence);
 int file_readdir(file_t *file, vfs_dirent_t *out);
 
 int file_stat(file_t *file, struct stat *st);
+
+/*
+ * What /proc/<pid>/fd/N links to: the path the file was opened by,
+ * "pipe:[n]" or "socket:[n]". Returns the length (no NUL is counted).
+ */
+int file_link_text(file_t *file, char *out, uint32_t size);
 
 /*
  * Per-process descriptor table (process_t::files). Kernel threads have

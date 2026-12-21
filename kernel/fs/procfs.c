@@ -8,12 +8,15 @@
 #include "../include/paging.h"
 #include "../include/printk.h"
 #include "../include/cpu.h"
+#include "../include/file.h"
 
 /*
  * Inode numbers. The root is permanent; everything else is made on
  * lookup in the VFS inode cache and goes when the last reference does.
  * A process's directory and files encode its pid:
  *   PID_BASE + pid * PID_STRIDE + PID_DIR / PID_STAT / ...
+ * and the entries of its fd directory the descriptor too:
+ *   FD_BASE + pid * PROCESS_MAX_FD + fd
  */
 enum
 {
@@ -33,10 +36,14 @@ enum
     PID_CMDLINE,
     PID_COMM,
     PID_EXE,
-    PID_STRIDE = 8,
+    PID_CWD,
+    PID_MAPS,
+    PID_FD,
+    PID_STRIDE = 16,
 };
 
 #define PID_BASE 0x10000u
+#define FD_BASE  0x40000000u
 
 #define TEXT_MAX 4096   /* the most one file's text holds */
 
@@ -59,7 +66,8 @@ static const struct
 
 #define ROOT_FILES (sizeof(root_files) / sizeof(root_files[0]))
 
-static const char *const pid_files[] = { "stat", "status", "cmdline", "comm", "exe" };
+/* In PID_* order from PID_STAT. exe and cwd lead to the file itself (there are no symbolic links). */
+static const char *const pid_files[] = { "stat", "status", "cmdline", "comm", "exe", "cwd", "maps", "fd" };
 
 #define PID_FILES (sizeof(pid_files) / sizeof(pid_files[0]))
 
@@ -70,7 +78,22 @@ static uint32_t pid_ino(uint32_t pid, int kind)
 
 static int is_pid_ino(uint32_t ino)
 {
-    return ino >= PID_BASE;
+    return ino >= PID_BASE && ino < FD_BASE;
+}
+
+static uint32_t fd_ino(uint32_t pid, int fd)
+{
+    return FD_BASE + pid * PROCESS_MAX_FD + (uint32_t)fd;
+}
+
+static int is_fd_ino(uint32_t ino)
+{
+    return ino >= FD_BASE;
+}
+
+static int pid_kind_type(int kind)
+{
+    return kind == PID_DIR || kind == PID_CWD || kind == PID_FD ? INODE_DIR : INODE_FILE;
 }
 
 static uint32_t ino_pid(uint32_t ino)
@@ -134,20 +157,82 @@ static uint32_t parse_pid(const char *name)
     return pid;
 }
 
-/* The program of pid, looked up through the VFS each time. */
-static int lookup_exe(uint32_t pid, inode_t **out)
+/* The program (exe) or working directory (cwd) of pid: its path, 0 or -ENOENT. */
+static int pid_path(uint32_t pid, int kind, char *out)
 {
-    char exe[PATH_MAX];
     uint32_t flags = irq_save();
     process_t *proc = shown_process(pid);
-    int ok = proc && proc->type == PROCESS_USER && proc->exe[0];
+    const char *path = !proc || proc->type != PROCESS_USER ? "" : kind == PID_EXE ? proc->exe : proc->cwd;
+    int ok = path[0] != '\0';
 
     if (ok)
-        strcpy(exe, proc->exe);
+        strcpy(out, path);
 
     irq_restore(flags);
 
-    return ok ? vfs_lookup(exe, out) : -ENOENT;
+    return ok ? 0 : -ENOENT;
+}
+
+/* The file of exe or cwd, looked up through the VFS each time. */
+static int lookup_path(uint32_t pid, int kind, inode_t **out)
+{
+    char path[PATH_MAX];
+    int err = pid_path(pid, kind, path);
+
+    return err ? err : vfs_lookup(path, out);
+}
+
+/* Parses a descriptor number; -1 if name is not one below PROCESS_MAX_FD. */
+static int parse_fd(const char *name)
+{
+    int fd = 0;
+
+    if (!*name || (name[0] == '0' && name[1]))
+        return -1;
+
+    for (; *name; name++)
+    {
+        if (*name < '0' || *name > '9' || fd >= PROCESS_MAX_FD)
+            return -1;
+
+        fd = fd * 10 + (*name - '0');
+    }
+
+    return fd < PROCESS_MAX_FD ? fd : -1;
+}
+
+/* Open file fd of pid (not referenced: interrupts must stay off), or 0. */
+static file_t *pid_file(uint32_t pid, int fd)
+{
+    process_t *proc = shown_process(pid);
+
+    if (!proc || proc->state == PROCESS_EXITED || fd < 0 || fd >= PROCESS_MAX_FD)
+        return 0;
+
+    return proc->files[fd];
+}
+
+/*
+ * /proc/<pid>/fd/N: the open file's own inode, so stat and open reach the
+ * file (Linux follows the link); a pipe or socket gets a placeholder.
+ */
+static int lookup_fd(uint32_t pid, const char *name, inode_t **out)
+{
+    int fd = parse_fd(name);
+    uint32_t flags = irq_save();
+    file_t *file = pid_file(pid, fd);
+    inode_t *inode = file && file->type == FILE_INODE ? inode_dup(file->inode) : 0;
+    int found = file != 0;
+
+    irq_restore(flags);
+
+    if (inode)
+    {
+        *out = inode;
+        return 0;
+    }
+
+    return found ? make_inode(fd_ino(pid, fd), INODE_FILE, out) : -ENOENT;
 }
 
 static int proc_lookup(inode_t *dir, const char *name, inode_t **out)
@@ -191,15 +276,20 @@ static int proc_lookup(inode_t *dir, const char *name, inode_t **out)
 
         for (uint32_t i = 0; i < PID_FILES; i++)
         {
+            int kind = (int)i + 1;
+
             if (strcmp(name, pid_files[i]) != 0)
                 continue;
 
-            if (i + 1 == PID_EXE)
-                return lookup_exe(pid, out);
+            if (kind == PID_EXE || kind == PID_CWD)
+                return lookup_path(pid, kind, out);
 
-            return make_inode(pid_ino(pid, (int)i + 1), INODE_FILE, out);
+            return make_inode(pid_ino(pid, kind), pid_kind_type(kind), out);
         }
     }
+
+    if (is_pid_ino(dir->ino) && ino_kind(dir->ino) == PID_FD)
+        return lookup_fd(ino_pid(dir->ino), name, out);
 
     return -ENOENT;
 }
@@ -229,12 +319,40 @@ static int proc_readdir(inode_t *dir, uint32_t *pos, vfs_dirent_t *out)
 
     i -= 2;
 
+    if (dir->ino != PROC_ROOT && ino_kind(dir->ino) == PID_FD)
+    {
+        /* One entry per open descriptor: position 2 + fd. */
+        uint32_t pid = ino_pid(dir->ino);
+
+        for (int fd = (int)i; fd < PROCESS_MAX_FD; fd++)
+        {
+            uint32_t flags = irq_save();
+            int open = pid_file(pid, fd) != 0;
+
+            irq_restore(flags);
+
+            if (!open)
+                continue;
+
+            char name[12];
+
+            ksnprintf(name, sizeof(name), "%d", fd);
+            dirent(out, fd_ino(pid, fd), INODE_FILE, name);
+            *pos = 2 + (uint32_t)fd + 1;
+            return 1;
+        }
+
+        return 0;
+    }
+
     if (dir->ino != PROC_ROOT)
     {
         if (i >= PID_FILES)
             return 0;
 
-        dirent(out, pid_ino(ino_pid(dir->ino), (int)i + 1), INODE_FILE, pid_files[i]);
+        int kind = (int)i + 1;
+
+        dirent(out, pid_ino(ino_pid(dir->ino), kind), pid_kind_type(kind), pid_files[i]);
         (*pos)++;
         return 1;
     }
@@ -317,6 +435,52 @@ static void add(char *text, uint32_t *len, const char *fmt, ...)
     *len += (uint32_t)n < TEXT_MAX - *len ? (uint32_t)n : TEXT_MAX - *len - 1;
 }
 
+/*
+ * /proc/<pid>/maps: runs of mapped pages with the same access (there is
+ * no list of mappings; kernel/mman.c). The program's image below the heap
+ * is named by its path, then [heap] and [stack]. Without NX every
+ * readable page is executable; PROT_NONE pages read "---p".
+ */
+static void maps_text(process_t *proc, char *text, uint32_t *len)
+{
+    uint32_t *pd = proc->page_directory;
+    uint32_t addr = USER_SPACE_START, end, flags;
+
+    while (*len < TEXT_MAX - 1 && vmm_next_region(pd, &addr, &end, &flags))
+    {
+        const char *name = "";
+
+        /* The heap starts on its own line even where it joins the image's data. */
+        if (addr < proc->heap_start && end > proc->heap_start)
+            end = proc->heap_start;
+
+        if (addr < proc->heap_start)
+            name = proc->exe;
+        else if (addr < proc->brk)
+            name = "[heap]";
+        else if (end == USER_SPACE_END)
+            name = "[stack]";
+
+        int user = (flags & PAGE_USER) != 0;
+        uint32_t start = *len;
+
+        add(text, len, "%08x-%08x %c%c%cp 00000000 00:00 0", addr, end,
+            user ? 'r' : '-', user && (flags & PAGE_WRITABLE) ? 'w' : '-', user ? 'x' : '-');
+
+        if (name[0])
+        {
+            /* The name column, as Linux pads it on 32-bit. */
+            while (*len - start < 48 && *len < TEXT_MAX - 1)
+                add(text, len, " ");
+
+            add(text, len, " %s", name);
+        }
+
+        add(text, len, "\n");
+        addr = end;
+    }
+}
+
 static int process_text(uint32_t pid, int kind, char *text, uint32_t *len)
 {
     process_t *proc = shown_process(pid);
@@ -370,6 +534,12 @@ static int process_text(uint32_t pid, int kind, char *text, uint32_t *len)
 
             return 0;
         }
+
+        case PID_MAPS:
+            if (proc->type == PROCESS_USER && proc->state != PROCESS_EXITED && proc->page_directory)
+                maps_text(proc, text, len);
+
+            return 0;
     }
 
     return -ENOENT;
@@ -420,6 +590,10 @@ static int file_text(uint32_t ino, char *text, uint32_t *len)
     uint32_t sec, ms, running, count;
 
     *len = 0;
+
+    /* A pipe or socket in /proc/<pid>/fd: cannot be opened again through it. */
+    if (is_fd_ino(ino))
+        return -ENXIO;
 
     if (is_pid_ino(ino))
         return process_text(ino_pid(ino), ino_kind(ino), text, len);
@@ -537,7 +711,8 @@ static const fs_ops_t procfs_ops =
 };
 
 /*
- * readlink of /proc/self/exe or /proc/<pid>/exe: the program's path.
+ * readlink of /proc/<pid>/exe, cwd or fd/N (or through /proc/self): the
+ * program's path, the working directory, or what the descriptor is.
  */
 int procfs_readlink(const char *abs, char *out, uint32_t size)
 {
@@ -554,32 +729,45 @@ int procfs_readlink(const char *abs, char *out, uint32_t size)
 
     name[i] = '\0';
 
-    if (strcmp(p, "/exe") != 0)
-        return -EINVAL;
-
     process_t *self = process_current();
     uint32_t pid = strcmp(name, "self") == 0 ? (self ? G(self)->pid : 0) : parse_pid(name);
-    char exe[PATH_MAX];
-    uint32_t flags = irq_save();
-    process_t *proc = pid ? shown_process(pid) : 0;
-    int ok = proc && proc->exe[0];
+    char target[PATH_MAX];
+    int n;
 
-    if (ok)
-        strcpy(exe, proc->exe);
-
-    irq_restore(flags);
-
-    if (!ok)
+    if (!pid)
         return -ENOENT;
 
-    uint32_t n = strlen(exe);
+    if (strcmp(p, "/exe") == 0 || strcmp(p, "/cwd") == 0)
+    {
+        int err = pid_path(pid, p[1] == 'e' ? PID_EXE : PID_CWD, target);
 
-    if (n > size)
-        n = size;
+        if (err)
+            return err;
 
-    memcpy(out, exe, n);
+        n = (int)strlen(target);
+    }
+    else if (memcmp(p, "/fd/", 4) == 0)
+    {
+        uint32_t flags = irq_save();
+        file_t *file = pid_file(pid, parse_fd(p + 4));
 
-    return (int)n;
+        n = file ? file_link_text(file, target, sizeof(target)) : -ENOENT;
+        irq_restore(flags);
+
+        if (n < 0)
+            return n;
+    }
+    else
+    {
+        return -EINVAL;
+    }
+
+    if ((uint32_t)n > size)
+        n = (int)size;
+
+    memcpy(out, target, (uint32_t)n);
+
+    return n;
 }
 
 fs_t *procfs_create(void)

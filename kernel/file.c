@@ -7,6 +7,7 @@
 #include "include/net/socket.h"
 #include "include/tty.h"
 #include "include/devfs.h"
+#include "include/printk.h"
 
 static file_t file_table[MAX_OPEN_FILES];
 
@@ -56,6 +57,10 @@ int file_open_err(const char *path, int flags, file_t **out)
     }
 
     file->inode = inode;
+
+    if (vfs_abspath(vfs_getcwd(), path, file->path) != 0)
+        file->path[0] = '\0';
+
     *out = file;
 
     return 0;
@@ -346,6 +351,21 @@ int file_stat(file_t *file, struct stat *st)
     vfs_inode_stat(file->inode, st);
 
     return 0;
+}
+
+int file_link_text(file_t *file, char *out, uint32_t size)
+{
+    int n;
+
+    /* Pipes and sockets are named by their kernel object, as Linux names them by inode. */
+    if (file->type == FILE_PIPE)
+        n = ksnprintf(out, size, "pipe:[%u]", ((uint32_t)file->pipe >> 4) & 0xFFFFFF);
+    else if (file->type == FILE_SOCKET)
+        n = ksnprintf(out, size, "socket:[%u]", ((uint32_t)file->socket >> 4) & 0xFFFFFF);
+    else
+        n = ksnprintf(out, size, "%s", file->path[0] ? file->path : "/");
+
+    return n < (int)size ? n : (int)size - 1;
 }
 
 int fd_install_from(process_t *proc, file_t *file, int min)

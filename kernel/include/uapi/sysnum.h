@@ -77,11 +77,14 @@
 #define SYS_RT_SIGACTION 174 /* rt_sigaction(sig, &act, &oldact, 8): see abi.h  */
 #define SYS_RT_SIGPROCMASK 175 /* rt_sigprocmask(how, &set, &old, 8)          */
 #define SYS_RT_SIGPENDING 176  /* rt_sigpending(&set, 8): blocked signals waiting */
+#define SYS_RT_SIGTIMEDWAIT 177 /* rt_sigtimedwait(&set, &info, &ts32, 8) -> the signal taken */
+#define SYS_RT_SIGQUEUEINFO 178 /* rt_sigqueueinfo(tgid, sig, &info): sigqueue()    */
 #define SYS_RT_SIGSUSPEND 179  /* rt_sigsuspend(&mask, 8): wait for a caught signal with mask set */
 #define SYS_PREAD64    180   /* pread64(fd, buf, len, off_lo, off_hi): file offset unchanged */
 #define SYS_PWRITE64   181   /* pwrite64(fd, buf, len, off_lo, off_hi)         */
 #define SYS_CHOWN      182
 #define SYS_GETCWD     183   /* getcwd(buf, size) -> length with the NUL       */
+#define SYS_SIGALTSTACK 186   /* sigaltstack(&ss, &old): see abi.h               */
 #define SYS_SENDFILE   187   /* sendfile(out, in, &off, count)                  */
 #define SYS_VFORK      190   /* vfork() = fork() (the address space is copied) */
 #define SYS_MMAP2      192   /* mmap2(addr, len, prot, flags, fd, pgoff): private copies */
@@ -103,6 +106,7 @@
 #define SYS_SENDFILE64 239   /* sendfile64(out, in, &off64, count)              */
 #define SYS_FUTEX      240   /* futex(addr, op, val, &ts32 | val2, addr2, val3) */
 #define SYS_SET_THREAD_AREA 243  /* set_thread_area(&user_desc): a TLS segment for %gs */
+#define SYS_GET_THREAD_AREA 244  /* get_thread_area(&user_desc): reads entry_number back */
 #define SYS_EXIT_GROUP 252   /* exit_group(code): every thread (exit ends only the caller) */
 #define SYS_SET_TID_ADDRESS 258  /* set_tid_address(&tid) -> tid               */
 #define SYS_CLOCK_GETTIME 265    /* clock_gettime(clock, &ts32)                */
@@ -118,9 +122,11 @@
 #define SYS_READLINKAT 305   /* readlinkat(dirfd, path, buf, size)             */
 #define SYS_FCHMODAT   306   /* fchmodat(dirfd, path, mode) */
 #define SYS_FACCESSAT  307   /* faccessat(dirfd, path, mode, flags)            */
-#define SYS_SET_ROBUST_LIST 311  /* set_robust_list(head, len): accepted, not walked at exit */
+#define SYS_SET_ROBUST_LIST 311  /* set_robust_list(head, len): walked when the thread exits or execs */
+#define SYS_GET_ROBUST_LIST 312  /* get_robust_list(tid, &head, &len)              */
 #define SYS_UTIMENSAT  320   /* utimensat(dirfd, path, ts[2], flags): mtime only */
 #define SYS_PIPE2      331   /* pipe2(fds, O_CLOEXEC | O_NONBLOCK)             */
+#define SYS_RT_TGSIGQUEUEINFO 335 /* rt_tgsigqueueinfo(tgid, tid, sig, &info)   */
 #define SYS_GETRANDOM  355   /* getrandom(buf, len, flags): never blocks       */
 #define SYS_SOCKET     359   /* the socketcall operations as calls of their own */
 #define SYS_BIND       361
@@ -140,6 +146,7 @@
 #define SYS_CLOCK_GETRES_TIME64 406  /* clock_getres_time64(clock, &ts64)      */
 #define SYS_CLOCK_NANOSLEEP_TIME64 407  /* clock_nanosleep_time64(clock, flags, &req64, &rem64) */
 #define SYS_UTIMENSAT_TIME64 412  /* utimensat with 64-bit timespecs            */
+#define SYS_RT_SIGTIMEDWAIT_TIME64 421 /* rt_sigtimedwait with a 64-bit timespec */
 #define SYS_FUTEX_TIME64 422  /* futex with a 64-bit timespec                  */
 
 /* Table size for the Linux numbers (the highest Linux i386 call is below this). */

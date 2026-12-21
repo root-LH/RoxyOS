@@ -152,6 +152,8 @@ struct pollfd
 /* waitpid() / wait4() options */
 #define WNOHANG   1
 #define WUNTRACED 2     /* also report children stopped by a signal */
+#define WSTOPPED  WUNTRACED
+#define WCONTINUED 8    /* also report children continued by SIGCONT */
 
 /*
  * waitpid() / wait4() status, as on Linux: WEXIT_STATUS(code) for a child
@@ -162,6 +164,7 @@ struct pollfd
 #define WEXIT_STATUS(code) (((code) & 0xFF) << 8)
 #define WTERM_STATUS(sig)  ((sig) & 0x7F)
 #define WSTOP_STATUS(sig)  (0x7F | ((sig) << 8))
+#define WCONT_STATUS       0xFFFF  /* WCONTINUED: the child was continued */
 
 /*
  * stat(): Linux i386 struct stat (the one of system calls 106/108). The
@@ -595,10 +598,50 @@ struct user_desc
 #define FUTEX_WAKE           1
 #define FUTEX_REQUEUE        3
 #define FUTEX_CMP_REQUEUE    4
+#define FUTEX_WAKE_OP        5      /* *addr2 op= oparg; wake on addr, and on addr2 if old cmp cmparg */
 #define FUTEX_WAIT_BITSET    9      /* absolute timeout; the bitset must not be 0 */
 #define FUTEX_WAKE_BITSET    10
 #define FUTEX_PRIVATE_FLAG   128
 #define FUTEX_CLOCK_REALTIME 256
+#define FUTEX_BITSET_MATCH_ANY 0xFFFFFFFF
+
+/* FUTEX_WAKE_OP: val3 = op << 28 | cmp << 24 | oparg << 12 | cmparg (12-bit signed). */
+#define FUTEX_OP_SET  0             /* *addr2 = oparg */
+#define FUTEX_OP_ADD  1
+#define FUTEX_OP_OR   2
+#define FUTEX_OP_ANDN 3             /* &= ~oparg */
+#define FUTEX_OP_XOR  4
+#define FUTEX_OP_OPARG_SHIFT 8      /* or'ed into op: oparg is 1 << oparg */
+#define FUTEX_OP_CMP_EQ 0
+#define FUTEX_OP_CMP_NE 1
+#define FUTEX_OP_CMP_LT 2
+#define FUTEX_OP_CMP_LE 3
+#define FUTEX_OP_CMP_GT 4
+#define FUTEX_OP_CMP_GE 5
+
+/*
+ * Robust futexes (set_robust_list): a thread lists the mutexes it holds.
+ * When it exits or execs, the kernel walks the list (and list_op_pending):
+ * a futex word at entry + futex_offset whose owner (FUTEX_TID_MASK) is the
+ * thread gets FUTEX_OWNER_DIED, keeps FUTEX_WAITERS, and one waiter is
+ * woken. The list is circular: it ends where it comes back to the head.
+ */
+struct robust_list
+{
+    struct robust_list *next;   /* bit 0: a PI futex */
+};
+
+struct robust_list_head
+{
+    struct robust_list list;
+    long futex_offset;
+    struct robust_list *list_op_pending;
+};
+
+#define FUTEX_WAITERS    0x80000000
+#define FUTEX_OWNER_DIED 0x40000000
+#define FUTEX_TID_MASK   0x3FFFFFFF
+#define ROBUST_LIST_LIMIT 2048
 
 /*
  * Start of a program (Linux i386): esp points at argc, then argv[0..argc-1],
@@ -630,7 +673,10 @@ struct user_desc
  * are ignored, SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU stop the process until
  * SIGCONT, and the rest end it: the wait status says which signal
  * (WTERM_STATUS), the exit code is 128 + it. SIGKILL and SIGSTOP cannot be
- * caught, ignored or blocked. Only one of each signal can be pending.
+ * caught, ignored or blocked. Only one of each standard signal (1~31) can
+ * be pending; real-time signals (SIGRTMIN~SIGRTMAX, 32~64) queue, each with
+ * its own siginfo, and come in order (lowest number first, then arrival).
+ * Their default action ends the process.
  */
 #define SIGHUP    1
 #define SIGINT    2     /* Ctrl+C */
@@ -663,13 +709,14 @@ struct user_desc
 #define SIGIO     29
 #define SIGPWR    30
 #define SIGSYS    31
-#define NSIG      32    /* signals are 1 .. NSIG - 1 */
+#define SIGRTMIN  32    /* the kernel's; musl keeps 32~34 for itself (SIGRTMIN() = 35) */
+#define SIGRTMAX  64
+#define NSIG      65    /* signals are 1 .. NSIG - 1 */
 
 /*
  * rt_sigaction / rt_sigprocmask (174/175), the kernel side of sigaction()
  * and sigprocmask(). sigsetsize must be 8: 64 signal bits (bit n - 1 for
- * signal n), of which RoxyOS has the first 31; real-time signals 32~64
- * are accepted by rt_sigaction but never sent.
+ * signal n).
  *
  * A caught signal is delivered on the way back to user mode: the kernel
  * pushes a Linux i386 signal frame on the user stack (struct sigcontext,
@@ -694,7 +741,7 @@ struct user_desc
 #define SA_NOCLDSTOP 0x00000001     /* SIGCHLD: not when a child stops */
 #define SA_NOCLDWAIT 0x00000002     /* SIGCHLD: children are reaped by themselves */
 #define SA_SIGINFO   0x00000004     /* handler(sig, siginfo_t *, ucontext *) */
-#define SA_ONSTACK   0x08000000     /* accepted; there is no sigaltstack */
+#define SA_ONSTACK   0x08000000     /* run the handler on the sigaltstack */
 #define SA_RESTART   0x10000000     /* restart interrupted system calls */
 #define SA_NODEFER   0x40000000     /* do not block the signal in its handler */
 #define SA_RESETHAND 0x80000000     /* back to SIG_DFL once delivered */
@@ -711,6 +758,7 @@ struct k_sigaction
 /* si_code values */
 #define SI_USER     0       /* kill() */
 #define SI_KERNEL   0x80    /* the kernel (Ctrl+C, alarm, a broken pipe) */
+#define SI_QUEUE    (-1)    /* sigqueue() (rt_sigqueueinfo): si_value */
 #define SI_TKILL    (-6)    /* tkill() / tgkill() (raise) */
 #define CLD_EXITED  1       /* SIGCHLD: si_status = exit code */
 #define CLD_KILLED  2       /*          si_status = the signal */
@@ -734,6 +782,7 @@ typedef struct
     {
         int _pad[29];
         struct { int pid; unsigned int uid; } _kill;
+        struct { int pid; unsigned int uid; union { int sival_int; void *sival_ptr; } value; } _rt;
         struct { int pid; unsigned int uid; int status; long utime, stime; } _chld;
         struct { void *addr; } _fault;
     } _sifields;
@@ -743,6 +792,7 @@ typedef struct
 #define si_uid    _sifields._kill.uid
 #define si_status _sifields._chld.status
 #define si_addr   _sifields._fault.addr     /* SIGSEGV, SIGBUS, SIGILL, SIGFPE */
+#define si_value  _sifields._rt.value       /* sigqueue() */
 
 /*
  * The registers when the signal came, in the signal frame (Linux i386
@@ -759,12 +809,33 @@ struct sigcontext
     unsigned int cr2;       /* faulting address (page fault) */
 };
 
+/*
+ * sigaltstack(186): a stack for handlers set with SA_ONSTACK, per thread.
+ * A handler starts at its top unless the thread is on it already. While
+ * on it, it cannot be changed (EPERM). SS_AUTODISARM: a SA_SIGINFO handler
+ * runs with it disabled, and rt_sigreturn brings it back (as Linux, a
+ * handler without SA_SIGINFO leaves it alone).
+ * Kept by fork, cleared by exec and in a new thread.
+ */
+typedef struct
+{
+    void *ss_sp;
+    int ss_flags;           /* SS_ONSTACK (read only), SS_DISABLE */
+    unsigned int ss_size;
+} stack_t;
+
+#define SS_ONSTACK    1
+#define SS_DISABLE    2
+#define SS_AUTODISARM (1u << 31)
+#define MINSIGSTKSZ   2048
+#define SIGSTKSZ      8192
+
 /* The third argument of a SA_SIGINFO handler (Linux i386 struct ucontext). */
 struct ucontext_k
 {
     unsigned long uc_flags;
     struct ucontext_k *uc_link;
-    struct { void *ss_sp; int ss_flags; unsigned int ss_size; } uc_stack;
+    stack_t uc_stack;       /* the sigaltstack when the signal came; rt_sigreturn puts it back */
     struct sigcontext uc_mcontext;
     unsigned int uc_sigmask[2];     /* the mask before the handler (restored by rt_sigreturn) */
 };

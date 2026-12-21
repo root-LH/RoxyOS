@@ -58,44 +58,50 @@ _Static_assert(sizeof(struct sigcontext) == 88, "struct sigcontext must match Li
 /* Flags a handler may change through sigcontext: CF PF AF ZF SF TF DF OF AC RF. */
 #define EFLAGS_USER 0x50DD5
 
-#define SS_DISABLE 2
-
-static uint32_t sig_bit(int sig)
-{
-    return 1u << (sig - 1);
-}
-
 /* SIGKILL and SIGSTOP are never blocked. */
-static void set_mask(process_t *proc, uint32_t low, uint32_t high)
+static void set_mask(process_t *proc, ksigset_t mask)
 {
-    proc->sig_mask[0] = low & ~(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
-    proc->sig_mask[1] = high;
+    proc->sig_mask = mask & ~(SIGBIT(SIGKILL) | SIGBIT(SIGSTOP));
 }
 
-static int is_fault_signal(int sig)
+/* Is sp on proc's sigaltstack? */
+static int on_altstack(const process_t *proc, uint32_t sp)
 {
-    return sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP;
+    return proc->ss_size && sp - proc->ss_sp - 1 < proc->ss_size;  /* (ss_sp, ss_sp + size] */
 }
 
-static void fill_siginfo(siginfo_t *info, int sig, const sig_source_t *src)
+void signal_get_altstack(const process_t *proc, uint32_t sp, stack_t *out)
 {
-    memset(info, 0, sizeof(*info));
-    info->si_signo = sig;
-    info->si_code = src->code;
+    out->ss_sp = (void *)proc->ss_sp;
+    out->ss_size = proc->ss_size;
+    out->ss_flags = !proc->ss_size ? SS_DISABLE
+                  : (int)((on_altstack(proc, sp) ? SS_ONSTACK : 0) | proc->ss_flags);
+}
 
-    if (sig == SIGCHLD && src->code > 0)
+int signal_set_altstack(process_t *proc, uint32_t sp, const stack_t *ss)
+{
+    uint32_t mode = (uint32_t)ss->ss_flags & ~SS_AUTODISARM;
+
+    if (on_altstack(proc, sp))
+        return -EPERM;
+
+    if (mode != 0 && mode != SS_ONSTACK && mode != SS_DISABLE)
+        return -EINVAL;
+
+    if (mode == SS_DISABLE)
     {
-        info->si_pid = (int)src->pid;
-        info->si_status = src->status;
+        proc->ss_sp = proc->ss_size = proc->ss_flags = 0;
+        return 0;
     }
-    else if (is_fault_signal(sig) && src->code > 0)
-    {
-        info->si_addr = (void *)src->addr;
-    }
-    else
-    {
-        info->si_pid = (int)src->pid;
-    }
+
+    if (ss->ss_size < MINSIGSTKSZ)
+        return -ENOMEM;
+
+    proc->ss_sp = (uint32_t)ss->ss_sp;
+    proc->ss_size = ss->ss_size;
+    proc->ss_flags = (uint32_t)ss->ss_flags & SS_AUTODISARM;
+
+    return 0;
 }
 
 static void save_context(struct sigcontext *sc, const registers_t *f, uint32_t fpstate,
@@ -136,20 +142,18 @@ static int setup_frame(process_t *proc, registers_t *f, int sig,
     uint32_t *pd = proc->page_directory;
     uint32_t sp = f->useresp;
     uint32_t fpstate = 0;
-    uint32_t old[2];
     uint8_t fpu[FPU_STATE_SIZE];
+    stack_t altstack;
 
     /* After sigsuspend, the handler returns to the mask from before it. */
-    if (proc->sig_restore_mask)
-    {
-        old[0] = proc->sig_saved_mask[0];
-        old[1] = proc->sig_saved_mask[1];
-    }
-    else
-    {
-        old[0] = proc->sig_mask[0];
-        old[1] = proc->sig_mask[1];
-    }
+    ksigset_t old = proc->sig_restore_mask ? proc->sig_saved_mask : proc->sig_mask;
+    uint32_t old_lo = (uint32_t)old, old_hi = (uint32_t)(old >> 32);
+
+    /* Saved for the handler's rt_sigreturn before the stack is switched (or disarmed). */
+    signal_get_altstack(proc, sp, &altstack);
+
+    if ((act->flags & SA_ONSTACK) && proc->ss_size && !on_altstack(proc, sp))
+        sp = proc->ss_sp + proc->ss_size;
 
     if (fpu_get(proc, fpu))
     {
@@ -175,11 +179,11 @@ static int setup_frame(process_t *proc, registers_t *f, int sig,
         fr.pinfo = sp + __builtin_offsetof(struct rt_sigframe, info);
         fr.puc = sp + __builtin_offsetof(struct rt_sigframe, uc);
         fr.pretcode = restorer ? restorer : sp + __builtin_offsetof(struct rt_sigframe, retcode);
-        fill_siginfo(&fr.info, sig, src);
-        fr.uc.uc_stack.ss_flags = SS_DISABLE;
-        save_context(&fr.uc.uc_mcontext, f, fpstate, old[0], src);
-        fr.uc.uc_sigmask[0] = old[0];
-        fr.uc.uc_sigmask[1] = old[1];
+        process_fill_siginfo(&fr.info, sig, src);
+        fr.uc.uc_stack = altstack;
+        save_context(&fr.uc.uc_mcontext, f, fpstate, old_lo, src);
+        fr.uc.uc_sigmask[0] = old_lo;
+        fr.uc.uc_sigmask[1] = old_hi;
 
         /* mov $SYS_RT_SIGRETURN, %eax; int $0x80 */
         static const uint8_t code[8] = { 0xB8, SYS_RT_SIGRETURN, 0, 0, 0, 0xCD, 0x80, 0 };
@@ -187,6 +191,10 @@ static int setup_frame(process_t *proc, registers_t *f, int sig,
 
         if (copy_to_user(pd, sp, &fr, sizeof(fr)) != 0)
             return -1;
+
+        /* As Linux: only an rt frame disarms, since only rt_sigreturn puts it back. */
+        if (proc->ss_flags & SS_AUTODISARM)
+            proc->ss_sp = proc->ss_size = proc->ss_flags = 0;
 
         f->eax = (uint32_t)sig;
         f->edx = fr.pinfo;
@@ -201,8 +209,8 @@ static int setup_frame(process_t *proc, registers_t *f, int sig,
         memset(&fr, 0, sizeof(fr));
         fr.sig = sig;
         fr.pretcode = restorer ? restorer : sp + __builtin_offsetof(struct sigframe, retcode);
-        save_context(&fr.sc, f, fpstate, old[0], src);
-        fr.extramask = old[1];
+        save_context(&fr.sc, f, fpstate, old_lo, src);
+        fr.extramask = old_hi;
 
         /* pop %eax; mov $SYS_SIGRETURN, %eax; int $0x80 */
         static const uint8_t code[8] = { 0x58, 0xB8, SYS_SIGRETURN, 0, 0, 0, 0xCD, 0x80 };
@@ -224,8 +232,8 @@ static int setup_frame(process_t *proc, registers_t *f, int sig,
 
     /* The handler runs with sa_mask, and its own signal unless SA_NODEFER. */
     proc->sig_restore_mask = 0;
-    set_mask(proc, old[0] | act->mask[0] | ((act->flags & SA_NODEFER) ? 0 : sig_bit(sig)),
-             old[1] | act->mask[1]);
+    set_mask(proc, old | act->mask[0] | ((ksigset_t)act->mask[1] << 32) |
+                   ((act->flags & SA_NODEFER) ? 0 : SIGBIT(sig)));
 
     if (act->flags & SA_RESETHAND)
         memset(&G(proc)->sig_actions[sig], 0, sizeof(G(proc)->sig_actions[sig]));
@@ -287,7 +295,7 @@ registers_t *signal_deliver(registers_t *frame)
     if (proc->sig_restore_mask)
     {
         proc->sig_restore_mask = 0;
-        set_mask(proc, proc->sig_saved_mask[0], proc->sig_saved_mask[1]);
+        set_mask(proc, proc->sig_saved_mask);
     }
 
     /* Stopped or ended just now: run someone else. */
@@ -376,7 +384,12 @@ int32_t signal_sigreturn(registers_t *f, int rt)
               restore_context(proc, f, &fr.uc.uc_mcontext) != 0;
 
         if (!bad)
-            set_mask(proc, fr.uc.uc_sigmask[0], fr.uc.uc_sigmask[1]);
+        {
+            set_mask(proc, fr.uc.uc_sigmask[0] | ((ksigset_t)fr.uc.uc_sigmask[1] << 32));
+
+            /* The sigaltstack as it was (Linux restore_altstack; errors are ignored). */
+            signal_set_altstack(proc, f->useresp, &fr.uc.uc_stack);
+        }
     }
     else
     {
@@ -386,7 +399,7 @@ int32_t signal_sigreturn(registers_t *f, int rt)
               restore_context(proc, f, &fr.sc) != 0;
 
         if (!bad)
-            set_mask(proc, fr.sc.oldmask, fr.extramask);
+            set_mask(proc, fr.sc.oldmask | ((ksigset_t)fr.extramask << 32));
     }
 
     if (bad)

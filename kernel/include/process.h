@@ -22,7 +22,21 @@ typedef struct
     uint32_t pid;       /* sender, or the child for SIGCHLD */
     int status;         /* SIGCHLD: exit code or signal */
     uint32_t addr;      /* faults: the address */
+    uint32_t value;     /* sigqueue(): si_value */
 } sig_source_t;
+
+/* A queued real-time signal (a pool in kernel/process.c). */
+typedef struct sigq
+{
+    struct sigq *next;
+    int sig;
+    sig_source_t src;
+} sigq_t;
+
+/* A signal set: bit n - 1 is signal n (1~64), as in the kernel's sigset_t. */
+typedef uint64_t ksigset_t;
+
+#define SIGBIT(sig) (1ull << ((sig) - 1))
 
 typedef enum
 {
@@ -121,20 +135,29 @@ typedef struct process
     int term_sig;
 
     /*
-     * Signals (kernel/signal.c, abi.h). Bit n - 1 of a mask is signal n.
-     * A signal that is caught or blocked waits in sig_pending (one of each)
-     * with what sig_info says about it, and is delivered on the way back
-     * to user mode (signal_deliver). sig_mask[1] holds the real-time
-     * signals 33~64, which never come.
+     * Signals (kernel/signal.c, abi.h). Bit n - 1 of a set is signal n.
+     * A signal that is caught or blocked waits in sig_pending until it is
+     * delivered on the way back to user mode (signal_deliver): a standard
+     * one (1~31) once, with what sig_info says about it, a real-time one
+     * (32~64) once per sending, each in sig_queue (oldest first).
      */
     struct k_sigaction sig_actions[NSIG];
-    uint32_t sig_mask[2];
-    uint32_t sig_pending;
-    sig_source_t sig_info[NSIG];
+    ksigset_t sig_mask;
+    ksigset_t sig_pending;
+    sig_source_t sig_info[SIGRTMIN];
+    sigq_t *sig_queue;
 
     /* rt_sigsuspend: the mask to put back once a handler has run. */
-    uint32_t sig_saved_mask[2];
+    ksigset_t sig_saved_mask;
     int sig_restore_mask;
+
+    /* rt_sigtimedwait: the signals this thread waits for (they wake it though blocked). */
+    ksigset_t sig_waitset;
+
+    /* sigaltstack (per thread): ss_flags 0 = in use, SS_DISABLE = none; SS_AUTODISARM kept. */
+    uint32_t ss_sp;
+    uint32_t ss_size;
+    uint32_t ss_flags;
 
     /* ITIMER_REAL (setitimer, alarm): SIGALRM at tick itimer_deadline (0 = off), then every itimer_interval ticks. */
     uint32_t itimer_deadline;
@@ -155,6 +178,7 @@ typedef struct process
     int stopped;            /* frozen by stop_sig */
     int stop_sig;
     int stop_reported;      /* waitpid(WUNTRACED) has returned this stop */
+    int cont_pending;       /* leader: continued, not yet returned by waitpid(WCONTINUED) */
 
     /* File descriptors (see file.h); closed when the process exits. */
     struct file *files[PROCESS_MAX_FD];
@@ -185,9 +209,13 @@ typedef struct process
      */
     uint32_t clear_child_tid;
 
-    /* futex wait (kernel/futex.c): what this thread sleeps on. */
+    /* futex wait (kernel/futex.c): what this thread sleeps on, and FUTEX_WAIT_BITSET's bits. */
     uint32_t *futex_pd;
     uint32_t futex_addr;
+    uint32_t futex_bitset;
+
+    /* set_robust_list(): the user address of the thread's robust_list_head, 0 = none. */
+    uint32_t robust_list;
 
 } process_t;
 
@@ -268,8 +296,36 @@ int process_wait(process_t *child);
  */
 void process_fault_signal(process_t *proc, int sig, int code, uint32_t addr);
 
-/* exec: handlers go back to SIG_DFL, except ignored signals (the mask stays). */
+/*
+ * exec: handlers go back to SIG_DFL, except ignored signals (the mask
+ * stays); the sigaltstack is gone.
+ */
 void process_reset_signals(process_t *proc);
+
+/*
+ * rt_sigqueueinfo / rt_tgsigqueueinfo: sig with the sender's siginfo
+ * (code, pid, value) to process tgid (tid 0) or its thread tid. -EAGAIN
+ * if a real-time signal cannot be queued, -ESRCH, -EINVAL.
+ */
+int process_queue_signal(int tgid, int tid, int sig, const sig_source_t *src);
+
+/*
+ * rt_sigtimedwait: takes the lowest signal of set pending on proc, as if
+ * delivered (its siginfo in *out). Returns it, or 0 if none. Interrupts off.
+ */
+int process_take_signal_in(process_t *proc, ksigset_t set, siginfo_t *out);
+
+/* siginfo_t for a signal taken from the pending set. */
+void process_fill_siginfo(siginfo_t *info, int sig, const sig_source_t *src);
+
+/* Drops sig from every thread of proc's group (now ignored). Interrupts off. */
+void process_discard_signal(process_t *proc, int sig);
+
+/*
+ * A thread exits or execs: its robust futexes (set_robust_list) are
+ * marked FUTEX_OWNER_DIED and a waiter on each is woken.
+ */
+void process_exit_robust_list(process_t *proc);
 
 /* The lowest pending signal proc does not block (what it gets next), 0 if none. */
 int process_next_signal(process_t *proc);
@@ -352,6 +408,9 @@ uint32_t process_brk(process_t *proc, uint32_t addr);
  * is reset to 0. Returns 0 or -errno.
  */
 int process_set_thread_area(process_t *proc, registers_t *frame, struct user_desc *desc);
+
+/* get_thread_area(): desc->entry_number's TLS segment of proc. 0 or -EINVAL. */
+int process_get_thread_area(process_t *proc, struct user_desc *desc);
 
 /* A new program image starts without TLS segments (exec). */
 void process_clear_tls(process_t *proc, registers_t *frame);

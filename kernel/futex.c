@@ -24,7 +24,7 @@ static int read_word(uint32_t *pd, uint32_t addr, uint32_t *out)
     return copy_from_user(pd, out, addr, sizeof(*out)) == 0 ? 0 : -EFAULT;
 }
 
-int futex_wait(uint32_t *pd, uint32_t addr, uint32_t val, uint32_t ticks)
+int futex_wait(uint32_t *pd, uint32_t addr, uint32_t val, uint32_t ticks, uint32_t bitset)
 {
     process_t *self = process_current();
     uint32_t cur;
@@ -43,6 +43,7 @@ int futex_wait(uint32_t *pd, uint32_t addr, uint32_t val, uint32_t ticks)
 
     self->futex_pd = pd;
     self->futex_addr = addr;
+    self->futex_bitset = bitset;
 
     int r = ticks ? wait_queue_sleep_timeout(bucket(pd, addr), 1, ticks)
                   : wait_queue_sleep(bucket(pd, addr), 1);
@@ -71,10 +72,11 @@ static void unlink_waiter(wait_queue_t *wq, process_t *proc)
 }
 
 /*
- * Wakes up to n waiters on (pd, addr), then moves up to n2 more to addr2
- * (to2 != 0). Returns woken + moved. Interrupts off.
+ * Wakes up to n waiters on (pd, addr) whose bitset meets bitset, then
+ * (move) moves up to n2 more to addr2. Returns woken + moved. Interrupts off.
  */
-static int wake_and_move(uint32_t *pd, uint32_t addr, int n, uint32_t addr2, int n2, int move)
+static int wake_and_move(uint32_t *pd, uint32_t addr, int n, uint32_t addr2, int n2, int move,
+                         uint32_t bitset)
 {
     wait_queue_t *wq = bucket(pd, addr);
     process_t *proc = wq->head;
@@ -84,7 +86,7 @@ static int wake_and_move(uint32_t *pd, uint32_t addr, int n, uint32_t addr2, int
     {
         process_t *next = proc->wait_next;
 
-        if (proc->futex_pd == pd && proc->futex_addr == addr)
+        if (proc->futex_pd == pd && proc->futex_addr == addr && (proc->futex_bitset & bitset))
         {
             unlink_waiter(wq, proc);
 
@@ -117,11 +119,16 @@ static int wake_and_move(uint32_t *pd, uint32_t addr, int n, uint32_t addr2, int
 
 int futex_wake(uint32_t *pd, uint32_t addr, int n)
 {
+    return futex_wake_bitset(pd, addr, n, FUTEX_BITSET_MATCH_ANY);
+}
+
+int futex_wake_bitset(uint32_t *pd, uint32_t addr, int n, uint32_t bitset)
+{
     if (addr & 3)
         return -EINVAL;
 
     uint32_t flags = irq_save();
-    int woken = wake_and_move(pd, addr, n, 0, 0, 0);
+    int woken = wake_and_move(pd, addr, n, 0, 0, 0, bitset);
 
     irq_restore(flags);
 
@@ -151,9 +158,84 @@ int futex_requeue(uint32_t *pd, uint32_t addr, int n, uint32_t addr2, int n2,
         }
     }
 
-    int r = wake_and_move(pd, addr, n, addr2, n2, 1);
+    int r = wake_and_move(pd, addr, n, addr2, n2, 1, FUTEX_BITSET_MATCH_ANY);
 
     irq_restore(flags);
 
     return r;
+}
+
+/* A 12-bit field of FUTEX_WAKE_OP's val3, sign-extended. */
+static int32_t op_field(uint32_t v)
+{
+    return (int32_t)(v << 20) >> 20;
+}
+
+int futex_wake_op(uint32_t *pd, uint32_t addr, int n, uint32_t addr2, int n2, uint32_t val3)
+{
+    uint32_t op = (val3 >> 28) & 0xF, cmp = (val3 >> 24) & 0xF;
+    int32_t oparg = op_field(val3 >> 12), cmparg = op_field(val3);
+
+    if ((addr & 3) || (addr2 & 3))
+        return -EINVAL;
+
+    if (op & FUTEX_OP_OPARG_SHIFT)
+    {
+        if ((uint32_t)oparg > 31)
+            return -EINVAL;
+
+        oparg = (int32_t)(1u << oparg);
+        op &= ~FUTEX_OP_OPARG_SHIFT;
+    }
+
+    if (op > FUTEX_OP_XOR || cmp > FUTEX_OP_CMP_GE)
+        return -ENOSYS;
+
+    /* One CPU, interrupts off: the read-modify-write of *addr2 is atomic. */
+    uint32_t flags = irq_save();
+    uint32_t old, now;
+    int err = read_word(pd, addr2, &old);
+
+    if (err == 0)
+    {
+        switch (op)
+        {
+            case FUTEX_OP_SET:  now = (uint32_t)oparg; break;
+            case FUTEX_OP_ADD:  now = old + (uint32_t)oparg; break;
+            case FUTEX_OP_OR:   now = old | (uint32_t)oparg; break;
+            case FUTEX_OP_ANDN: now = old & ~(uint32_t)oparg; break;
+            default:            now = old ^ (uint32_t)oparg; break;
+        }
+
+        if (copy_to_user(pd, addr2, &now, sizeof(now)) != 0)
+            err = -EFAULT;
+    }
+
+    if (err != 0)
+    {
+        irq_restore(flags);
+        return err;
+    }
+
+    int32_t o = (int32_t)old;
+    int hit;
+
+    switch (cmp)
+    {
+        case FUTEX_OP_CMP_EQ: hit = o == cmparg; break;
+        case FUTEX_OP_CMP_NE: hit = o != cmparg; break;
+        case FUTEX_OP_CMP_LT: hit = o < cmparg; break;
+        case FUTEX_OP_CMP_LE: hit = o <= cmparg; break;
+        case FUTEX_OP_CMP_GT: hit = o > cmparg; break;
+        default:              hit = o >= cmparg; break;
+    }
+
+    int woken = wake_and_move(pd, addr, n, 0, 0, 0, FUTEX_BITSET_MATCH_ANY);
+
+    if (hit)
+        woken += wake_and_move(pd, addr2, n2, 0, 0, 0, FUTEX_BITSET_MATCH_ANY);
+
+    irq_restore(flags);
+
+    return woken;
 }

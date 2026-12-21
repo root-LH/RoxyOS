@@ -429,6 +429,57 @@ uint32_t vmm_user_page_count(uint32_t *pd)
     return count;
 }
 
+int vmm_next_region(uint32_t *pd, uint32_t *start, uint32_t *end, uint32_t *flags)
+{
+    const uint32_t keep = PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE;
+    uint32_t addr = *start & ~(PAGE_SIZE - 1);
+    uint32_t first = 0, bits = 0;
+    int found = 0;
+
+    while (addr >= USER_SPACE_START && addr < USER_SPACE_END)
+    {
+        uint32_t pde = pd[addr >> 22];
+
+        if (!(pde & PAGE_PRESENT))
+        {
+            if (found)
+                break;
+
+            addr = (addr & ~0x3FFFFFu) + 0x400000;   /* the next page table */
+            continue;
+        }
+
+        uint32_t pte = ((uint32_t *)P2V(ENTRY_ADDR(pde)))[(addr >> 12) & 0x3FF] & keep;
+
+        if (found ? pte != bits : !(pte & PAGE_PRESENT))
+        {
+            if (found)
+                break;
+
+            addr += PAGE_SIZE;
+            continue;
+        }
+
+        if (!found)
+        {
+            found = 1;
+            first = addr;
+            bits = pte;
+        }
+
+        addr += PAGE_SIZE;
+    }
+
+    if (!found)
+        return 0;
+
+    *start = first;
+    *end = addr;
+    *flags = bits;
+
+    return 1;
+}
+
 void vmm_switch(uint32_t *pd)
 {
     if (!pd)

@@ -695,6 +695,10 @@ int elf_exec(registers_t *frame, const char *path, const exec_args_t *args)
     }
 
     process_t *group = G(proc);     /* may be an exited leader: it still owns the process */
+
+    /* Robust futexes the old image holds are released in it, as on Linux. */
+    process_exit_robust_list(proc);
+
     uint32_t *old_pd = proc->page_directory;
 
     proc->page_directory = group->page_directory = img.pd;

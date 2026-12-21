@@ -105,7 +105,7 @@ static int catches(process_t *proc, int sig)
     void (*handler)(int) = G(proc)->sig_actions[sig].handler;
 
     return handler != SIG_DFL && handler != SIG_IGN &&
-           !(proc->sig_mask[0] & (1u << (sig - 1)));
+           !(proc->sig_mask & SIGBIT(sig));
 }
 
 /*

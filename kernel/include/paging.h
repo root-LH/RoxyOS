@@ -104,6 +104,13 @@ void vmm_unmap_range(uint32_t *pd, uint32_t start, uint32_t len);
 /* Pages mapped in the user half of pd (all of them are in memory: no swap). */
 uint32_t vmm_user_page_count(uint32_t *pd);
 
+/*
+ * /proc/<pid>/maps: the first run of mapped user pages at or after
+ * *start with the same PAGE_USER / PAGE_WRITABLE bits: [*start, *end)
+ * and those bits (with PAGE_PRESENT) in *flags. Returns 0 if none.
+ */
+int vmm_next_region(uint32_t *pd, uint32_t *start, uint32_t *end, uint32_t *flags);
+
 /* Loads pd into CR3 if it is not already active. */
 void vmm_switch(uint32_t *pd);
 

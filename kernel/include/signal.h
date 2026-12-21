@@ -2,6 +2,7 @@
 #define SIGNAL_H
 
 #include "isr.h"
+#include "process.h"
 
 /*
  * Called on every way back to user mode (int 0x80, IRQs, exceptions) with
@@ -19,5 +20,14 @@ registers_t *signal_deliver(registers_t *frame);
  * process with SIGSEGV if the frame is not valid.
  */
 int32_t signal_sigreturn(registers_t *f, int rt);
+
+/* sigaltstack: proc's alternate stack as seen from user stack pointer sp. */
+void signal_get_altstack(const process_t *proc, uint32_t sp, stack_t *out);
+
+/*
+ * sigaltstack: sets proc's alternate stack (or disables it). -EPERM while
+ * sp is on it, -EINVAL for bad flags, -ENOMEM if smaller than MINSIGSTKSZ.
+ */
+int signal_set_altstack(process_t *proc, uint32_t sp, const stack_t *ss);
 
 #endif

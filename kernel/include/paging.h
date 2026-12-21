@@ -9,14 +9,30 @@
 #define PAGE_PWT        0x8     /* write-through */
 #define PAGE_PCD        0x10    /* cache disabled (device registers) */
 
+/*
+ * Page tables are walked level by level (PT_LEVELS, PT_ENTRIES per table,
+ * 4 KB pages): 2 levels of 1024 32-bit entries on i386, 4 of 512 64-bit
+ * ones on x86-64. Level 0 holds the page entries, level PT_LEVELS - 1 is
+ * the root. Code outside paging.c sees only the root (pte_t *, "the
+ * address space") and the PAGE_* bits of a page entry.
+ */
+typedef uint32_t pte_t;
+
+#define PT_LEVELS   2
+#define PT_ENTRIES  1024
+#define PT_SHIFT(level)     (12 + 10 * (level))     /* log2 of what one entry of level covers */
+#define PT_INDEX(v, level)  (((uintptr_t)(v) >> PT_SHIFT(level)) & (PT_ENTRIES - 1))
+#define PTE_ADDR(e)         ((phys_addr_t)(e) & ~(phys_addr_t)0xFFF)
+
 #define KERNEL_VIRTUAL_BASE 0xC0000000
-#define V2P(virt) ((uint32_t)(virt) - KERNEL_VIRTUAL_BASE)
-#define P2V(phys) ((uint32_t)(phys) + KERNEL_VIRTUAL_BASE)
+#define V2P(virt) ((uintptr_t)(virt) - KERNEL_VIRTUAL_BASE)
+#define P2V(phys) ((uintptr_t)(phys) + KERNEL_VIRTUAL_BASE)
 
 /* Physical memory [0, KERNEL_PHYS_MAP_SIZE) is mapped at KERNEL_VIRTUAL_BASE. */
 #define KERNEL_PHYS_MAP_SIZE (128 * 1024 * 1024)
 
-#define KERNEL_PDE_START  (KERNEL_VIRTUAL_BASE >> 22)   /* 768 */
+/* First root entry of the kernel half, which every address space shares. */
+#define KERNEL_ROOT_FIRST PT_INDEX(KERNEL_VIRTUAL_BASE, PT_LEVELS - 1)   /* 768 */
 
 /*
  * User address space layout (per process):
@@ -46,7 +62,7 @@
 /* The heap (brk) starts after the ELF image and stops where the mmap area begins. */
 #define USER_HEAP_LIMIT    USER_MMAP_BASE
 
-#define PAGE_ALIGN_UP(x)   (((uint32_t)(x) + 4095) & ~4095u)
+#define PAGE_ALIGN_UP(x)   (((uintptr_t)(x) + 4095) & ~(uintptr_t)4095)
 
 void paging_init(void);
 
@@ -54,95 +70,92 @@ void paging_init(void);
  * Kernel-half helpers (shared by every process). map_page panics on failure.
  * unmap_page returns the frame that was mapped (0 if none); it does not free it.
  */
-void map_page(uint32_t virt_addr, uint32_t phys_addr, uint32_t flags);
-uint32_t unmap_page(uint32_t virt_addr);
+void map_page(uintptr_t virt, phys_addr_t phys, uint32_t flags);
+phys_addr_t unmap_page(uintptr_t virt);
 
-/* Translates virt in the active directory. Returns 0 and sets *phys, or -1. */
-int get_physaddr(uint32_t virt_addr, uint32_t *phys);
+/* Translates virt in the active address space. Returns 0 and sets *phys, or -1. */
+int get_physaddr(uintptr_t virt, phys_addr_t *phys);
 
-/* Page directories are referenced by their kernel virtual address. */
-uint32_t *vmm_kernel_directory(void);
-uint32_t *vmm_current_directory(void);
+/* Address spaces are referenced by the kernel virtual address of their root table. */
+pte_t *vmm_kernel_directory(void);
+pte_t *vmm_current_directory(void);
 
-/* New directory: kernel half shared with the kernel directory, user half empty. */
-uint32_t *vmm_create_address_space(void);
+/* New address space: kernel half shared with the kernel's, user half empty. */
+pte_t *vmm_create_address_space(void);
 
-/* New directory whose user half is a private copy of src's (for fork). */
-uint32_t *vmm_clone_address_space(uint32_t *src);
+/* New address space whose user half is a private copy of src's (for fork). */
+pte_t *vmm_clone_address_space(pte_t *src);
 
-/* Frees every user page, user page table and the directory itself. */
-void vmm_destroy_address_space(uint32_t *pd);
+/* Frees every user page, user page table and the root itself. */
+void vmm_destroy_address_space(pte_t *pd);
 
 /* Maps virt -> phys in pd. Returns 0 on success, -1 if out of memory. */
-int vmm_map(uint32_t *pd, uint32_t virt, uint32_t phys, uint32_t flags);
+int vmm_map(pte_t *pd, uintptr_t virt, phys_addr_t phys, uint32_t flags);
 
 /*
  * Removes the mapping for virt and returns the frame it pointed to (0 if it
  * was not mapped). The frame is not freed. An empty user page table is freed.
  */
-uint32_t vmm_unmap(uint32_t *pd, uint32_t virt);
+phys_addr_t vmm_unmap(pte_t *pd, uintptr_t virt);
 
 /* Translates virt in pd. Returns 0 and sets *phys (with page offset), or -1. */
-int vmm_get_physaddr(uint32_t *pd, uint32_t virt, uint32_t *phys);
+int vmm_get_physaddr(pte_t *pd, uintptr_t virt, phys_addr_t *phys);
 
-/* Returns the PTE for virt (0 if no page table / not present). */
-uint32_t vmm_get_pte(uint32_t *pd, uint32_t virt);
+/* Returns the page entry for virt (0 if no page table / not present). */
+pte_t vmm_get_pte(pte_t *pd, uintptr_t virt);
 
 /*
  * Highest start address of len (page-aligned) unmapped bytes inside
  * [lo, hi) of pd, or 0 if there is no such gap. Page tables that are
  * not there are skipped whole, so a mostly empty area is quick.
  */
-uint32_t vmm_find_free(uint32_t *pd, uint32_t lo, uint32_t hi, uint32_t len);
+uaddr_t vmm_find_free(pte_t *pd, uaddr_t lo, uaddr_t hi, size_t len);
 
 /*
  * Unmaps every page of [start, start + len) (page-aligned) in pd and
  * frees the frames. Unmapped pages are skipped.
  */
-void vmm_unmap_range(uint32_t *pd, uint32_t start, uint32_t len);
+void vmm_unmap_range(pte_t *pd, uaddr_t start, size_t len);
 
 /* Pages mapped in the user half of pd (all of them are in memory: no swap). */
-uint32_t vmm_user_page_count(uint32_t *pd);
+size_t vmm_user_page_count(pte_t *pd);
 
 /*
  * /proc/<pid>/maps: the first run of mapped user pages at or after
  * *start with the same PAGE_USER / PAGE_WRITABLE bits: [*start, *end)
  * and those bits (with PAGE_PRESENT) in *flags. Returns 0 if none.
  */
-int vmm_next_region(uint32_t *pd, uint32_t *start, uint32_t *end, uint32_t *flags);
+int vmm_next_region(pte_t *pd, uaddr_t *start, uaddr_t *end, uint32_t *flags);
 
 /* Loads pd into CR3 if it is not already active. */
-void vmm_switch(uint32_t *pd);
+void vmm_switch(pte_t *pd);
 
 /*
  * Checks that [addr, addr+len) lies in user space and every page is mapped
  * user-accessible (and writable when write != 0). Returns 1 if OK.
  */
-int vmm_user_range_ok(uint32_t *pd, uint32_t addr, uint32_t len, int write);
+int vmm_user_range_ok(pte_t *pd, uaddr_t addr, size_t len, int write);
 
 /*
  * Grows the user stack of pd to cover addr: maps a zeroed, writable page
  * there if addr is in the stack area and not mapped yet. Returns 1 if a
  * page was mapped, 0 if addr is not a missing stack page, -1 if out of memory.
  */
-int vmm_grow_stack(uint32_t *pd, uint32_t addr);
-
-/* Returns the length of a NUL-terminated user string (< max), or -1 if invalid. */
-int vmm_user_strlen(uint32_t *pd, const char *str, uint32_t max);
+int vmm_grow_stack(pte_t *pd, uaddr_t addr);
 
 /*
  * Copy between the kernel and the user half of pd (which need not be the
- * active directory). Every user page must be mapped user-accessible, and
- * writable for copy_to_user (missing stack pages are grown on the way).
- * Return 0, or -1 if any page is not.
+ * active address space). Every user page must be mapped user-accessible,
+ * and writable for copy_to_user (missing stack pages are grown on the
+ * way). Return 0, or -1 if any page is not.
  */
-int copy_from_user(uint32_t *pd, void *dst, uint32_t src, uint32_t len);
-int copy_to_user(uint32_t *pd, uint32_t dst, const void *src, uint32_t len);
+int copy_from_user(pte_t *pd, void *dst, uaddr_t src, size_t len);
+int copy_to_user(pte_t *pd, uaddr_t dst, const void *src, size_t len);
 
 /*
  * Copies a NUL-terminated user string into dst (size bytes). Returns its
  * length, or -1 if a page is not accessible or no NUL fits in size.
  */
-int strncpy_from_user(uint32_t *pd, char *dst, uint32_t src, uint32_t size);
+int strncpy_from_user(pte_t *pd, char *dst, uaddr_t src, size_t size);
 
 #endif

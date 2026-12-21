@@ -15,16 +15,16 @@
  * EACCES for a write-only fd, ENODEV for a device or directory, EINVAL,
  * ENOMEM, EIO).
  */
-int32_t process_mmap(process_t *proc, uint32_t addr, uint32_t len, uint32_t prot,
-                     uint32_t flags, int fd, uint32_t pgoff);
+long process_mmap(process_t *proc, uaddr_t addr, size_t len, uint32_t prot,
+                  uint32_t flags, int fd, uint32_t pgoff);
 
 /* munmap(): unmaps [addr, addr + len) of user space below the stack (unmapped pages are skipped). */
-int32_t process_munmap(process_t *proc, uint32_t addr, uint32_t len);
+long process_munmap(process_t *proc, uaddr_t addr, size_t len);
 
 /*
  * mprotect(): new protection for every page of [addr, addr + len);
  * -ENOMEM (and nothing changed) if any of them is not mapped.
  */
-int32_t process_mprotect(process_t *proc, uint32_t addr, uint32_t len, uint32_t prot);
+long process_mprotect(process_t *proc, uaddr_t addr, size_t len, uint32_t prot);
 
 #endif

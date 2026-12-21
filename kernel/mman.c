@@ -17,9 +17,9 @@
  * Without NX, PROT_READ and PROT_EXEC mean the same.
  */
 
-static int user_range(uint32_t start, uint32_t len)
+static int user_range(uaddr_t start, size_t len)
 {
-    uint32_t end = start + len;
+    uaddr_t end = start + len;
 
     return end > start && start >= USER_SPACE_START && end <= USER_STACK_BOTTOM;
 }
@@ -37,12 +37,12 @@ static uint32_t prot_flags(uint32_t prot)
  * the file's bytes from offset on; past its end stays zero. On failure
  * none stay mapped.
  */
-static int map_pages(uint32_t *pd, uint32_t start, uint32_t len, uint32_t flags,
+static int map_pages(pte_t *pd, uaddr_t start, size_t len, uint32_t flags,
                      inode_t *inode, uint32_t offset)
 {
-    for (uint32_t off = 0; off < len; off += PAGE_SIZE)
+    for (size_t off = 0; off < len; off += PAGE_SIZE)
     {
-        uint32_t frame = (uint32_t)pmm_alloc_frame();
+        phys_addr_t frame = (phys_addr_t)pmm_alloc_frame();
 
         if (frame)
         {
@@ -69,10 +69,10 @@ static int map_pages(uint32_t *pd, uint32_t start, uint32_t len, uint32_t flags,
     return 0;
 }
 
-int32_t process_mmap(process_t *proc, uint32_t addr, uint32_t len, uint32_t prot,
-                     uint32_t flags, int fd, uint32_t pgoff)
+long process_mmap(process_t *proc, uaddr_t addr, size_t len, uint32_t prot,
+                  uint32_t flags, int fd, uint32_t pgoff)
 {
-    uint32_t *pd = proc->page_directory;
+    pte_t *pd = proc->page_directory;
     inode_t *inode = 0;
 
     if (len == 0 || (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)))
@@ -81,7 +81,7 @@ int32_t process_mmap(process_t *proc, uint32_t addr, uint32_t len, uint32_t prot
     len = PAGE_ALIGN_UP(len);
 
     if (len == 0)
-        return -ENOMEM;     /* rounded past 4 GB */
+        return -ENOMEM;     /* rounded past the top */
 
     uint32_t type = flags & (MAP_SHARED | MAP_PRIVATE);
 
@@ -121,7 +121,7 @@ int32_t process_mmap(process_t *proc, uint32_t addr, uint32_t len, uint32_t prot
     if (len / PAGE_SIZE > pmm_free_frame_count())
         return -ENOMEM;
 
-    uint32_t start;
+    uaddr_t start;
 
     if (flags & MAP_FIXED)
     {
@@ -152,12 +152,12 @@ int32_t process_mmap(process_t *proc, uint32_t addr, uint32_t len, uint32_t prot
 
     int err = map_pages(pd, start, len, prot_flags(prot), inode, pgoff * PAGE_SIZE);
 
-    return err ? err : (int32_t)start;
+    return err ? err : (long)start;
 }
 
-int32_t process_mprotect(process_t *proc, uint32_t addr, uint32_t len, uint32_t prot)
+long process_mprotect(process_t *proc, uaddr_t addr, size_t len, uint32_t prot)
 {
-    uint32_t *pd = proc->page_directory;
+    pte_t *pd = proc->page_directory;
 
     if ((addr & (PAGE_SIZE - 1)) || (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)))
         return -EINVAL;
@@ -171,21 +171,21 @@ int32_t process_mprotect(process_t *proc, uint32_t addr, uint32_t len, uint32_t 
         return -ENOMEM;
 
     /* All or nothing: every page must be mapped. */
-    for (uint32_t off = 0; off < len; off += PAGE_SIZE)
+    for (size_t off = 0; off < len; off += PAGE_SIZE)
         if (!vmm_get_pte(pd, addr + off))
             return -ENOMEM;
 
-    for (uint32_t off = 0; off < len; off += PAGE_SIZE)
+    for (size_t off = 0; off < len; off += PAGE_SIZE)
     {
-        uint32_t pte = vmm_get_pte(pd, addr + off);
+        pte_t pte = vmm_get_pte(pd, addr + off);
 
-        vmm_map(pd, addr + off, pte & ~(PAGE_SIZE - 1), prot_flags(prot));
+        vmm_map(pd, addr + off, PTE_ADDR(pte), prot_flags(prot));
     }
 
     return 0;
 }
 
-int32_t process_munmap(process_t *proc, uint32_t addr, uint32_t len)
+long process_munmap(process_t *proc, uaddr_t addr, size_t len)
 {
     if ((addr & (PAGE_SIZE - 1)) || len == 0)
         return -EINVAL;

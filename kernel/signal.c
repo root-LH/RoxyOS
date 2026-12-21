@@ -65,12 +65,12 @@ static void set_mask(process_t *proc, ksigset_t mask)
 }
 
 /* Is sp on proc's sigaltstack? */
-static int on_altstack(const process_t *proc, uint32_t sp)
+static int on_altstack(const process_t *proc, uaddr_t sp)
 {
     return proc->ss_size && sp - proc->ss_sp - 1 < proc->ss_size;  /* (ss_sp, ss_sp + size] */
 }
 
-void signal_get_altstack(const process_t *proc, uint32_t sp, stack_t *out)
+void signal_get_altstack(const process_t *proc, uaddr_t sp, stack_t *out)
 {
     out->ss_sp = (void *)proc->ss_sp;
     out->ss_size = proc->ss_size;
@@ -78,7 +78,7 @@ void signal_get_altstack(const process_t *proc, uint32_t sp, stack_t *out)
                   : (int)((on_altstack(proc, sp) ? SS_ONSTACK : 0) | proc->ss_flags);
 }
 
-int signal_set_altstack(process_t *proc, uint32_t sp, const stack_t *ss)
+int signal_set_altstack(process_t *proc, uaddr_t sp, const stack_t *ss)
 {
     uint32_t mode = (uint32_t)ss->ss_flags & ~SS_AUTODISARM;
 
@@ -97,7 +97,7 @@ int signal_set_altstack(process_t *proc, uint32_t sp, const stack_t *ss)
     if (ss->ss_size < MINSIGSTKSZ)
         return -ENOMEM;
 
-    proc->ss_sp = (uint32_t)ss->ss_sp;
+    proc->ss_sp = (uaddr_t)ss->ss_sp;
     proc->ss_size = ss->ss_size;
     proc->ss_flags = (uint32_t)ss->ss_flags & SS_AUTODISARM;
 
@@ -139,8 +139,8 @@ static void save_context(struct sigcontext *sc, const registers_t *f, uint32_t f
 static int setup_frame(process_t *proc, registers_t *f, int sig,
                        const struct k_sigaction *act, const sig_source_t *src)
 {
-    uint32_t *pd = proc->page_directory;
-    uint32_t sp = f->useresp;
+    pte_t *pd = proc->page_directory;
+    uint32_t sp = frame_user_sp(f);     /* an i386 frame: 32-bit addresses */
     uint32_t fpstate = 0;
     uint8_t fpu[FPU_STATE_SIZE];
     stack_t altstack;
@@ -257,7 +257,7 @@ registers_t *signal_deliver(registers_t *frame)
 {
     process_t *proc = process_current();
 
-    if (!proc || proc->type != PROCESS_USER || (frame->cs & 3) != 3 ||
+    if (!proc || proc->type != PROCESS_USER || !frame_from_user(frame) ||
         proc->state == PROCESS_EXITED)
         return frame;
 

@@ -9,14 +9,14 @@
 
 static wait_queue_t buckets[FUTEX_BUCKETS];
 
-static wait_queue_t *bucket(uint32_t *pd, uint32_t addr)
+static wait_queue_t *bucket(pte_t *pd, uaddr_t addr)
 {
-    uint32_t h = (addr >> 2) ^ ((uint32_t)pd >> 12);
+    uintptr_t h = (addr >> 2) ^ ((uintptr_t)pd >> 12);
 
     return &buckets[(h ^ (h >> 7)) % FUTEX_BUCKETS];
 }
 
-static int read_word(uint32_t *pd, uint32_t addr, uint32_t *out)
+static int read_word(pte_t *pd, uaddr_t addr, uint32_t *out)
 {
     if (addr & 3)
         return -EINVAL;
@@ -24,7 +24,7 @@ static int read_word(uint32_t *pd, uint32_t addr, uint32_t *out)
     return copy_from_user(pd, out, addr, sizeof(*out)) == 0 ? 0 : -EFAULT;
 }
 
-int futex_wait(uint32_t *pd, uint32_t addr, uint32_t val, uint32_t ticks, uint32_t bitset)
+int futex_wait(pte_t *pd, uaddr_t addr, uint32_t val, uint32_t ticks, uint32_t bitset)
 {
     process_t *self = process_current();
     uint32_t cur;
@@ -75,7 +75,7 @@ static void unlink_waiter(wait_queue_t *wq, process_t *proc)
  * Wakes up to n waiters on (pd, addr) whose bitset meets bitset, then
  * (move) moves up to n2 more to addr2. Returns woken + moved. Interrupts off.
  */
-static int wake_and_move(uint32_t *pd, uint32_t addr, int n, uint32_t addr2, int n2, int move,
+static int wake_and_move(pte_t *pd, uaddr_t addr, int n, uaddr_t addr2, int n2, int move,
                          uint32_t bitset)
 {
     wait_queue_t *wq = bucket(pd, addr);
@@ -117,12 +117,12 @@ static int wake_and_move(uint32_t *pd, uint32_t addr, int n, uint32_t addr2, int
     return woken + moved;
 }
 
-int futex_wake(uint32_t *pd, uint32_t addr, int n)
+int futex_wake(pte_t *pd, uaddr_t addr, int n)
 {
     return futex_wake_bitset(pd, addr, n, FUTEX_BITSET_MATCH_ANY);
 }
 
-int futex_wake_bitset(uint32_t *pd, uint32_t addr, int n, uint32_t bitset)
+int futex_wake_bitset(pte_t *pd, uaddr_t addr, int n, uint32_t bitset)
 {
     if (addr & 3)
         return -EINVAL;
@@ -135,7 +135,7 @@ int futex_wake_bitset(uint32_t *pd, uint32_t addr, int n, uint32_t bitset)
     return woken;
 }
 
-int futex_requeue(uint32_t *pd, uint32_t addr, int n, uint32_t addr2, int n2,
+int futex_requeue(pte_t *pd, uaddr_t addr, int n, uaddr_t addr2, int n2,
                   int check, uint32_t val)
 {
     if ((addr & 3) || (addr2 & 3))
@@ -171,7 +171,7 @@ static int32_t op_field(uint32_t v)
     return (int32_t)(v << 20) >> 20;
 }
 
-int futex_wake_op(uint32_t *pd, uint32_t addr, int n, uint32_t addr2, int n2, uint32_t val3)
+int futex_wake_op(pte_t *pd, uaddr_t addr, int n, uaddr_t addr2, int n2, uint32_t val3)
 {
     uint32_t op = (val3 >> 28) & 0xF, cmp = (val3 >> 24) & 0xF;
     int32_t oparg = op_field(val3 >> 12), cmparg = op_field(val3);

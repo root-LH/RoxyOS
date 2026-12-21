@@ -4,25 +4,28 @@
 #include "include/printk.h"
 #include "include/panic.h"
 
-#define PDE_COUNT 1024
-#define PTE_COUNT 1024
+/*
+ * The paging code below the PT_* macros (paging.h) does not care how many
+ * levels there are: walk() goes from the root down to a page entry and
+ * next_page() skips whole missing tables. Only paging_init knows the boot
+ * layout (i386: one root of 1024 entries, the kernel half pre-filled).
+ */
 
-#define PDE_INDEX(v) ((uint32_t)(v) >> 22)
-#define PTE_INDEX(v) (((uint32_t)(v) >> 12) & 0x3FF)
-#define ENTRY_ADDR(e) ((e) & ~0xFFFu)
+/* One level up covers this many bytes per entry. */
+#define PT_SPAN(level) ((uintptr_t)1 << PT_SHIFT(level))
 
-static uint32_t kernel_directory[PDE_COUNT] __attribute__((aligned(4096)));
+static pte_t kernel_directory[PT_ENTRIES] __attribute__((aligned(4096)));
 /* Maps physical 0~4MB at KERNEL_VIRTUAL_BASE (the first higher-half table). */
-static uint32_t low_table[PTE_COUNT] __attribute__((aligned(4096)));
+static pte_t low_table[PT_ENTRIES] __attribute__((aligned(4096)));
 
-static uint32_t *current_directory = kernel_directory;
+static pte_t *current_directory = kernel_directory;
 
-extern void load_page_directory(uint32_t *page_directory);
+extern void load_page_directory(pte_t *root_phys);
 extern void enable_paging(void);
 
-static uint32_t *alloc_zeroed_frame(uint32_t *phys_out)
+static pte_t *alloc_zeroed_frame(phys_addr_t *phys_out)
 {
-    uint32_t phys = (uint32_t)pmm_alloc_frame();
+    phys_addr_t phys = (phys_addr_t)pmm_alloc_frame();
 
     if (!phys)
         return 0;
@@ -30,37 +33,125 @@ static uint32_t *alloc_zeroed_frame(uint32_t *phys_out)
     if (phys >= KERNEL_PHYS_MAP_SIZE)
         panic("vmm: frame %p outside kernel physical map", (void *)phys);
 
-    uint32_t *virt = (uint32_t *)P2V(phys);
+    pte_t *virt = (pte_t *)P2V(phys);
     memset(virt, 0, PAGE_SIZE);
 
     *phys_out = phys;
     return virt;
 }
 
-static void load_cr3(uint32_t *pd)
+static pte_t *table_of(pte_t entry)
+{
+    return (pte_t *)P2V(PTE_ADDR(entry));
+}
+
+static void load_cr3(pte_t *pd)
 {
     asm volatile("mov %0, %%cr3" : : "r"(V2P(pd)) : "memory");
 }
 
-static void invlpg(uint32_t virt)
+static void invlpg(uintptr_t virt)
 {
     asm volatile("invlpg (%0)" : : "r"(virt) : "memory");
+}
+
+static int is_kernel_half(uintptr_t virt)
+{
+    return PT_INDEX(virt, PT_LEVELS - 1) >= KERNEL_ROOT_FIRST;
 }
 
 /*
  * A TLB entry must be flushed when pd is active, or when virt is in the
  * kernel half: those page tables are shared, so the change is live in
- * whatever directory is loaded right now.
+ * whatever address space is loaded right now.
  */
-static void flush_if_live(uint32_t *pd, uint32_t virt)
+static void flush_if_live(pte_t *pd, uintptr_t virt)
 {
-    if (pd == current_directory || PDE_INDEX(virt) >= KERNEL_PDE_START)
+    if (pd == current_directory || is_kernel_half(virt))
         invlpg(virt);
+}
+
+/*
+ * The page entry for virt in pd, or 0 if a table on the way is missing.
+ * create: missing tables are made (0 if memory runs out), with the user
+ * bit when flags has it; tables keep the widest rights, the page entry
+ * decides per page. The kernel half's tables all exist (paging_init).
+ */
+static pte_t *walk(pte_t *pd, uintptr_t virt, int create, uint32_t flags)
+{
+    pte_t *table = pd;
+
+    for (int level = PT_LEVELS - 1; level > 0; level--)
+    {
+        pte_t *entry = &table[PT_INDEX(virt, level)];
+
+        if (!(*entry & PAGE_PRESENT))
+        {
+            if (!create)
+                return 0;
+
+            if (is_kernel_half(virt))
+                panic("vmm: missing kernel page table for %p", (void *)virt);
+
+            phys_addr_t phys;
+
+            if (!alloc_zeroed_frame(&phys))
+                return 0;
+
+            *entry = phys | PAGE_PRESENT | PAGE_WRITABLE | (flags & PAGE_USER);
+        }
+        else if (create && (flags & PAGE_USER))
+        {
+            *entry |= PAGE_USER | PAGE_WRITABLE;
+        }
+
+        table = table_of(*entry);
+    }
+
+    return &table[PT_INDEX(virt, 0)];
+}
+
+/*
+ * The first present page entry at or after *va and below end; *va is
+ * moved to its address. Missing tables are skipped whole. 0 if none.
+ */
+static pte_t *next_page(pte_t *pd, uintptr_t *va, uintptr_t end)
+{
+    while (*va < end)
+    {
+        pte_t *table = pd;
+        int level;
+
+        for (level = PT_LEVELS - 1; level > 0; level--)
+        {
+            pte_t entry = table[PT_INDEX(*va, level)];
+
+            if (!(entry & PAGE_PRESENT))
+                break;
+
+            table = table_of(entry);
+        }
+
+        uintptr_t step = PT_SPAN(level);
+        pte_t *pte = level == 0 ? &table[PT_INDEX(*va, 0)] : 0;
+
+        if (pte && (*pte & PAGE_PRESENT))
+            return pte;
+
+        uintptr_t next = (*va & ~(step - 1)) + step;
+
+        if (next <= *va)
+            break;      /* wrapped past the top */
+
+        *va = next;
+    }
+
+    return 0;
 }
 
 void paging_init(void)
 {
-    for (uint32_t i = 0; i < PTE_COUNT; i++)
+    for (uint32_t i = 0; i < PT_ENTRIES; i++)
         low_table[i] = (i * PAGE_SIZE) | PAGE_PRESENT | PAGE_WRITABLE;
 
     /*
@@ -68,7 +159,7 @@ void paging_init(void)
      * NULL or low-address access faults. Everything the kernel needs from
      * low memory (E820, VGA, GDT) goes through P2V() or was copied.
      */
-    for (uint32_t i = 0; i < PDE_COUNT; i++)
+    for (uint32_t i = 0; i < PT_ENTRIES; i++)
         kernel_directory[i] = 0;
 
     /*
@@ -78,30 +169,30 @@ void paging_init(void)
      * on the boot page tables only 0~4MB is reachable, which is where the
      * PMM's first free frames are (just above 1MB / the kernel image).
      */
-    kernel_directory[KERNEL_PDE_START] =
+    kernel_directory[KERNEL_ROOT_FIRST] =
         V2P(low_table) | PAGE_PRESENT | PAGE_WRITABLE;
 
     uint32_t phys_tables = KERNEL_PHYS_MAP_SIZE / (4 * 1024 * 1024);
 
     for (uint32_t t = 1; t < phys_tables; t++)
     {
-        uint32_t table_phys;
-        uint32_t *table = alloc_zeroed_frame(&table_phys);
+        phys_addr_t table_phys;
+        pte_t *table = alloc_zeroed_frame(&table_phys);
 
         if (!table || table_phys >= 4 * 1024 * 1024)
             panic("paging_init: cannot allocate early page table");
 
-        for (uint32_t i = 0; i < PTE_COUNT; i++)
+        for (uint32_t i = 0; i < PT_ENTRIES; i++)
         {
-            uint32_t phys = t * 4 * 1024 * 1024 + i * PAGE_SIZE;
+            phys_addr_t phys = t * 4 * 1024 * 1024 + i * PAGE_SIZE;
             table[i] = phys | PAGE_PRESENT | PAGE_WRITABLE;
         }
 
-        kernel_directory[KERNEL_PDE_START + t] =
+        kernel_directory[KERNEL_ROOT_FIRST + t] =
             table_phys | PAGE_PRESENT | PAGE_WRITABLE;
     }
 
-    load_page_directory((uint32_t *)V2P(kernel_directory));
+    load_page_directory((pte_t *)V2P(kernel_directory));
     enable_paging();
 
     /*
@@ -109,9 +200,9 @@ void paging_init(void)
      * all directories can be shared by copying PDEs once: a later kernel
      * mapping lands in an existing table and is seen by every process.
      */
-    for (uint32_t i = KERNEL_PDE_START + phys_tables; i < PDE_COUNT; i++)
+    for (uint32_t i = KERNEL_ROOT_FIRST + phys_tables; i < PT_ENTRIES; i++)
     {
-        uint32_t table_phys;
+        phys_addr_t table_phys;
 
         if (!alloc_zeroed_frame(&table_phys))
             panic("paging_init: out of memory for kernel page tables");
@@ -126,195 +217,147 @@ void paging_init(void)
          KERNEL_PHYS_MAP_SIZE / (1024 * 1024), (void *)KERNEL_VIRTUAL_BASE);
 }
 
-uint32_t *vmm_kernel_directory(void)
+pte_t *vmm_kernel_directory(void)
 {
     return kernel_directory;
 }
 
-uint32_t *vmm_current_directory(void)
+pte_t *vmm_current_directory(void)
 {
     return current_directory;
 }
 
-int vmm_map(uint32_t *pd, uint32_t virt, uint32_t phys, uint32_t flags)
+int vmm_map(pte_t *pd, uintptr_t virt, phys_addr_t phys, uint32_t flags)
 {
-    uint32_t pdi = PDE_INDEX(virt);
-    uint32_t *table;
-
-    if (!(pd[pdi] & PAGE_PRESENT))
-    {
-        if (pdi >= KERNEL_PDE_START)
-            panic("vmm_map: missing kernel page table for %p", (void *)virt);
-
-        uint32_t table_phys;
-        table = alloc_zeroed_frame(&table_phys);
-
-        if (!table)
-            return -1;
-
-        /* PDE gets the widest rights; the PTE decides per page. */
-        pd[pdi] = table_phys | PAGE_PRESENT | PAGE_WRITABLE | (flags & PAGE_USER);
-    }
-    else
-    {
-        table = (uint32_t *)P2V(ENTRY_ADDR(pd[pdi]));
-
-        if (flags & PAGE_USER)
-            pd[pdi] |= PAGE_USER | PAGE_WRITABLE;
-    }
-
-    table[PTE_INDEX(virt)] = ENTRY_ADDR(phys) | PAGE_PRESENT | flags;
-
-    flush_if_live(pd, virt);
-
-    return 0;
-}
-
-uint32_t vmm_unmap(uint32_t *pd, uint32_t virt)
-{
-    uint32_t pdi = PDE_INDEX(virt);
-
-    if (!(pd[pdi] & PAGE_PRESENT))
-        return 0;
-
-    uint32_t *table = (uint32_t *)P2V(ENTRY_ADDR(pd[pdi]));
-    uint32_t pte = table[PTE_INDEX(virt)];
-
-    if (!(pte & PAGE_PRESENT))
-        return 0;
-
-    table[PTE_INDEX(virt)] = 0;
-    flush_if_live(pd, virt);
-
-    /* Kernel tables are shared by every directory and never freed. */
-    if (pdi >= KERNEL_PDE_START)
-        return ENTRY_ADDR(pte);
-
-    for (uint32_t i = 0; i < PTE_COUNT; i++)
-    {
-        if (table[i] & PAGE_PRESENT)
-            return ENTRY_ADDR(pte);
-    }
-
-    /* Last page of this user table: release the table itself. */
-    pd[pdi] = 0;
-    pmm_free_frame((void *)V2P(table));
-
-    if (pd == current_directory)
-        load_cr3(pd);   /* drop any cached PDE */
-
-    return ENTRY_ADDR(pte);
-}
-
-int vmm_get_physaddr(uint32_t *pd, uint32_t virt, uint32_t *phys)
-{
-    uint32_t pte = vmm_get_pte(pd, virt);
+    pte_t *pte = walk(pd, virt, 1, flags);
 
     if (!pte)
         return -1;
 
-    *phys = ENTRY_ADDR(pte) | (virt & 0xFFFu);
+    *pte = PTE_ADDR(phys) | PAGE_PRESENT | flags;
+    flush_if_live(pd, virt);
+
     return 0;
 }
 
-void map_page(uint32_t virt_addr, uint32_t phys_addr, uint32_t flags)
+phys_addr_t vmm_unmap(pte_t *pd, uintptr_t virt)
 {
-    if (PDE_INDEX(virt_addr) < KERNEL_PDE_START)
-        panic("map_page: %p is not a kernel address", (void *)virt_addr);
+    pte_t *pte = walk(pd, virt, 0, 0);
 
-    if (vmm_map(kernel_directory, virt_addr, phys_addr, flags) != 0)
+    if (!pte || !(*pte & PAGE_PRESENT))
+        return 0;
+
+    phys_addr_t frame = PTE_ADDR(*pte);
+
+    *pte = 0;
+    flush_if_live(pd, virt);
+
+    /* Kernel tables are shared by every address space and never freed. */
+    if (is_kernel_half(virt))
+        return frame;
+
+    pte_t *table = pte - PT_INDEX(virt, 0);
+
+    for (uint32_t i = 0; i < PT_ENTRIES; i++)
+        if (table[i] & PAGE_PRESENT)
+            return frame;
+
+    /* Last page of this user table: release the table and its entry one level up. */
+    pte_t *parent = pd;
+
+    for (int level = PT_LEVELS - 1; level > 1; level--)
+        parent = table_of(parent[PT_INDEX(virt, level)]);
+
+    parent[PT_INDEX(virt, 1)] = 0;
+    pmm_free_frame((void *)V2P(table));
+
+    if (pd == current_directory)
+        load_cr3(pd);   /* drop any cached entry */
+
+    return frame;
+}
+
+int vmm_get_physaddr(pte_t *pd, uintptr_t virt, phys_addr_t *phys)
+{
+    pte_t pte = vmm_get_pte(pd, virt);
+
+    if (!pte)
+        return -1;
+
+    *phys = PTE_ADDR(pte) | (virt & 0xFFF);
+    return 0;
+}
+
+void map_page(uintptr_t virt, phys_addr_t phys, uint32_t flags)
+{
+    if (!is_kernel_half(virt))
+        panic("map_page: %p is not a kernel address", (void *)virt);
+
+    if (vmm_map(kernel_directory, virt, phys, flags) != 0)
         panic("map_page: out of memory");
 }
 
-uint32_t unmap_page(uint32_t virt_addr)
+phys_addr_t unmap_page(uintptr_t virt)
 {
-    if (PDE_INDEX(virt_addr) < KERNEL_PDE_START)
-        panic("unmap_page: %p is not a kernel address", (void *)virt_addr);
+    if (!is_kernel_half(virt))
+        panic("unmap_page: %p is not a kernel address", (void *)virt);
 
-    return vmm_unmap(kernel_directory, virt_addr);
+    return vmm_unmap(kernel_directory, virt);
 }
 
-int get_physaddr(uint32_t virt_addr, uint32_t *phys)
+int get_physaddr(uintptr_t virt, phys_addr_t *phys)
 {
-    return vmm_get_physaddr(current_directory, virt_addr, phys);
+    return vmm_get_physaddr(current_directory, virt, phys);
 }
 
-uint32_t vmm_get_pte(uint32_t *pd, uint32_t virt)
+pte_t vmm_get_pte(pte_t *pd, uintptr_t virt)
 {
-    uint32_t pde = pd[PDE_INDEX(virt)];
+    pte_t *pte = walk(pd, virt, 0, 0);
 
-    if (!(pde & PAGE_PRESENT))
-        return 0;
-
-    uint32_t *table = (uint32_t *)P2V(ENTRY_ADDR(pde));
-    uint32_t pte = table[PTE_INDEX(virt)];
-
-    return (pte & PAGE_PRESENT) ? pte : 0;
+    return pte && (*pte & PAGE_PRESENT) ? *pte : 0;
 }
 
-uint32_t vmm_find_free(uint32_t *pd, uint32_t lo, uint32_t hi, uint32_t len)
+uaddr_t vmm_find_free(pte_t *pd, uaddr_t lo, uaddr_t hi, size_t len)
 {
-    uint32_t end = hi;
+    uaddr_t end = hi;
 
     if (len == 0 || hi < lo)
         return 0;
 
-    /* Try [end - len, end); on a mapped page, retry just below it. */
+    /* Try [end - len, end); if pages are mapped there, retry below the highest. */
     while (end - lo >= len)
     {
-        uint32_t start = end - len;
-        uint32_t va = end;
+        uaddr_t start = end - len;
+        uaddr_t va = start, highest = 0;
         int clash = 0;
 
-        while (va > start)
+        while (next_page(pd, &va, end))
         {
-            uint32_t pdi = PDE_INDEX(va - 1);
-
-            if (!(pd[pdi] & PAGE_PRESENT))
-            {
-                uint32_t table_base = pdi << 22;
-
-                va = table_base > start ? table_base : start;
-                continue;
-            }
-
-            va -= PAGE_SIZE;
-
-            if (vmm_get_pte(pd, va))
-            {
-                end = va;
-                clash = 1;
-                break;
-            }
+            highest = va;
+            clash = 1;
+            va += PAGE_SIZE;
         }
 
         if (!clash)
             return start;
+
+        end = highest;
     }
 
     return 0;
 }
 
-void vmm_unmap_range(uint32_t *pd, uint32_t start, uint32_t len)
+void vmm_unmap_range(pte_t *pd, uaddr_t start, size_t len)
 {
-    uint32_t end = start + len;
+    uaddr_t end = start + len;
+    uaddr_t va = start;
 
-    for (uint32_t va = start; va < end && va >= start; )
+    if (end < start)
+        end = USER_SPACE_END;
+
+    while (next_page(pd, &va, end))
     {
-        uint32_t pdi = PDE_INDEX(va);
-
-        if (!(pd[pdi] & PAGE_PRESENT))
-        {
-            uint32_t next = (pdi + 1) << 22;
-
-            if (next <= va)
-                break;      /* wrapped past the top */
-
-            va = next;
-            continue;
-        }
-
-        uint32_t frame = vmm_unmap(pd, va);
+        phys_addr_t frame = vmm_unmap(pd, va);
 
         if (frame)
             pmm_free_frame((void *)frame);
@@ -323,58 +366,47 @@ void vmm_unmap_range(uint32_t *pd, uint32_t start, uint32_t len)
     }
 }
 
-uint32_t *vmm_create_address_space(void)
+pte_t *vmm_create_address_space(void)
 {
-    uint32_t phys;
-    uint32_t *pd = alloc_zeroed_frame(&phys);
+    phys_addr_t phys;
+    pte_t *pd = alloc_zeroed_frame(&phys);
 
     if (!pd)
         return 0;
 
     /* The whole kernel half is shared; the user half starts empty. */
-    for (uint32_t i = KERNEL_PDE_START; i < PDE_COUNT; i++)
+    for (uint32_t i = KERNEL_ROOT_FIRST; i < PT_ENTRIES; i++)
         pd[i] = kernel_directory[i];
 
     return pd;
 }
 
-uint32_t *vmm_clone_address_space(uint32_t *src)
+pte_t *vmm_clone_address_space(pte_t *src)
 {
-    uint32_t *pd = vmm_create_address_space();
+    pte_t *pd = vmm_create_address_space();
+    uintptr_t va = 0;
+    pte_t *pte;
 
     if (!pd)
         return 0;
 
     /* No copy-on-write yet: every user page is duplicated now. */
-    for (uint32_t i = 0; i < KERNEL_PDE_START; i++)
+    while ((pte = next_page(src, &va, USER_SPACE_END)) != 0)
     {
-        if (!(src[i] & PAGE_PRESENT))
-            continue;
+        phys_addr_t frame = (phys_addr_t)pmm_alloc_frame();
 
-        uint32_t *table = (uint32_t *)P2V(ENTRY_ADDR(src[i]));
+        if (!frame)
+            goto fail;
 
-        for (uint32_t j = 0; j < PTE_COUNT; j++)
+        memcpy((void *)P2V(frame), (const void *)P2V(PTE_ADDR(*pte)), PAGE_SIZE);
+
+        if (vmm_map(pd, va, frame, *pte & (PAGE_WRITABLE | PAGE_USER)) != 0)
         {
-            uint32_t pte = table[j];
-
-            if (!(pte & PAGE_PRESENT))
-                continue;
-
-            uint32_t frame = (uint32_t)pmm_alloc_frame();
-
-            if (!frame)
-                goto fail;
-
-            memcpy((void *)P2V(frame), (const void *)P2V(ENTRY_ADDR(pte)), PAGE_SIZE);
-
-            uint32_t virt = (i << 22) | (j << 12);
-
-            if (vmm_map(pd, virt, frame, pte & (PAGE_WRITABLE | PAGE_USER)) != 0)
-            {
-                pmm_free_frame((void *)frame);
-                goto fail;
-            }
+            pmm_free_frame((void *)frame);
+            goto fail;
         }
+
+        va += PAGE_SIZE;
     }
 
     return pd;
@@ -384,103 +416,81 @@ fail:
     return 0;
 }
 
-void vmm_destroy_address_space(uint32_t *pd)
+/* Frees the frames of every present entry of a user table of level, and the tables below it. */
+static void free_tree(pte_t *table, int level, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++)
+    {
+        if (!(table[i] & PAGE_PRESENT))
+            continue;
+
+        if (level > 0)
+            free_tree(table_of(table[i]), level - 1, PT_ENTRIES);
+
+        pmm_free_frame((void *)PTE_ADDR(table[i]));
+    }
+}
+
+void vmm_destroy_address_space(pte_t *pd)
 {
     if (!pd || pd == kernel_directory)
         return;
 
     if (pd == current_directory)
-        panic("vmm_destroy_address_space: directory is active");
+        panic("vmm_destroy_address_space: address space is active");
 
-    for (uint32_t i = 0; i < KERNEL_PDE_START; i++)
-    {
-        if (!(pd[i] & PAGE_PRESENT))
-            continue;
-
-        uint32_t *table = (uint32_t *)P2V(ENTRY_ADDR(pd[i]));
-
-        for (uint32_t j = 0; j < PTE_COUNT; j++)
-        {
-            if (table[j] & PAGE_PRESENT)
-                pmm_free_frame((void *)ENTRY_ADDR(table[j]));
-        }
-
-        pmm_free_frame((void *)ENTRY_ADDR(pd[i]));
-    }
-
+    /* The user half of the root: its tables, their tables ... and the pages. */
+    free_tree(pd, PT_LEVELS - 1, KERNEL_ROOT_FIRST);
     pmm_free_frame((void *)V2P(pd));
 }
 
-uint32_t vmm_user_page_count(uint32_t *pd)
+size_t vmm_user_page_count(pte_t *pd)
 {
-    uint32_t count = 0;
+    uintptr_t va = 0;
+    size_t count = 0;
 
-    for (uint32_t i = 0; i < KERNEL_PDE_START; i++)
+    while (next_page(pd, &va, USER_SPACE_END))
     {
-        if (!(pd[i] & PAGE_PRESENT))
-            continue;
-
-        uint32_t *table = (uint32_t *)P2V(ENTRY_ADDR(pd[i]));
-
-        for (uint32_t j = 0; j < PTE_COUNT; j++)
-            count += (table[j] & PAGE_PRESENT) != 0;
+        count++;
+        va += PAGE_SIZE;
     }
 
     return count;
 }
 
-int vmm_next_region(uint32_t *pd, uint32_t *start, uint32_t *end, uint32_t *flags)
+int vmm_next_region(pte_t *pd, uaddr_t *start, uaddr_t *end, uint32_t *flags)
 {
-    const uint32_t keep = PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE;
-    uint32_t addr = *start & ~(PAGE_SIZE - 1);
-    uint32_t first = 0, bits = 0;
-    int found = 0;
+    const pte_t keep = PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE;
+    uaddr_t va = *start & ~(uaddr_t)(PAGE_SIZE - 1);
 
-    while (addr >= USER_SPACE_START && addr < USER_SPACE_END)
-    {
-        uint32_t pde = pd[addr >> 22];
+    if (va < USER_SPACE_START)
+        va = USER_SPACE_START;
 
-        if (!(pde & PAGE_PRESENT))
-        {
-            if (found)
-                break;
+    pte_t *pte = next_page(pd, &va, USER_SPACE_END);
 
-            addr = (addr & ~0x3FFFFFu) + 0x400000;   /* the next page table */
-            continue;
-        }
-
-        uint32_t pte = ((uint32_t *)P2V(ENTRY_ADDR(pde)))[(addr >> 12) & 0x3FF] & keep;
-
-        if (found ? pte != bits : !(pte & PAGE_PRESENT))
-        {
-            if (found)
-                break;
-
-            addr += PAGE_SIZE;
-            continue;
-        }
-
-        if (!found)
-        {
-            found = 1;
-            first = addr;
-            bits = pte;
-        }
-
-        addr += PAGE_SIZE;
-    }
-
-    if (!found)
+    if (!pte)
         return 0;
 
+    pte_t bits = *pte & keep;
+    uaddr_t first = va, next;
+
+    /* The run goes on while the very next page is mapped the same way. */
+    do
+    {
+        va += PAGE_SIZE;
+        next = va;
+        pte = next_page(pd, &next, USER_SPACE_END);
+    }
+    while (pte && next == va && (*pte & keep) == bits);
+
     *start = first;
-    *end = addr;
-    *flags = bits;
+    *end = va;
+    *flags = (uint32_t)bits;
 
     return 1;
 }
 
-void vmm_switch(uint32_t *pd)
+void vmm_switch(pte_t *pd)
 {
     if (!pd)
         pd = kernel_directory;
@@ -492,20 +502,19 @@ void vmm_switch(uint32_t *pd)
     load_cr3(pd);
 }
 
-int vmm_grow_stack(uint32_t *pd, uint32_t addr)
+int vmm_grow_stack(pte_t *pd, uaddr_t addr)
 {
     if (addr < USER_STACK_BOTTOM || addr >= USER_STACK_TOP)
         return 0;
 
-    uint32_t page = addr & ~0xFFFu;
+    uaddr_t page = addr & ~(uaddr_t)0xFFF;
 
     if (vmm_get_pte(pd, page) & PAGE_PRESENT)
         return 0;
 
-    uint32_t frame;
-    uint32_t *kva = alloc_zeroed_frame(&frame);
+    phys_addr_t frame;
 
-    if (!kva)
+    if (!alloc_zeroed_frame(&frame))
         return -1;
 
     if (vmm_map(pd, page, frame, PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER) != 0)
@@ -517,10 +526,10 @@ int vmm_grow_stack(uint32_t *pd, uint32_t addr)
     return 1;
 }
 
-/* PTE of a user page, growing the stack first if the page is a missing stack page. */
-static uint32_t user_pte(uint32_t *pd, uint32_t addr)
+/* Page entry of a user page, growing the stack first if the page is a missing stack page. */
+static pte_t user_pte(pte_t *pd, uaddr_t addr)
 {
-    uint32_t pte = vmm_get_pte(pd, addr);
+    pte_t pte = vmm_get_pte(pd, addr);
 
     if (!(pte & PAGE_PRESENT) && vmm_grow_stack(pd, addr) > 0)
         pte = vmm_get_pte(pd, addr);
@@ -528,19 +537,19 @@ static uint32_t user_pte(uint32_t *pd, uint32_t addr)
     return pte;
 }
 
-int vmm_user_range_ok(uint32_t *pd, uint32_t addr, uint32_t len, int write)
+int vmm_user_range_ok(pte_t *pd, uaddr_t addr, size_t len, int write)
 {
     if (len == 0)
         return 1;
 
-    uint32_t end = addr + len;
+    uaddr_t end = addr + len;
 
     if (end < addr || addr < USER_SPACE_START || end > USER_SPACE_END)
         return 0;
 
-    uint32_t need = PAGE_PRESENT | PAGE_USER | (write ? PAGE_WRITABLE : 0);
+    pte_t need = PAGE_PRESENT | PAGE_USER | (write ? PAGE_WRITABLE : 0);
 
-    for (uint32_t page = addr & ~0xFFFu; page < end; page += PAGE_SIZE)
+    for (uaddr_t page = addr & ~(uaddr_t)0xFFF; page < end; page += PAGE_SIZE)
     {
         if ((user_pte(pd, page) & need) != need)
             return 0;
@@ -549,50 +558,26 @@ int vmm_user_range_ok(uint32_t *pd, uint32_t addr, uint32_t len, int write)
     return 1;
 }
 
-int vmm_user_strlen(uint32_t *pd, const char *str, uint32_t max)
-{
-    uint32_t addr = (uint32_t)str;
-    uint32_t checked_page = 1;  /* never a page address */
-
-    for (uint32_t i = 0; i < max; i++, addr++)
-    {
-        uint32_t page = addr & ~0xFFFu;
-
-        if (page != checked_page)
-        {
-            if (!vmm_user_range_ok(pd, addr, 1, 0))
-                return -1;
-
-            checked_page = page;
-        }
-
-        if (*(const char *)addr == '\0')
-            return (int)i;
-    }
-
-    return -1;
-}
-
 /*
  * Kernel address of user byte addr in pd, if its page is user-accessible
- * (and writable when write != 0). Goes through the physical map, so pd does
- * not have to be the active directory.
+ * (and writable when write != 0). Goes through the physical map, so pd
+ * does not have to be the active address space.
  */
-static uint8_t *user_byte(uint32_t *pd, uint32_t addr, int write)
+static uint8_t *user_byte(pte_t *pd, uaddr_t addr, int write)
 {
     if (addr < USER_SPACE_START || addr >= USER_SPACE_END)
         return 0;
 
-    uint32_t need = PAGE_PRESENT | PAGE_USER | (write ? PAGE_WRITABLE : 0);
-    uint32_t pte = user_pte(pd, addr);
+    pte_t need = PAGE_PRESENT | PAGE_USER | (write ? PAGE_WRITABLE : 0);
+    pte_t pte = user_pte(pd, addr);
 
     if ((pte & need) != need)
         return 0;
 
-    return (uint8_t *)P2V(ENTRY_ADDR(pte)) + (addr & 0xFFFu);
+    return (uint8_t *)P2V(PTE_ADDR(pte)) + (addr & 0xFFF);
 }
 
-int copy_from_user(uint32_t *pd, void *dst, uint32_t src, uint32_t len)
+int copy_from_user(pte_t *pd, void *dst, uaddr_t src, size_t len)
 {
     uint8_t *out = dst;
 
@@ -603,7 +588,7 @@ int copy_from_user(uint32_t *pd, void *dst, uint32_t src, uint32_t len)
         if (!from)
             return -1;
 
-        uint32_t chunk = PAGE_SIZE - (src & 0xFFFu);
+        size_t chunk = PAGE_SIZE - (src & 0xFFF);
 
         if (chunk > len)
             chunk = len;
@@ -618,7 +603,7 @@ int copy_from_user(uint32_t *pd, void *dst, uint32_t src, uint32_t len)
     return 0;
 }
 
-int copy_to_user(uint32_t *pd, uint32_t dst, const void *src, uint32_t len)
+int copy_to_user(pte_t *pd, uaddr_t dst, const void *src, size_t len)
 {
     const uint8_t *in = src;
 
@@ -629,7 +614,7 @@ int copy_to_user(uint32_t *pd, uint32_t dst, const void *src, uint32_t len)
         if (!to)
             return -1;
 
-        uint32_t chunk = PAGE_SIZE - (dst & 0xFFFu);
+        size_t chunk = PAGE_SIZE - (dst & 0xFFF);
 
         if (chunk > len)
             chunk = len;
@@ -644,9 +629,9 @@ int copy_to_user(uint32_t *pd, uint32_t dst, const void *src, uint32_t len)
     return 0;
 }
 
-int strncpy_from_user(uint32_t *pd, char *dst, uint32_t src, uint32_t size)
+int strncpy_from_user(pte_t *pd, char *dst, uaddr_t src, size_t size)
 {
-    for (uint32_t i = 0; i < size; i++)
+    for (size_t i = 0; i < size; i++)
     {
         uint8_t *from = user_byte(pd, src + i, 0);
 

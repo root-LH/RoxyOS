@@ -277,7 +277,7 @@ void *kbrk(size_t increment)
 
     for (uint32_t off = 0; off < size; off += PAGE_SIZE)
     {
-        uint32_t frame = (uint32_t)pmm_alloc_frame();
+        phys_addr_t frame = (phys_addr_t)pmm_alloc_frame();
 
         if (!frame)
         {
@@ -285,12 +285,12 @@ void *kbrk(size_t increment)
             while (off > 0)
             {
                 off -= PAGE_SIZE;
-                pmm_free_frame((void *)unmap_page((uint32_t)old + off));
+                pmm_free_frame((void *)unmap_page((uintptr_t)old + off));
             }
             return NULL;
         }
 
-        map_page((uint32_t)old + off, frame, PAGE_WRITABLE);
+        map_page((uintptr_t)old + off, frame, PAGE_WRITABLE);
     }
 
     heap_brk = old + size;

@@ -22,12 +22,12 @@ registers_t *signal_deliver(registers_t *frame);
 int32_t signal_sigreturn(registers_t *f, int rt);
 
 /* sigaltstack: proc's alternate stack as seen from user stack pointer sp. */
-void signal_get_altstack(const process_t *proc, uint32_t sp, stack_t *out);
+void signal_get_altstack(const process_t *proc, uaddr_t sp, stack_t *out);
 
 /*
  * sigaltstack: sets proc's alternate stack (or disables it). -EPERM while
  * sp is on it, -EINVAL for bad flags, -ENOMEM if smaller than MINSIGSTKSZ.
  */
-int signal_set_altstack(process_t *proc, uint32_t sp, const stack_t *ss);
+int signal_set_altstack(process_t *proc, uaddr_t sp, const stack_t *ss);
 
 #endif

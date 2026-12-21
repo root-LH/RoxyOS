@@ -3,7 +3,7 @@
 global load_page_directory
 global enable_paging
 
-; void load_page_directory(uint32_t* page_directory)
+; void load_page_directory(pte_t *root_phys)  -- the root table's physical address
 load_page_directory:
     push ebp
     mov ebp, esp

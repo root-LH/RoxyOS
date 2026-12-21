@@ -7,6 +7,7 @@
 #include "uapi/abi.h"
 #include "fpu.h"
 #include "gdt.h"
+#include "paging.h"
 
 #define MAX_PROCESS        32     /* slots: every thread takes one */
 #define PROCESS_STACK_SIZE 16384
@@ -21,8 +22,8 @@ typedef struct
     int code;           /* SI_USER, SI_KERNEL, CLD_*, SEGV_* ... */
     uint32_t pid;       /* sender, or the child for SIGCHLD */
     int status;         /* SIGCHLD: exit code or signal */
-    uint32_t addr;      /* faults: the address */
-    uint32_t value;     /* sigqueue(): si_value */
+    uaddr_t addr;       /* faults: the address */
+    uintptr_t value;    /* sigqueue(): si_value (an int or a pointer) */
 } sig_source_t;
 
 /* A queued real-time signal (a pool in kernel/process.c). */
@@ -100,11 +101,11 @@ typedef struct process
     int32_t exit_code;
 
     /* 0 = kernel directory (kernel threads) */
-    uint32_t *page_directory;
+    pte_t *page_directory;
 
     /* User heap: [heap_start, brk) grows with sbrk(). */
-    uint32_t heap_start;
-    uint32_t brk;
+    uaddr_t heap_start;
+    uaddr_t brk;
 
     /* Creator that will collect the exit code; 0 = reaped automatically. */
     struct process *parent;
@@ -155,8 +156,8 @@ typedef struct process
     ksigset_t sig_waitset;
 
     /* sigaltstack (per thread): ss_flags 0 = in use, SS_DISABLE = none; SS_AUTODISARM kept. */
-    uint32_t ss_sp;
-    uint32_t ss_size;
+    uaddr_t ss_sp;
+    size_t ss_size;
     uint32_t ss_flags;
 
     /* ITIMER_REAL (setitimer, alarm): SIGALRM at tick itimer_deadline (0 = off), then every itimer_interval ticks. */
@@ -187,7 +188,7 @@ typedef struct process
     /* Working directory: a normalized absolute path (see vfs_abspath). */
     char cwd[PATH_MAX];
     char exe[PATH_MAX];         /* absolute path of the program (/proc/self/exe), "" for kernel */
-    uint32_t arg_start, arg_end;    /* user addresses of the argv strings (/proc/<pid>/cmdline) */
+    uaddr_t arg_start, arg_end;    /* user addresses of the argv strings (/proc/<pid>/cmdline) */
 
     /*
      * x87/SSE registers while another process owns the FPU (fpu.h).
@@ -207,15 +208,15 @@ typedef struct process
      * set_tid_address() / CLONE_CHILD_CLEARTID: when the thread exits, 0
      * is written there and one futex waiter on it is woken (pthread_join).
      */
-    uint32_t clear_child_tid;
+    uaddr_t clear_child_tid;
 
     /* futex wait (kernel/futex.c): what this thread sleeps on, and FUTEX_WAIT_BITSET's bits. */
-    uint32_t *futex_pd;
-    uint32_t futex_addr;
+    pte_t *futex_pd;
+    uaddr_t futex_addr;
     uint32_t futex_bitset;
 
     /* set_robust_list(): the user address of the thread's robust_list_head, 0 = none. */
-    uint32_t robust_list;
+    uaddr_t robust_list;
 
 } process_t;
 
@@ -225,8 +226,8 @@ process_t *process_create_kernel(void (*entry)(void));
  * Creates a ring 3 process running in page_directory (ownership passes to
  * the process; it is destroyed when the process is reaped).
  */
-process_t *process_create_user(uint32_t *page_directory,
-                               uint32_t entry, uint32_t user_esp);
+process_t *process_create_user(pte_t *page_directory,
+                               uaddr_t entry, uaddr_t user_esp);
 
 /* Sets the name shown by ps (the last component of a path). */
 void process_set_name(process_t *proc, const char *name);
@@ -251,8 +252,8 @@ int process_fork(registers_t *frame);
  * ctid, CLONE_CHILD_CLEARTID sets its clear_child_tid. Returns the new
  * thread / process id, or -errno.
  */
-int process_clone(registers_t *frame, uint32_t flags, uint32_t stack,
-                  uint32_t ptid, struct user_desc *tls, uint32_t ctid);
+int process_clone(registers_t *frame, uint32_t flags, uaddr_t stack,
+                  uaddr_t ptid, struct user_desc *tls, uaddr_t ctid);
 
 /*
  * exit_group(): every thread of the caller's group ends with code; the
@@ -294,7 +295,7 @@ int process_wait(process_t *child);
  * user mode if it has one and does not block it, otherwise the process
  * ends as sig would (exit code 128 + sig).
  */
-void process_fault_signal(process_t *proc, int sig, int code, uint32_t addr);
+void process_fault_signal(process_t *proc, int sig, int code, uaddr_t addr);
 
 /*
  * exec: handlers go back to SIG_DFL, except ignored signals (the mask
@@ -399,7 +400,7 @@ int process_group_exists(uint32_t pgid);
  * addr is out of range (below the heap start, into the stack area) or
  * memory ran out. addr 0 just reads it.
  */
-uint32_t process_brk(process_t *proc, uint32_t addr);
+uaddr_t process_brk(process_t *proc, uaddr_t addr);
 
 /*
  * set_thread_area(): installs desc as one of proc's TLS segments

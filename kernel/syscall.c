@@ -34,7 +34,21 @@
 /* Largest transfer of one read/write call; callers loop for more. */
 #define IO_CHUNK 4096
 
-typedef int32_t (*syscall_fn)(registers_t *r);
+/*
+ * A system call's number and arguments, taken out of the trap frame once
+ * by syscall_handler, so the handlers do not depend on which register
+ * carries what (i386 int 0x80: eax; ebx, ecx, edx, esi, edi, ebp).
+ * A handler returns its result, or -errno; frame is for the few that
+ * work on the caller's registers (fork, clone, exec, sigreturn, TLS).
+ */
+typedef struct
+{
+    uintptr_t nr;
+    uintptr_t a0, a1, a2, a3, a4, a5;
+    registers_t *frame;
+} syscall_args_t;
+
+typedef long (*syscall_fn)(syscall_args_t *a);
 
 static int is_user(process_t *proc)
 {
@@ -48,7 +62,7 @@ static int is_user(process_t *proc)
  * through copy_from_user/copy_to_user (checked against their page tables).
  * Kernel threads are trusted and pass kernel pointers.
  */
-static int from_caller(void *dst, uint32_t src, uint32_t len)
+static int from_caller(void *dst, uaddr_t src, size_t len)
 {
     process_t *proc = process_current();
 
@@ -61,7 +75,7 @@ static int from_caller(void *dst, uint32_t src, uint32_t len)
     return copy_from_user(proc->page_directory, dst, src, len) == 0 ? 0 : -EFAULT;
 }
 
-static int to_caller(uint32_t dst, const void *src, uint32_t len)
+static int to_caller(uaddr_t dst, const void *src, size_t len)
 {
     process_t *proc = process_current();
 
@@ -75,7 +89,7 @@ static int to_caller(uint32_t dst, const void *src, uint32_t len)
 }
 
 /* Copies a path argument into buf[PATH_MAX]. Returns 0 or -errno. */
-static int path_from_caller(char *buf, uint32_t src)
+static int path_from_caller(char *buf, uaddr_t src)
 {
     process_t *proc = process_current();
 
@@ -118,7 +132,7 @@ static uint32_t chunk_size(uint32_t left)
  * write(fd, ubuf, len) and each buffer of writev. With pos, writes there
  * (pwrite) and advances *pos instead of the file offset.
  */
-static int32_t do_write(int fd, uint32_t ubuf, uint32_t len, uint32_t *pos)
+static int32_t do_write(int fd, uaddr_t ubuf, uint32_t len, uint32_t *pos)
 {
     file_t *file = fd_get(process_current(), fd);
     uint32_t done = 0;
@@ -169,7 +183,7 @@ static int32_t do_write(int fd, uint32_t ubuf, uint32_t len, uint32_t *pos)
 }
 
 /* read(fd, ubuf, len) and each buffer of readv; pos as for do_write (pread). */
-static int32_t do_read(int fd, uint32_t ubuf, uint32_t len, uint32_t *pos)
+static int32_t do_read(int fd, uaddr_t ubuf, uint32_t len, uint32_t *pos)
 {
     process_t *proc = process_current();
     file_t *file = fd_get(proc, fd);
@@ -227,23 +241,23 @@ static int32_t do_read(int fd, uint32_t ubuf, uint32_t len, uint32_t *pos)
     return done > 0 ? (int32_t)done : error;
 }
 
-static int32_t sys_write(registers_t *r)
+static long sys_write(syscall_args_t *a)
 {
-    return do_write((int)r->ebx, r->ecx, r->edx, 0);
+    return do_write((int)a->a0, a->a1, a->a2, 0);
 }
 
-static int32_t sys_read(registers_t *r)
+static long sys_read(syscall_args_t *a)
 {
-    return do_read((int)r->ebx, r->ecx, r->edx, 0);
+    return do_read((int)a->a0, a->a1, a->a2, 0);
 }
 
 /*
  * pread64/pwrite64(fd, buf, len, offset low, offset high): at offset,
  * leaving the file offset where it was. Only regular files seek.
  */
-static int32_t do_pio(registers_t *r, int write)
+static long do_pio(syscall_args_t *a, int write)
 {
-    file_t *file = fd_get(process_current(), (int)r->ebx);
+    file_t *file = fd_get(process_current(), (int)a->a0);
 
     if (!file)
         return -EBADF;
@@ -252,27 +266,27 @@ static int32_t do_pio(registers_t *r, int write)
         return file->type == FILE_INODE && file->inode->type == INODE_DIR ? -EISDIR : -ESPIPE;
 
     /* A negative offset is invalid; past 2 GB is out of reach (file_seek's limit). */
-    if (r->edi != 0 || (int32_t)r->esi < 0)
-        return (int32_t)r->edi < 0 ? -EINVAL : -EFBIG;
+    if (a->a4 != 0 || (int32_t)a->a3 < 0)
+        return (int32_t)a->a4 < 0 ? -EINVAL : -EFBIG;
 
     /*
      * The position is our own, never file->offset: the transfer may sleep
      * on the disk while another thread or process sharing file reads.
      */
-    uint32_t pos = r->esi;
+    uint32_t pos = a->a3;
 
-    return write ? do_write((int)r->ebx, r->ecx, r->edx, &pos)
-                 : do_read((int)r->ebx, r->ecx, r->edx, &pos);
+    return write ? do_write((int)a->a0, a->a1, a->a2, &pos)
+                 : do_read((int)a->a0, a->a1, a->a2, &pos);
 }
 
-static int32_t sys_pread64(registers_t *r)
+static long sys_pread64(syscall_args_t *a)
 {
-    return do_pio(r, 0);
+    return do_pio(a, 0);
 }
 
-static int32_t sys_pwrite64(registers_t *r)
+static long sys_pwrite64(syscall_args_t *a)
 {
-    return do_pio(r, 1);
+    return do_pio(a, 1);
 }
 
 /*
@@ -280,9 +294,9 @@ static int32_t sys_pwrite64(registers_t *r)
  * do them. Stops at the first short transfer; an error after some bytes
  * moved returns the count.
  */
-static int32_t vector_io(registers_t *r, int writing)
+static long vector_io(syscall_args_t *a, int writing)
 {
-    uint32_t count = r->edx;
+    uint32_t count = a->a2;
     int32_t total = 0;
 
     if (count > IOV_MAX)
@@ -292,7 +306,7 @@ static int32_t vector_io(registers_t *r, int writing)
     {
         struct iovec iov;
 
-        if (from_caller(&iov, r->ecx + i * sizeof(iov), sizeof(iov)) != 0)
+        if (from_caller(&iov, a->a1 + i * sizeof(iov), sizeof(iov)) != 0)
             return total ? total : -EFAULT;
 
         if (iov.iov_len == 0)
@@ -301,8 +315,8 @@ static int32_t vector_io(registers_t *r, int writing)
         if (iov.iov_len > 0x7FFFFFFFu - (uint32_t)total)
             return total ? total : -EINVAL;
 
-        int32_t n = writing ? do_write((int)r->ebx, (uint32_t)iov.iov_base, iov.iov_len, 0)
-                            : do_read((int)r->ebx, (uint32_t)iov.iov_base, iov.iov_len, 0);
+        int32_t n = writing ? do_write((int)a->a0, (uint32_t)iov.iov_base, iov.iov_len, 0)
+                            : do_read((int)a->a0, (uint32_t)iov.iov_base, iov.iov_len, 0);
 
         if (n < 0)
             return total ? total : n;
@@ -316,24 +330,24 @@ static int32_t vector_io(registers_t *r, int writing)
     return total;
 }
 
-static int32_t sys_readv(registers_t *r)
+static long sys_readv(syscall_args_t *a)
 {
-    return vector_io(r, 0);
+    return vector_io(a, 0);
 }
 
-static int32_t sys_writev(registers_t *r)
+static long sys_writev(syscall_args_t *a)
 {
-    return vector_io(r, 1);
+    return vector_io(a, 1);
 }
 
 /*
  * ioctl(fd, request, arg): FIONBIO on any descriptor; termios, the
  * foreground group, the window size and FIONREAD on the console (abi.h).
  */
-static int32_t sys_ioctl(registers_t *r)
+static long sys_ioctl(syscall_args_t *a)
 {
-    file_t *file = fd_get(process_current(), (int)r->ebx);
-    uint32_t request = r->ecx, arg = r->edx;
+    file_t *file = fd_get(process_current(), (int)a->a0);
+    uint32_t request = a->a1, arg = a->a2;
     int err;
 
     if (!file)
@@ -435,44 +449,44 @@ static int32_t sys_ioctl(registers_t *r)
 }
 
 /* mmap2(addr, len, prot, flags, fd, pgoff): arguments in ebx, ecx, edx, esi, edi, ebp. */
-static int32_t sys_mmap2(registers_t *r)
+static long sys_mmap2(syscall_args_t *a)
 {
     process_t *proc = process_current();
 
     if (!is_user(proc))
         return -EPERM;
 
-    return process_mmap(proc, r->ebx, r->ecx, r->edx, r->esi, (int)r->edi, r->ebp);
+    return process_mmap(proc, a->a0, a->a1, a->a2, a->a3, (int)a->a4, a->a5);
 }
 
-static int32_t sys_munmap(registers_t *r)
+static long sys_munmap(syscall_args_t *a)
 {
     process_t *proc = process_current();
 
     if (!is_user(proc))
         return -EPERM;
 
-    return process_munmap(proc, r->ebx, r->ecx);
+    return process_munmap(proc, a->a0, a->a1);
 }
 
 /* mprotect(addr, len, prot) */
-static int32_t sys_mprotect(registers_t *r)
+static long sys_mprotect(syscall_args_t *a)
 {
     process_t *proc = process_current();
 
     if (!is_user(proc))
         return -EPERM;
 
-    return process_mprotect(proc, r->ebx, r->ecx, r->edx);
+    return process_mprotect(proc, a->a0, a->a1, a->a2);
 }
 
 /* getrandom(buf, len, flags): never blocks (GRND_NONBLOCK / GRND_RANDOM change nothing). */
-static int32_t sys_getrandom(registers_t *r)
+static long sys_getrandom(syscall_args_t *a)
 {
     uint8_t chunk[256];
-    uint32_t len = r->ecx;
+    uint32_t len = a->a1;
 
-    if (r->edx & ~(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE))
+    if (a->a2 & ~(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE))
         return -EINVAL;
 
     if (len > 0x1FFFFFF)
@@ -485,7 +499,7 @@ static int32_t sys_getrandom(registers_t *r)
 
         random_get(chunk, n);
 
-        if ((err = to_caller(r->ebx + done, chunk, n)) != 0)
+        if ((err = to_caller(a->a0 + done, chunk, n)) != 0)
             return done ? (int32_t)done : err;
 
         done += n;
@@ -495,7 +509,7 @@ static int32_t sys_getrandom(registers_t *r)
 }
 
 /* set_thread_area(&user_desc): entry_number is written back when it was -1. */
-static int32_t sys_set_thread_area(registers_t *r)
+static long sys_set_thread_area(syscall_args_t *a)
 {
     process_t *proc = process_current();
     struct user_desc desc;
@@ -503,21 +517,21 @@ static int32_t sys_set_thread_area(registers_t *r)
     if (!is_user(proc))
         return -EPERM;
 
-    if (from_caller(&desc, r->ebx, sizeof(desc)) != 0)
+    if (from_caller(&desc, a->a0, sizeof(desc)) != 0)
         return -EFAULT;
 
     unsigned int asked = desc.entry_number;
-    int err = process_set_thread_area(proc, r, &desc);
+    int err = process_set_thread_area(proc, a->frame, &desc);
 
     if (err == 0 && asked != desc.entry_number &&
-        to_caller(r->ebx, &desc.entry_number, sizeof(desc.entry_number)) != 0)
+        to_caller(a->a0, &desc.entry_number, sizeof(desc.entry_number)) != 0)
         return -EFAULT;
 
     return err;
 }
 
 /* get_thread_area(&user_desc): fills in the entry named by entry_number. */
-static int32_t sys_get_thread_area(registers_t *r)
+static long sys_get_thread_area(syscall_args_t *a)
 {
     process_t *proc = process_current();
     struct user_desc desc;
@@ -526,33 +540,33 @@ static int32_t sys_get_thread_area(registers_t *r)
     if (!is_user(proc))
         return -EPERM;
 
-    if (from_caller(&desc.entry_number, r->ebx, sizeof(desc.entry_number)) != 0)
+    if (from_caller(&desc.entry_number, a->a0, sizeof(desc.entry_number)) != 0)
         return -EFAULT;
 
     if ((err = process_get_thread_area(proc, &desc)) != 0)
         return err;
 
-    return to_caller(r->ebx, &desc, sizeof(desc));
+    return to_caller(a->a0, &desc, sizeof(desc));
 }
 
 /* set_tid_address(&tid) -> the caller's thread id; tid is cleared (and woken) at its exit. */
-static int32_t sys_set_tid_address(registers_t *r)
+static long sys_set_tid_address(syscall_args_t *a)
 {
     process_t *proc = process_current();
 
-    proc->clear_child_tid = r->ebx;
+    proc->clear_child_tid = a->a0;
 
     return (int32_t)proc->pid;
 }
 
-static int32_t sys_open(registers_t *r)
+static long sys_open(syscall_args_t *a)
 {
     char path[PATH_MAX];
     file_t *file;
     int err;
 
-    if ((err = path_from_caller(path, r->ebx)) != 0 ||
-        (err = file_open_err(path, (int)r->ecx, &file)) != 0)
+    if ((err = path_from_caller(path, a->a0)) != 0 ||
+        (err = file_open_err(path, (int)a->a1, &file)) != 0)
         return err;
 
     process_t *proc = process_current();
@@ -560,42 +574,42 @@ static int32_t sys_open(registers_t *r)
 
     if (fd < 0)
         file_close(file);
-    else if (r->ecx & O_CLOEXEC)
+    else if (a->a1 & O_CLOEXEC)
         G(proc)->fd_flags[fd] = FD_CLOEXEC;
 
     return fd;
 }
 
-static int32_t sys_close(registers_t *r)
+static long sys_close(syscall_args_t *a)
 {
-    return fd_close(process_current(), (int)r->ebx);
+    return fd_close(process_current(), (int)a->a0);
 }
 
-static int32_t sys_lseek(registers_t *r)
+static long sys_lseek(syscall_args_t *a)
 {
-    file_t *file = fd_get(process_current(), (int)r->ebx);
+    file_t *file = fd_get(process_current(), (int)a->a0);
 
     if (!file)
         return -EBADF;
 
-    return file_seek(file, (int32_t)r->ecx, (int)r->edx);
+    return file_seek(file, (int32_t)a->a1, (int)a->a2);
 }
 
-static int32_t sys_stat(registers_t *r)
+static long sys_stat(syscall_args_t *a)
 {
     char path[PATH_MAX];
     struct stat st;
     int err;
 
-    if ((err = path_from_caller(path, r->ebx)) != 0 || (err = vfs_stat(path, &st)) != 0)
+    if ((err = path_from_caller(path, a->a0)) != 0 || (err = vfs_stat(path, &st)) != 0)
         return err;
 
-    return to_caller(r->ecx, &st, sizeof(st));
+    return to_caller(a->a1, &st, sizeof(st));
 }
 
-static int32_t sys_fstat(registers_t *r)
+static long sys_fstat(syscall_args_t *a)
 {
-    file_t *file = fd_get(process_current(), (int)r->ebx);
+    file_t *file = fd_get(process_current(), (int)a->a0);
     struct stat st;
 
     if (!file)
@@ -603,60 +617,60 @@ static int32_t sys_fstat(registers_t *r)
 
     int err = file_stat(file, &st);
 
-    return err != 0 ? err : to_caller(r->ecx, &st, sizeof(st));
+    return err != 0 ? err : to_caller(a->a1, &st, sizeof(st));
 }
 
 /* Calls op on the path in ebx. */
-static int32_t path_call(registers_t *r, int (*op)(const char *))
+static long path_call(syscall_args_t *a, int (*op)(const char *))
 {
     char path[PATH_MAX];
-    int err = path_from_caller(path, r->ebx);
+    int err = path_from_caller(path, a->a0);
 
     return err != 0 ? err : op(path);
 }
 
-static int32_t sys_mkdir(registers_t *r)
+static long sys_mkdir(syscall_args_t *a)
 {
-    return path_call(r, vfs_mkdir);
+    return path_call(a, vfs_mkdir);
 }
 
-static int32_t sys_unlink(registers_t *r)
+static long sys_unlink(syscall_args_t *a)
 {
-    return path_call(r, vfs_unlink);
+    return path_call(a, vfs_unlink);
 }
 
-static int32_t sys_rmdir(registers_t *r)
+static long sys_rmdir(syscall_args_t *a)
 {
-    return path_call(r, vfs_rmdir);
+    return path_call(a, vfs_rmdir);
 }
 
-static int32_t sys_chdir(registers_t *r)
+static long sys_chdir(syscall_args_t *a)
 {
-    return path_call(r, vfs_chdir);
+    return path_call(a, vfs_chdir);
 }
 
-static int32_t sys_rename(registers_t *r)
+static long sys_rename(syscall_args_t *a)
 {
     char old_path[PATH_MAX], new_path[PATH_MAX];
     int err;
 
-    if ((err = path_from_caller(old_path, r->ebx)) != 0 ||
-        (err = path_from_caller(new_path, r->ecx)) != 0)
+    if ((err = path_from_caller(old_path, a->a0)) != 0 ||
+        (err = path_from_caller(new_path, a->a1)) != 0)
         return err;
 
     return vfs_rename(old_path, new_path);
 }
 
 /* getcwd(buf, size): copies the NUL-terminated path, returns its length with the NUL (Linux). */
-static int32_t sys_getcwd(registers_t *r)
+static long sys_getcwd(syscall_args_t *a)
 {
     const char *cwd = vfs_getcwd();
     uint32_t len = strlen(cwd);
 
-    if (r->ecx < len + 1)
+    if (a->a1 < len + 1)
         return -ERANGE;
 
-    int err = to_caller(r->ebx, cwd, len + 1);
+    int err = to_caller(a->a0, cwd, len + 1);
 
     return err != 0 ? err : (int32_t)(len + 1);
 }
@@ -666,10 +680,10 @@ static int32_t sys_getcwd(registers_t *r)
  * linux_dirent64 records. Returns the bytes filled, 0 at the end of the
  * directory, -EINVAL if not even the next entry fits.
  */
-static int32_t sys_getdents64(registers_t *r)
+static long sys_getdents64(syscall_args_t *a)
 {
-    file_t *file = fd_get(process_current(), (int)r->ebx);
-    uint32_t size = r->edx;
+    file_t *file = fd_get(process_current(), (int)a->a0);
+    uint32_t size = a->a2;
     uint32_t used = 0;
     int32_t err = 0;
 
@@ -711,7 +725,7 @@ static int32_t sys_getdents64(registers_t *r)
         d->d_type = (unsigned char)vfs_inode_dtype(entry.type);
         memcpy(rec + DIRENT64_NAME_OFFSET, entry.name, name_len);
 
-        if (to_caller(r->ecx + used, rec, reclen) != 0)
+        if (to_caller(a->a1 + used, rec, reclen) != 0)
         {
             file->offset = pos;
             err = -EFAULT;
@@ -725,18 +739,18 @@ static int32_t sys_getdents64(registers_t *r)
 }
 
 /* exit(code): ends the calling thread (the process, if it was the last one). */
-static int32_t sys_exit(registers_t *r)
+static long sys_exit(syscall_args_t *a)
 {
     /* isr128 sees the resched request and switches away for good. */
-    process_kill(process_current(), (int)r->ebx & 0xFF);
+    process_kill(process_current(), (int)a->a0 & 0xFF);
 
     return 0;
 }
 
 /* exit_group(code): ends every thread of the process. */
-static int32_t sys_exit_group(registers_t *r)
+static long sys_exit_group(syscall_args_t *a)
 {
-    process_exit_group(process_current(), (int)r->ebx);
+    process_exit_group(process_current(), (int)a->a0);
 
     return 0;
 }
@@ -744,59 +758,59 @@ static int32_t sys_exit_group(registers_t *r)
 static int nap(uint32_t sec, uint32_t nsec, uint32_t *left_sec, uint32_t *left_ms);
 
 /* sleep(milliseconds): -EINTR if a caught signal cuts it short. */
-static int32_t sys_sleep(registers_t *r)
+static long sys_sleep(syscall_args_t *a)
 {
     uint32_t left_sec, left_ms;
 
-    return nap(r->ebx / 1000, r->ebx % 1000 * 1000000, &left_sec, &left_ms);
+    return nap(a->a0 / 1000, a->a0 % 1000 * 1000000, &left_sec, &left_ms);
 }
 
 /* getpid(): the process id, which is the first thread's id. */
-static int32_t sys_getpid(registers_t *r)
+static long sys_getpid(syscall_args_t *a)
 {
-    (void)r;
+    (void)a;
 
     return (int32_t)G(process_current())->pid;
 }
 
 /* gettid(): this thread's id. */
-static int32_t sys_gettid(registers_t *r)
+static long sys_gettid(syscall_args_t *a)
 {
-    (void)r;
+    (void)a;
 
     return (int32_t)process_current()->pid;
 }
 
-static int32_t sys_yield(registers_t *r)
+static long sys_yield(syscall_args_t *a)
 {
-    (void)r;
+    (void)a;
 
     scheduler_request_resched();
 
     return 0;
 }
 
-static int32_t sys_uptime(registers_t *r)
+static long sys_uptime(syscall_args_t *a)
 {
-    (void)r;
+    (void)a;
 
     return (int32_t)pit_uptime_ms();
 }
 
 /* time(&t): seconds since 1970, also stored in t unless it is 0. */
-static int32_t sys_time(registers_t *r)
+static long sys_time(syscall_args_t *a)
 {
     uint32_t now = rtc_now();
 
-    if (r->ebx && to_caller(r->ebx, &now, sizeof(now)) != 0)
+    if (a->a0 && to_caller(a->a0, &now, sizeof(now)) != 0)
         return -EFAULT;
 
     return (int32_t)now;
 }
 
-static int32_t sys_fork(registers_t *r)
+static long sys_fork(syscall_args_t *a)
 {
-    return process_fork(r);
+    return process_fork(a->frame);
 }
 
 /*
@@ -804,7 +818,7 @@ static int32_t sys_fork(registers_t *r)
  * (at most EXEC_MAX_ARGS), the strings into strings[*used..EXEC_MAX_ARGLEN).
  * Returns the count, or -errno. uvec == 0 is an empty array.
  */
-static int copy_string_vector(process_t *proc, uint32_t uvec, char **vec,
+static int copy_string_vector(process_t *proc, uaddr_t uvec, char **vec,
                               char *strings, uint32_t *used)
 {
     int count = 0;
@@ -844,7 +858,7 @@ static int copy_string_vector(process_t *proc, uint32_t uvec, char **vec,
  * execve(path, argv, envp): both arrays NULL-terminated; argv NULL means
  * { path }, envp NULL an empty environment.
  */
-static int32_t sys_exec(registers_t *r)
+static long sys_exec(syscall_args_t *a)
 {
     process_t *proc = process_current();
     char path[PATH_MAX];
@@ -853,7 +867,7 @@ static int32_t sys_exec(registers_t *r)
     if (!is_user(proc))
         return -EPERM;
 
-    if ((result = path_from_caller(path, r->ebx)) != 0)
+    if ((result = path_from_caller(path, a->a0)) != 0)
         return result;
 
     /* Too big for the kernel stack: argv[], envp[] and the strings. */
@@ -869,12 +883,12 @@ static int32_t sys_exec(registers_t *r)
 
     char **argv = vecs, **envp = vecs + EXEC_MAX_ARGS;
 
-    if ((result = copy_string_vector(proc, r->ecx, argv, strings, &used)) < 0)
+    if ((result = copy_string_vector(proc, a->a1, argv, strings, &used)) < 0)
         goto out;
 
     args.argc = result;
 
-    if ((result = copy_string_vector(proc, r->edx, envp, strings, &used)) < 0)
+    if ((result = copy_string_vector(proc, a->a2, envp, strings, &used)) < 0)
         goto out;
 
     args.envc = result;
@@ -885,7 +899,7 @@ static int32_t sys_exec(registers_t *r)
     args.argv = argv;
     args.envp = envp;
 
-    result = elf_exec(r, path, &args);
+    result = elf_exec(a->frame, path, &args);
 
     /* The new image runs: descriptors marked close-on-exec go. */
     if (result == 0)
@@ -899,25 +913,25 @@ out:
 }
 
 /* brk(addr): moves the heap end to addr; returns the end after the call (Linux: never -errno). */
-static int32_t sys_brk(registers_t *r)
+static long sys_brk(syscall_args_t *a)
 {
     process_t *proc = process_current();
 
     if (!is_user(proc))
         return -EPERM;
 
-    return (int32_t)process_brk(proc, r->ebx);
+    return (int32_t)process_brk(proc, a->a0);
 }
 
-static int32_t sys_kill(registers_t *r)
+static long sys_kill(syscall_args_t *a)
 {
-    return process_send_signal((int)r->ebx, (int)r->ecx);
+    return process_send_signal((int)a->a0, (int)a->a1);
 }
 
-static int32_t sys_dup(registers_t *r)
+static long sys_dup(syscall_args_t *a)
 {
     process_t *proc = process_current();
-    file_t *file = fd_get(proc, (int)r->ebx);
+    file_t *file = fd_get(proc, (int)a->a0);
 
     if (!file)
         return -EBADF;
@@ -931,16 +945,16 @@ static int32_t sys_dup(registers_t *r)
 }
 
 /* dup2(fd, newfd): newfd (closed first if open) becomes a copy of fd. */
-static int32_t sys_dup2(registers_t *r)
+static long sys_dup2(syscall_args_t *a)
 {
     process_t *proc = process_current();
-    file_t *file = fd_get(proc, (int)r->ebx);
-    int newfd = (int)r->ecx;
+    file_t *file = fd_get(proc, (int)a->a0);
+    int newfd = (int)a->a1;
 
     if (!file || newfd < 0 || newfd >= PROCESS_MAX_FD)
         return -EBADF;
 
-    if (newfd == (int)r->ebx)
+    if (newfd == (int)a->a0)
         return newfd;
 
     fd_close(proc, newfd);
@@ -951,17 +965,17 @@ static int32_t sys_dup2(registers_t *r)
 }
 
 /* fcntl(fd, cmd, arg) */
-static int32_t sys_fcntl(registers_t *r)
+static long sys_fcntl(syscall_args_t *a)
 {
     process_t *proc = process_current();
-    int fd = (int)r->ebx;
+    int fd = (int)a->a0;
     file_t *file = fd_get(proc, fd);
-    int arg = (int)r->edx;
+    int arg = (int)a->a2;
 
     if (!file)
         return -EBADF;
 
-    switch ((int)r->ecx)
+    switch ((int)a->a1)
     {
         case F_DUPFD:
         case F_DUPFD_CLOEXEC:
@@ -973,7 +987,7 @@ static int32_t sys_fcntl(registers_t *r)
 
             if (nfd < 0)
                 file_close(file);
-            else if ((int)r->ecx == F_DUPFD_CLOEXEC)
+            else if ((int)a->a1 == F_DUPFD_CLOEXEC)
                 G(proc)->fd_flags[nfd] = FD_CLOEXEC;
 
             return nfd;
@@ -1008,11 +1022,11 @@ static int32_t sys_fcntl(registers_t *r)
  * ready, timeout_ms passes (< 0: no limit, 0: just look), or the process
  * is killed (-EINTR). Returns how many entries have revents set.
  */
-static int32_t sys_poll(registers_t *r)
+static long sys_poll(syscall_args_t *a)
 {
     process_t *proc = process_current();
-    uint32_t nfds = r->ecx;
-    int32_t timeout = (int32_t)r->edx;
+    uint32_t nfds = a->a1;
+    int32_t timeout = (int32_t)a->a2;
 
     if (nfds > POLL_MAX_FDS)
         return -EINVAL;
@@ -1022,7 +1036,7 @@ static int32_t sys_poll(registers_t *r)
     if (!fds)
         return -ENOMEM;
 
-    if (nfds && from_caller(fds, r->ebx, nfds * sizeof(struct pollfd)) != 0)
+    if (nfds && from_caller(fds, a->a0, nfds * sizeof(struct pollfd)) != 0)
     {
         kfree(fds);
         return -EFAULT;
@@ -1078,7 +1092,7 @@ static int32_t sys_poll(registers_t *r)
         }
     }
 
-    if (ready >= 0 && nfds && to_caller(r->ebx, fds, nfds * sizeof(struct pollfd)) != 0)
+    if (ready >= 0 && nfds && to_caller(a->a0, fds, nfds * sizeof(struct pollfd)) != 0)
         ready = -EFAULT;
 
     kfree(fds);
@@ -1087,7 +1101,7 @@ static int32_t sys_poll(registers_t *r)
 
 /* pipe(int fds[2]): fds[0] is the read end, fds[1] the write end. */
 /* pipe(fds) and pipe2(fds, flags): O_CLOEXEC, O_NONBLOCK on both ends. */
-static int32_t do_pipe(uint32_t ufds, uint32_t flags)
+static int32_t do_pipe(uaddr_t ufds, uint32_t flags)
 {
     process_t *proc = process_current();
     file_t *read_end, *write_end;
@@ -1131,42 +1145,42 @@ static int32_t do_pipe(uint32_t ufds, uint32_t flags)
     return 0;
 }
 
-static int32_t sys_pipe(registers_t *r)
+static long sys_pipe(syscall_args_t *a)
 {
-    return do_pipe(r->ebx, 0);
+    return do_pipe(a->a0, 0);
 }
 
-static int32_t sys_pipe2(registers_t *r)
+static long sys_pipe2(syscall_args_t *a)
 {
-    return do_pipe(r->ebx, r->ecx);
+    return do_pipe(a->a0, a->a1);
 }
 
 /*
  * membarrier(cmd, flags): with one CPU every thread already sees the
  * others' writes in order, so the barriers are no-ops.
  */
-static int32_t sys_membarrier(registers_t *r)
+static long sys_membarrier(syscall_args_t *a)
 {
     const uint32_t supported = MEMBARRIER_CMD_GLOBAL | MEMBARRIER_CMD_PRIVATE_EXPEDITED |
                                MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED;
 
-    if (r->ecx != 0)
+    if (a->a1 != 0)
         return -EINVAL;
 
-    if (r->ebx == MEMBARRIER_CMD_QUERY)
+    if (a->a0 == MEMBARRIER_CMD_QUERY)
         return (int32_t)supported;
 
-    return (r->ebx & supported) && !(r->ebx & (r->ebx - 1)) ? 0 : -EINVAL;
+    return (a->a0 & supported) && !(a->a0 & (a->a0 - 1)) ? 0 : -EINVAL;
 }
 
-static int32_t sys_setpgid(registers_t *r)
+static long sys_setpgid(syscall_args_t *a)
 {
-    return process_setpgid(r->ebx, r->ecx);
+    return process_setpgid(a->a0, a->a1);
 }
 
-static int32_t sys_getpgid(registers_t *r)
+static long sys_getpgid(syscall_args_t *a)
 {
-    process_t *proc = r->ebx ? process_find(r->ebx) : process_current();
+    process_t *proc = a->a0 ? process_find(a->a0) : process_current();
 
     if (!proc || proc->type != PROCESS_USER)
         return -ESRCH;
@@ -1174,16 +1188,16 @@ static int32_t sys_getpgid(registers_t *r)
     return (int32_t)G(proc)->pgid;
 }
 
-static int32_t sys_tcsetpgrp(registers_t *r)
+static long sys_tcsetpgrp(syscall_args_t *a)
 {
-    process_set_foreground(r->ebx);
+    process_set_foreground(a->a0);
 
     return 0;
 }
 
-static int32_t sys_tcgetpgrp(registers_t *r)
+static long sys_tcgetpgrp(syscall_args_t *a)
 {
-    (void)r;
+    (void)a;
 
     return (int32_t)process_get_foreground();
 }
@@ -1199,9 +1213,9 @@ static void copy_name(char *dst, const char *src, uint32_t size)
     dst[i] = '\0';
 }
 
-static int32_t sys_procinfo(registers_t *r)
+static long sys_procinfo(syscall_args_t *a)
 {
-    int slot = (int)r->ebx;
+    int slot = (int)a->a0;
 
     if (slot < 0 || slot >= MAX_PROCESS)
         return -EINVAL;
@@ -1227,13 +1241,13 @@ static int32_t sys_procinfo(registers_t *r)
 
     irq_restore(flags);
 
-    if (used && to_caller(r->ecx, &info, sizeof(info)) != 0)
+    if (used && to_caller(a->a1, &info, sizeof(info)) != 0)
         return -EFAULT;
 
     return used;
 }
 
-static int32_t sys_meminfo(registers_t *r)
+static long sys_meminfo(syscall_args_t *a)
 {
     struct meminfo info;
     heap_stats_t heap;
@@ -1254,7 +1268,7 @@ static int32_t sys_meminfo(registers_t *r)
     info.cache_writes = cache.writes;
     info.cache_bulk = cache.bulk;
 
-    return to_caller(r->ebx, &info, sizeof(info));
+    return to_caller(a->a0, &info, sizeof(info));
 }
 
 /* Fills Linux's statfs64 for the file system holding inode. */
@@ -1284,34 +1298,34 @@ static int linux_statfs(inode_t *inode, struct linux_statfs64 *st)
 }
 
 /* statfs64(path, size, &buf) and fstatfs64(fd, size, &buf). */
-static int32_t sys_statfs64(registers_t *r)
+static long sys_statfs64(syscall_args_t *a)
 {
     char path[PATH_MAX];
     inode_t *inode;
     struct linux_statfs64 st;
     int err;
 
-    if (r->ecx != sizeof(st))
+    if (a->a1 != sizeof(st))
         return -EINVAL;
 
-    if ((err = path_from_caller(path, r->ebx)) != 0 || (err = vfs_lookup(path, &inode)) != 0)
+    if ((err = path_from_caller(path, a->a0)) != 0 || (err = vfs_lookup(path, &inode)) != 0)
         return err;
 
     err = linux_statfs(inode, &st);
     inode_put(inode);
 
-    return err ? err : to_caller(r->edx, &st, sizeof(st));
+    return err ? err : to_caller(a->a2, &st, sizeof(st));
 }
 
-static int32_t sys_fstatfs64(registers_t *r)
+static long sys_fstatfs64(syscall_args_t *a)
 {
-    file_t *file = fd_get(process_current(), (int)r->ebx);
+    file_t *file = fd_get(process_current(), (int)a->a0);
     struct linux_statfs64 st;
 
     if (!file)
         return -EBADF;
 
-    if (r->ecx != sizeof(st))
+    if (a->a1 != sizeof(st))
         return -EINVAL;
 
     if (file->type != FILE_INODE)
@@ -1319,17 +1333,17 @@ static int32_t sys_fstatfs64(registers_t *r)
 
     int err = linux_statfs(file->inode, &st);
 
-    return err ? err : to_caller(r->edx, &st, sizeof(st));
+    return err ? err : to_caller(a->a2, &st, sizeof(st));
 }
 
-static int32_t sys_statfs(registers_t *r)
+static long sys_statfs(syscall_args_t *a)
 {
     char path[PATH_MAX];
     inode_t *inode;
     statfs_t fs;
     int err;
 
-    if ((err = path_from_caller(path, r->ebx)) != 0 || (err = vfs_lookup(path, &inode)) != 0)
+    if ((err = path_from_caller(path, a->a0)) != 0 || (err = vfs_lookup(path, &inode)) != 0)
         return err;
 
     struct statfs info;
@@ -1350,14 +1364,14 @@ static int32_t sys_statfs(registers_t *r)
     info.f_files = fs.total_inodes;
     info.f_ffree = fs.free_inodes;
 
-    return to_caller(r->ecx, &info, sizeof(info));
+    return to_caller(a->a1, &info, sizeof(info));
 }
 
-static int32_t sys_pciinfo(registers_t *r)
+static long sys_pciinfo(syscall_args_t *a)
 {
-    const pci_device_t *d = pci_get_device((int)r->ebx);
+    const pci_device_t *d = pci_get_device((int)a->a0);
 
-    if ((int)r->ebx < 0 || !d)
+    if ((int)a->a0 < 0 || !d)
         return -ENODEV;
 
     struct pciinfo info;
@@ -1380,12 +1394,12 @@ static int32_t sys_pciinfo(registers_t *r)
     copy_name(info.class_name, pci_class_name(d), sizeof(info.class_name));
     copy_name(info.vendor_name, pci_vendor_name(d->vendor_id), sizeof(info.vendor_name));
 
-    return to_caller(r->ecx, &info, sizeof(info));
+    return to_caller(a->a1, &info, sizeof(info));
 }
 
-static int32_t sys_reboot(registers_t *r)
+static long sys_reboot(syscall_args_t *a)
 {
-    switch (r->ebx)
+    switch (a->a0)
     {
         case REBOOT_RESTART:
             kprintf("Rebooting...\n");
@@ -1402,9 +1416,9 @@ static int32_t sys_reboot(registers_t *r)
     }
 }
 
-static int32_t sys_isatty(registers_t *r)
+static long sys_isatty(syscall_args_t *a)
 {
-    file_t *file = fd_get(process_current(), (int)r->ebx);
+    file_t *file = fd_get(process_current(), (int)a->a0);
 
     if (!file)
         return -EBADF;
@@ -1416,9 +1430,9 @@ _Static_assert(NETDEV_LOOPBACK == NETIF_LOOPBACK && NETDEV_ETHERNET == NETIF_ETH
                NETDEV_UP == NETIF_UP && NETDEV_RUNNING == NETIF_RUNNING,
                "netdev constants must match the netinfo ABI");
 
-static int32_t sys_netinfo(registers_t *r)
+static long sys_netinfo(syscall_args_t *a)
 {
-    netdev_t *d = netdev_get((int)r->ebx);
+    netdev_t *d = netdev_get((int)a->a0);
 
     if (!d)
         return -ENODEV;
@@ -1454,7 +1468,7 @@ static int32_t sys_netinfo(registers_t *r)
     put_be32(info.gateway, d->ipv4_gateway);
     info.dhcp_lease = dhcp_lease_left(d);
 
-    return to_caller(r->ecx, &info, sizeof(info));
+    return to_caller(a->a1, &info, sizeof(info));
 }
 
 static int netmask_ok(uint32_t mask)
@@ -1465,10 +1479,10 @@ static int netmask_ok(uint32_t mask)
     return (inv & (inv + 1)) == 0;
 }
 
-static int32_t sys_netconfig(registers_t *r)
+static long sys_netconfig(syscall_args_t *a)
 {
     char name[PATH_MAX];
-    int err = path_from_caller(name, r->ebx);
+    int err = path_from_caller(name, a->a0);
 
     if (err)
         return err;
@@ -1480,7 +1494,7 @@ static int32_t sys_netconfig(registers_t *r)
 
     struct netconfig cfg;
 
-    if (from_caller(&cfg, r->ecx, sizeof(cfg)) != 0)
+    if (from_caller(&cfg, a->a1, sizeof(cfg)) != 0)
         return -EFAULT;
 
     if ((cfg.set & NETCONF_UP) && (cfg.set & NETCONF_DOWN))
@@ -1545,7 +1559,7 @@ static int socket_of(int fd, socket_t **out, int *nonblock)
     return 0;
 }
 
-static int sockaddr_from_caller(uint32_t src, uint32_t len, uint32_t *addr, uint16_t *port)
+static int sockaddr_from_caller(uaddr_t src, uint32_t len, uint32_t *addr, uint16_t *port)
 {
     struct sockaddr_in sin;
 
@@ -1564,7 +1578,7 @@ static int sockaddr_from_caller(uint32_t src, uint32_t len, uint32_t *addr, uint
 }
 
 /* Writes addr:port to dst (at most *len_ptr bytes) and stores the full size in *len_ptr. */
-static int sockaddr_to_caller(uint32_t dst, uint32_t len_ptr, uint32_t addr, uint16_t port)
+static int sockaddr_to_caller(uaddr_t dst, uaddr_t len_ptr, uint32_t addr, uint16_t port)
 {
     struct sockaddr_in sin;
     uint32_t len;
@@ -1586,7 +1600,7 @@ static int sockaddr_to_caller(uint32_t dst, uint32_t len_ptr, uint32_t addr, uin
 }
 
 /* socket(domain, type | SOCK_NONBLOCK | SOCK_CLOEXEC, protocol) */
-static int32_t sock_new(uint32_t *a)
+static int32_t sock_new(const uintptr_t *a)
 {
     socket_t *so;
     file_t *file;
@@ -1619,7 +1633,7 @@ static int32_t sock_new(uint32_t *a)
 }
 
 /* accept(fd, &addr, &addrlen): a new descriptor for the next connection. */
-static int32_t sock_accept_call(socket_t *so, uint32_t *a, int nonblock)
+static int32_t sock_accept_call(socket_t *so, const uintptr_t *a, int nonblock)
 {
     socket_t *nso;
     file_t *file;
@@ -1655,7 +1669,7 @@ static int32_t sock_accept_call(socket_t *so, uint32_t *a, int nonblock)
     return fd;
 }
 
-static int32_t sock_send_call(socket_t *so, uint32_t *a, int nonblock)
+static int32_t sock_send_call(socket_t *so, const uintptr_t *a, int nonblock)
 {
     uint32_t len = a[2];
     int flags = (int)a[3] | (nonblock ? MSG_DONTWAIT : 0);
@@ -1689,7 +1703,7 @@ static int32_t sock_send_call(socket_t *so, uint32_t *a, int nonblock)
     return r;
 }
 
-static int32_t sock_recv_call(socket_t *so, uint32_t *a, int nonblock)
+static int32_t sock_recv_call(socket_t *so, const uintptr_t *a, int nonblock)
 {
     uint32_t len = a[2] < SOCK_IO_MAX ? a[2] : SOCK_IO_MAX;
     process_t *proc = process_current();
@@ -1727,7 +1741,7 @@ static int32_t sock_recv_call(socket_t *so, uint32_t *a, int nonblock)
  * One socket operation, its arguments in a[] (as socketcall passes them
  * or, for the direct calls such as socket(359), from the registers).
  */
-static int32_t socket_op(uint32_t op, uint32_t *a)
+static int32_t socket_op(uint32_t op, const uintptr_t *a)
 {
     if (op == SOCKOP_SOCKET)
         return sock_new(a);
@@ -1830,7 +1844,7 @@ static int32_t socket_op(uint32_t op, uint32_t *a)
     return -EINVAL;
 }
 
-static int32_t sys_socketcall(registers_t *r)
+static long sys_socketcall(syscall_args_t *a)
 {
     /* Argument words each call takes. */
     static const uint8_t nargs[] =
@@ -1842,47 +1856,51 @@ static int32_t sys_socketcall(registers_t *r)
         [SOCKOP_SETSOCKOPT] = 5, [SOCKOP_GETSOCKOPT] = 5, [SOCKOP_ACCEPT4] = 4,
     };
 
-    uint32_t op = r->ebx;
-    uint32_t a[6];
+    uint32_t op = a->a0;
+    uint32_t words[6];      /* an ia32 caller's array of 32-bit arguments */
+    uintptr_t args[6] = { 0 };
 
     if (op >= sizeof(nargs) || nargs[op] == 0)
         return -EINVAL;
 
-    if (from_caller(a, r->ecx, nargs[op] * sizeof(uint32_t)) != 0)
+    if (from_caller(words, a->a1, nargs[op] * sizeof(uint32_t)) != 0)
         return -EFAULT;
 
-    return socket_op(op, a);
+    for (int i = 0; i < nargs[op]; i++)
+        args[i] = words[i];
+
+    return socket_op(op, args);
 }
 
 /* The direct socket calls (Linux 4.3): the same operations, arguments in registers. */
-static int32_t socket_direct(registers_t *r, uint32_t op)
+static long socket_direct(syscall_args_t *a, uint32_t op)
 {
-    uint32_t a[6] = { r->ebx, r->ecx, r->edx, r->esi, r->edi, r->ebp };
+    uintptr_t args[6] = { a->a0, a->a1, a->a2, a->a3, a->a4, a->a5 };
 
-    return socket_op(op, a);
+    return socket_op(op, args);
 }
 
-static int32_t sys_socket(registers_t *r)      { return socket_direct(r, SOCKOP_SOCKET); }
-static int32_t sys_bind(registers_t *r)        { return socket_direct(r, SOCKOP_BIND); }
-static int32_t sys_connect(registers_t *r)     { return socket_direct(r, SOCKOP_CONNECT); }
-static int32_t sys_listen(registers_t *r)      { return socket_direct(r, SOCKOP_LISTEN); }
-static int32_t sys_accept4(registers_t *r)     { return socket_direct(r, SOCKOP_ACCEPT4); }
-static int32_t sys_getsockopt(registers_t *r)  { return socket_direct(r, SOCKOP_GETSOCKOPT); }
-static int32_t sys_setsockopt(registers_t *r)  { return socket_direct(r, SOCKOP_SETSOCKOPT); }
-static int32_t sys_getsockname(registers_t *r) { return socket_direct(r, SOCKOP_GETSOCKNAME); }
-static int32_t sys_getpeername(registers_t *r) { return socket_direct(r, SOCKOP_GETPEERNAME); }
-static int32_t sys_sendto(registers_t *r)      { return socket_direct(r, SOCKOP_SENDTO); }
-static int32_t sys_recvfrom(registers_t *r)    { return socket_direct(r, SOCKOP_RECVFROM); }
-static int32_t sys_shutdown(registers_t *r)    { return socket_direct(r, SOCKOP_SHUTDOWN); }
+static long sys_socket(syscall_args_t *a)      { return socket_direct(a, SOCKOP_SOCKET); }
+static long sys_bind(syscall_args_t *a)        { return socket_direct(a, SOCKOP_BIND); }
+static long sys_connect(syscall_args_t *a)     { return socket_direct(a, SOCKOP_CONNECT); }
+static long sys_listen(syscall_args_t *a)      { return socket_direct(a, SOCKOP_LISTEN); }
+static long sys_accept4(syscall_args_t *a)     { return socket_direct(a, SOCKOP_ACCEPT4); }
+static long sys_getsockopt(syscall_args_t *a)  { return socket_direct(a, SOCKOP_GETSOCKOPT); }
+static long sys_setsockopt(syscall_args_t *a)  { return socket_direct(a, SOCKOP_SETSOCKOPT); }
+static long sys_getsockname(syscall_args_t *a) { return socket_direct(a, SOCKOP_GETSOCKNAME); }
+static long sys_getpeername(syscall_args_t *a) { return socket_direct(a, SOCKOP_GETPEERNAME); }
+static long sys_sendto(syscall_args_t *a)      { return socket_direct(a, SOCKOP_SENDTO); }
+static long sys_recvfrom(syscall_args_t *a)    { return socket_direct(a, SOCKOP_RECVFROM); }
+static long sys_shutdown(syscall_args_t *a)    { return socket_direct(a, SOCKOP_SHUTDOWN); }
 
 _Static_assert(ARP_STATE_INCOMPLETE == ARPINFO_INCOMPLETE &&
                ARP_STATE_REACHABLE == ARPINFO_REACHABLE,
                "ARP states must match the arpinfo ABI");
 
-static int32_t sys_arpinfo(registers_t *r)
+static long sys_arpinfo(syscall_args_t *a)
 {
     arp_entry_info_t e;
-    int used = arp_get_entry((int)r->ebx, &e);
+    int used = arp_get_entry((int)a->a0, &e);
 
     if (used < 0)
         return -ENOENT;
@@ -1900,7 +1918,7 @@ static int32_t sys_arpinfo(registers_t *r)
     info.expires = e.seconds_left;
     info.pending = e.pending;
 
-    return to_caller(r->ecx, &info, sizeof(info)) == 0 ? 1 : -EFAULT;
+    return to_caller(a->a1, &info, sizeof(info)) == 0 ? 1 : -EFAULT;
 }
 
 /* A process that has socket so open (the first found), 0 if none. */
@@ -1933,11 +1951,11 @@ static uint32_t socket_owner(const void *so)
 }
 
 /* sockinfo(index, &info): one socket or TCP connection (netstat). */
-static int32_t sys_sockinfo(registers_t *r)
+static long sys_sockinfo(syscall_args_t *a)
 {
     sock_info_t s;
 
-    if (!sock_get_info((int)r->ebx, &s))
+    if (!sock_get_info((int)a->a0, &s))
         return -ENOENT;
 
     struct sockinfo info;
@@ -1954,7 +1972,7 @@ static int32_t sys_sockinfo(registers_t *r)
     info.send_queued = s.send_queued;
     info.pid = socket_owner(s.so);
 
-    return to_caller(r->ecx, &info, sizeof(info)) == 0 ? 0 : -EFAULT;
+    return to_caller(a->a1, &info, sizeof(info)) == 0 ? 0 : -EFAULT;
 }
 
 /* ---- Linux compatibility (ROADMAP 10 L2): what static busybox / musl programs call ---- */
@@ -2015,7 +2033,7 @@ static void stat_to_statx(const struct stat *st, struct statx *out)
  * remember its path. With AT_EMPTY_PATH, an empty path means dirfd itself:
  * *file_out is set and the path left empty. Returns 0 or -errno.
  */
-static int at_path(int dirfd, uint32_t upath, int flags, char *path_out, file_t **file_out)
+static int at_path(int dirfd, uaddr_t upath, int flags, char *path_out, file_t **file_out)
 {
     int err = path_from_caller(path_out, upath);
 
@@ -2057,7 +2075,7 @@ static int at_path(int dirfd, uint32_t upath, int flags, char *path_out, file_t 
 }
 
 /* The stat of (dirfd, path) for the *at() calls. */
-static int at_stat(int dirfd, uint32_t upath, int flags, struct stat *st)
+static int at_stat(int dirfd, uaddr_t upath, int flags, struct stat *st)
 {
     char path[PATH_MAX];
     file_t *file;
@@ -2076,7 +2094,7 @@ static int at_stat(int dirfd, uint32_t upath, int flags, struct stat *st)
  * (futimens). now: use the current time; omit: change nothing. Only the
  * mtime is kept (there is no atime); ctime becomes now.
  */
-static int32_t set_mtime_at(int dirfd, uint32_t upath, int flags, uint32_t mtime, int now, int omit)
+static int32_t set_mtime_at(int dirfd, uaddr_t upath, int flags, uint32_t mtime, int now, int omit)
 {
     char path[PATH_MAX];
     file_t *file = 0;
@@ -2116,18 +2134,18 @@ static int32_t set_mtime_at(int dirfd, uint32_t upath, int flags, uint32_t mtime
 }
 
 /* utimensat(dirfd, path, times[2], flags), times as 32-bit (time64 = 0) or 64-bit timespecs. */
-static int32_t utimensat_call(registers_t *r, int time64)
+static long utimensat_call(syscall_args_t *a, int time64)
 {
     uint32_t sec = 0;
     long nsec = UTIME_NOW;
 
-    if (r->edx)
+    if (a->a2)
     {
         if (time64)
         {
             struct linux_timespec64 ts[2];
 
-            if (from_caller(ts, r->edx, sizeof(ts)) != 0)
+            if (from_caller(ts, a->a2, sizeof(ts)) != 0)
                 return -EFAULT;
 
             sec = (uint32_t)ts[1].tv_sec;
@@ -2137,7 +2155,7 @@ static int32_t utimensat_call(registers_t *r, int time64)
         {
             struct linux_timespec ts[2];
 
-            if (from_caller(ts, r->edx, sizeof(ts)) != 0)
+            if (from_caller(ts, a->a2, sizeof(ts)) != 0)
                 return -EFAULT;
 
             sec = (uint32_t)ts[1].tv_sec;
@@ -2148,24 +2166,24 @@ static int32_t utimensat_call(registers_t *r, int time64)
             return -EINVAL;
     }
 
-    if (r->esi & ~(uint32_t)(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+    if (a->a3 & ~(uint32_t)(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
         return -EINVAL;
 
-    return set_mtime_at((int)r->ebx, r->ecx, (int)r->esi, sec, nsec == UTIME_NOW, nsec == UTIME_OMIT);
+    return set_mtime_at((int)a->a0, a->a1, (int)a->a3, sec, nsec == UTIME_NOW, nsec == UTIME_OMIT);
 }
 
-static int32_t sys_utimensat(registers_t *r)
+static long sys_utimensat(syscall_args_t *a)
 {
-    return utimensat_call(r, 0);
+    return utimensat_call(a, 0);
 }
 
-static int32_t sys_utimensat_time64(registers_t *r)
+static long sys_utimensat_time64(syscall_args_t *a)
 {
-    return utimensat_call(r, 1);
+    return utimensat_call(a, 1);
 }
 
 /* futimesat(dirfd, path, tv[2]) and utimes(path, tv[2]): timevals, 0 = now. */
-static int32_t futimesat_call(int dirfd, uint32_t upath, uint32_t utv)
+static int32_t futimesat_call(int dirfd, uaddr_t upath, uaddr_t utv)
 {
     struct linux_timeval tv[2];
 
@@ -2184,14 +2202,14 @@ static int32_t futimesat_call(int dirfd, uint32_t upath, uint32_t utv)
     return set_mtime_at(dirfd, upath, 0, utv ? (uint32_t)tv[1].tv_sec : 0, !utv, 0);
 }
 
-static int32_t sys_futimesat(registers_t *r)
+static long sys_futimesat(syscall_args_t *a)
 {
-    return futimesat_call((int)r->ebx, r->ecx, r->edx);
+    return futimesat_call((int)a->a0, a->a1, a->a2);
 }
 
-static int32_t sys_utimes(registers_t *r)
+static long sys_utimes(syscall_args_t *a)
 {
-    return futimesat_call(AT_FDCWD, r->ebx, r->ecx);
+    return futimesat_call(AT_FDCWD, a->a0, a->a1);
 }
 
 /* ---- sendfile ---- */
@@ -2202,12 +2220,12 @@ static int32_t sys_utimes(registers_t *r)
  * stopped, leaving in's own offset alone. A regular file is copied up to
  * count or its end; a pipe or socket gives what one read returns.
  */
-static int32_t sendfile_call(registers_t *r, int off64)
+static long sendfile_call(syscall_args_t *a, int off64)
 {
     process_t *proc = process_current();
-    file_t *out = fd_get(proc, (int)r->ebx);
-    file_t *in = fd_get(proc, (int)r->ecx);
-    uint32_t count = r->esi;
+    file_t *out = fd_get(proc, (int)a->a0);
+    file_t *in = fd_get(proc, (int)a->a1);
+    uint32_t count = a->a3;
 
     if (!out || !in)
         return -EBADF;
@@ -2215,7 +2233,7 @@ static int32_t sendfile_call(registers_t *r, int off64)
     int regular = in->type == FILE_INODE && in->inode->type == INODE_FILE;
     uint32_t pos;
 
-    if (r->edx)
+    if (a->a2)
     {
         if (!regular)
             return -ESPIPE;
@@ -2224,7 +2242,7 @@ static int32_t sendfile_call(registers_t *r, int off64)
         {
             long long off;
 
-            if (from_caller(&off, r->edx, sizeof(off)) != 0)
+            if (from_caller(&off, a->a2, sizeof(off)) != 0)
                 return -EFAULT;
 
             if (off < 0)
@@ -2239,7 +2257,7 @@ static int32_t sendfile_call(registers_t *r, int off64)
         {
             int32_t off;
 
-            if (from_caller(&off, r->edx, sizeof(off)) != 0)
+            if (from_caller(&off, a->a2, sizeof(off)) != 0)
                 return -EFAULT;
 
             if (off < 0)
@@ -2293,12 +2311,12 @@ static int32_t sendfile_call(registers_t *r, int off64)
 
     kfree(buf);
 
-    if (r->edx)
+    if (a->a2)
     {
         long long off = pos;
 
         /* The low word first: an off_t is its first four bytes. */
-        if (to_caller(r->edx, &off, off64 ? sizeof(off) : sizeof(int32_t)) != 0)
+        if (to_caller(a->a2, &off, off64 ? sizeof(off) : sizeof(int32_t)) != 0)
             return -EFAULT;
     }
     else if (regular)
@@ -2307,19 +2325,19 @@ static int32_t sendfile_call(registers_t *r, int off64)
     return done > 0 ? (int32_t)done : error;
 }
 
-static int32_t sys_sendfile(registers_t *r)
+static long sys_sendfile(syscall_args_t *a)
 {
-    return sendfile_call(r, 0);
+    return sendfile_call(a, 0);
 }
 
-static int32_t sys_sendfile64(registers_t *r)
+static long sys_sendfile64(syscall_args_t *a)
 {
-    return sendfile_call(r, 1);
+    return sendfile_call(a, 1);
 }
 
 /* ---- sysinfo, getgroups ---- */
 
-static int32_t sys_sysinfo(registers_t *r)
+static long sys_sysinfo(syscall_args_t *a)
 {
     struct linux_sysinfo info;
     uint32_t flags = irq_save();
@@ -2337,17 +2355,17 @@ static int32_t sys_sysinfo(registers_t *r)
     info.procs = procs;
     info.mem_unit = PAGE_SIZE;
 
-    return to_caller(r->ebx, &info, sizeof(info));
+    return to_caller(a->a0, &info, sizeof(info));
 }
 
 /* getgroups(size, list): every process is root with no supplementary groups. */
-static int32_t sys_getgroups(registers_t *r)
+static long sys_getgroups(syscall_args_t *a)
 {
-    (void)r;
+    (void)a;
     return 0;
 }
 
-static int32_t stat64_to_caller(uint32_t dst, const struct stat *st)
+static int32_t stat64_to_caller(uaddr_t dst, const struct stat *st)
 {
     struct stat64 st64;
 
@@ -2357,21 +2375,21 @@ static int32_t stat64_to_caller(uint32_t dst, const struct stat *st)
 }
 
 /* stat64(path, &st64) and lstat64: there are no symbolic links, so they are the same. */
-static int32_t sys_stat64(registers_t *r)
+static long sys_stat64(syscall_args_t *a)
 {
     char path[PATH_MAX];
     struct stat st;
     int err;
 
-    if ((err = path_from_caller(path, r->ebx)) != 0 || (err = vfs_stat(path, &st)) != 0)
+    if ((err = path_from_caller(path, a->a0)) != 0 || (err = vfs_stat(path, &st)) != 0)
         return err;
 
-    return stat64_to_caller(r->ecx, &st);
+    return stat64_to_caller(a->a1, &st);
 }
 
-static int32_t sys_fstat64(registers_t *r)
+static long sys_fstat64(syscall_args_t *a)
 {
-    file_t *file = fd_get(process_current(), (int)r->ebx);
+    file_t *file = fd_get(process_current(), (int)a->a0);
     struct stat st;
 
     if (!file)
@@ -2379,31 +2397,31 @@ static int32_t sys_fstat64(registers_t *r)
 
     int err = file_stat(file, &st);
 
-    return err != 0 ? err : stat64_to_caller(r->ecx, &st);
+    return err != 0 ? err : stat64_to_caller(a->a1, &st);
 }
 
 /* fstatat64(dirfd, path, &st64, flags) */
-static int32_t sys_fstatat64(registers_t *r)
+static long sys_fstatat64(syscall_args_t *a)
 {
     struct stat st;
-    int err = at_stat((int)r->ebx, r->ecx, (int)r->esi, &st);
+    int err = at_stat((int)a->a0, a->a1, (int)a->a3, &st);
 
-    return err != 0 ? err : stat64_to_caller(r->edx, &st);
+    return err != 0 ? err : stat64_to_caller(a->a2, &st);
 }
 
 /* statx(dirfd, path, flags, mask, &statx): the basic fields, whatever mask asks for. */
-static int32_t sys_statx(registers_t *r)
+static long sys_statx(syscall_args_t *a)
 {
     struct stat st;
     struct statx stx;
-    int err = at_stat((int)r->ebx, r->ecx, (int)r->edx, &st);
+    int err = at_stat((int)a->a0, a->a1, (int)a->a2, &st);
 
     if (err != 0)
         return err;
 
     stat_to_statx(&st, &stx);
 
-    return to_caller(r->edi, &stx, sizeof(stx));
+    return to_caller(a->a4, &stx, sizeof(stx));
 }
 
 /* access(path, mode) and faccessat: no permissions, only whether it exists (X_OK: a file or directory). */
@@ -2415,34 +2433,34 @@ static int32_t check_access(const struct stat *st, uint32_t mode)
     return 0;
 }
 
-static int32_t sys_access(registers_t *r)
+static long sys_access(syscall_args_t *a)
 {
     char path[PATH_MAX];
     struct stat st;
     int err;
 
-    if (r->ecx & ~(uint32_t)(R_OK | W_OK | X_OK))
+    if (a->a1 & ~(uint32_t)(R_OK | W_OK | X_OK))
         return -EINVAL;
 
-    if ((err = path_from_caller(path, r->ebx)) != 0 || (err = vfs_stat(path, &st)) != 0)
+    if ((err = path_from_caller(path, a->a0)) != 0 || (err = vfs_stat(path, &st)) != 0)
         return err;
 
-    return check_access(&st, r->ecx);
+    return check_access(&st, a->a1);
 }
 
 /* faccessat(dirfd, path, mode, flags) */
-static int32_t sys_faccessat(registers_t *r)
+static long sys_faccessat(syscall_args_t *a)
 {
     struct stat st;
     int err;
 
-    if (r->edx & ~(uint32_t)(R_OK | W_OK | X_OK))
+    if (a->a2 & ~(uint32_t)(R_OK | W_OK | X_OK))
         return -EINVAL;
 
-    if ((err = at_stat((int)r->ebx, r->ecx, (int)r->esi, &st)) != 0)
+    if ((err = at_stat((int)a->a0, a->a1, (int)a->a3, &st)) != 0)
         return err;
 
-    return check_access(&st, r->edx);
+    return check_access(&st, a->a2);
 }
 
 /*
@@ -2450,39 +2468,39 @@ static int32_t sys_faccessat(registers_t *r)
  * permissions and every process is root, so these only check that the
  * file is there and succeed, as cp -p and tar expect.
  */
-static int32_t sys_chmod(registers_t *r)    /* chmod, chown, lchown (path first) */
+static long sys_chmod(syscall_args_t *a)    /* chmod, chown, lchown (path first) */
 {
     char path[PATH_MAX];
     struct stat st;
-    int err = path_from_caller(path, r->ebx);
+    int err = path_from_caller(path, a->a0);
 
     return err ? err : vfs_stat(path, &st);
 }
 
-static int32_t sys_fchmod(registers_t *r)   /* fchmod, fchown */
+static long sys_fchmod(syscall_args_t *a)   /* fchmod, fchown */
 {
-    return fd_get(process_current(), (int)r->ebx) ? 0 : -EBADF;
+    return fd_get(process_current(), (int)a->a0) ? 0 : -EBADF;
 }
 
-static int32_t sys_fchmodat(registers_t *r) /* fchmodat(dirfd, path, mode) */
+static long sys_fchmodat(syscall_args_t *a) /* fchmodat(dirfd, path, mode) */
 {
     struct stat st;
 
-    return at_stat((int)r->ebx, r->ecx, 0, &st);
+    return at_stat((int)a->a0, a->a1, 0, &st);
 }
 
-static int32_t sys_fchownat(registers_t *r) /* fchownat(dirfd, path, uid, gid, flags) */
+static long sys_fchownat(syscall_args_t *a) /* fchownat(dirfd, path, uid, gid, flags) */
 {
     struct stat st;
 
-    return at_stat((int)r->ebx, r->ecx, (int)r->edi, &st);
+    return at_stat((int)a->a0, a->a1, (int)a->a4, &st);
 }
 
 /*
  * readlink: the only links are procfs's (/proc/<pid>/exe, cwd, fd/N);
  * anything else that exists is -EINVAL, as for a file that is not a link.
  */
-static int32_t do_readlink(const char *path, uint32_t ubuf, uint32_t size)
+static int32_t do_readlink(const char *path, uaddr_t ubuf, uint32_t size)
 {
     char abs[PATH_MAX], target[PATH_MAX];
     struct stat st;
@@ -2502,60 +2520,60 @@ static int32_t do_readlink(const char *path, uint32_t ubuf, uint32_t size)
     return -EINVAL;
 }
 
-static int32_t sys_readlink(registers_t *r)
+static long sys_readlink(syscall_args_t *a)
 {
     char path[PATH_MAX];
     int err;
 
-    if ((int32_t)r->edx <= 0)
+    if ((int32_t)a->a2 <= 0)
         return -EINVAL;
 
-    if ((err = path_from_caller(path, r->ebx)) != 0)
+    if ((err = path_from_caller(path, a->a0)) != 0)
         return err;
 
-    return do_readlink(path, r->ecx, r->edx);
+    return do_readlink(path, a->a1, a->a2);
 }
 
 /* readlinkat(dirfd, path, buf, size) */
-static int32_t sys_readlinkat(registers_t *r)
+static long sys_readlinkat(syscall_args_t *a)
 {
     char path[PATH_MAX];
     file_t *file;
     int err;
 
-    if ((int32_t)r->esi <= 0)
+    if ((int32_t)a->a3 <= 0)
         return -EINVAL;
 
-    if ((err = at_path((int)r->ebx, r->ecx, 0, path, &file)) != 0)
+    if ((err = at_path((int)a->a0, a->a1, 0, path, &file)) != 0)
         return err;
 
-    return file ? -EINVAL : do_readlink(path, r->edx, r->esi);
+    return file ? -EINVAL : do_readlink(path, a->a2, a->a3);
 }
 
 /* _llseek(fd, offset_high, offset_low, &result, whence): the 64-bit lseek musl uses. */
-static int32_t sys_llseek(registers_t *r)
+static long sys_llseek(syscall_args_t *a)
 {
-    file_t *file = fd_get(process_current(), (int)r->ebx);
+    file_t *file = fd_get(process_current(), (int)a->a0);
 
     if (!file)
         return -EBADF;
 
     /* Files are below 8 MB: the offset must fit in 32 bits (signed). */
-    if (r->ecx != ((int32_t)r->edx < 0 ? 0xFFFFFFFFu : 0))
+    if (a->a1 != ((int32_t)a->a2 < 0 ? 0xFFFFFFFFu : 0))
         return -EINVAL;
 
-    int32_t pos = file_seek(file, (int32_t)r->edx, (int)r->edi);
+    int32_t pos = file_seek(file, (int32_t)a->a2, (int)a->a4);
 
     if (pos < 0)
         return pos;
 
     long long result = pos;
 
-    return to_caller(r->esi, &result, sizeof(result));
+    return to_caller(a->a3, &result, sizeof(result));
 }
 
 /* wait4(pid, &status, options, &rusage) and waitpid(pid, &status, options). */
-static int32_t do_wait(int pid, uint32_t ustatus, uint32_t options, uint32_t urusage)
+static int32_t do_wait(int pid, uaddr_t ustatus, uint32_t options, uaddr_t urusage)
 {
     int status;
 
@@ -2578,14 +2596,14 @@ static int32_t do_wait(int pid, uint32_t ustatus, uint32_t options, uint32_t uru
     return got;
 }
 
-static int32_t sys_waitpid(registers_t *r)
+static long sys_waitpid(syscall_args_t *a)
 {
-    return do_wait((int)r->ebx, r->ecx, r->edx, 0);
+    return do_wait((int)a->a0, a->a1, a->a2, 0);
 }
 
-static int32_t sys_wait4(registers_t *r)
+static long sys_wait4(syscall_args_t *a)
 {
-    return do_wait((int)r->ebx, r->ecx, r->edx, r->esi);
+    return do_wait((int)a->a0, a->a1, a->a2, a->a3);
 }
 
 static void copy_field(char *dst, const char *src)
@@ -2599,12 +2617,12 @@ static void copy_field(char *dst, const char *src)
  * show. busybox renames itself after running an applet via
  * /proc/self/exe. Anything else is -EINVAL.
  */
-static int32_t sys_prctl(registers_t *r)
+static long sys_prctl(syscall_args_t *a)
 {
     process_t *proc = process_current();
     char name[PROCESS_NAME_LEN];
 
-    switch (r->ebx)
+    switch (a->a0)
     {
         case PR_SET_NAME:
             memset(name, 0, sizeof(name));
@@ -2612,7 +2630,7 @@ static int32_t sys_prctl(registers_t *r)
             /* Longer names are cut, not refused: read byte by byte up to the limit. */
             for (uint32_t i = 0; i < sizeof(name) - 1; i++)
             {
-                if (from_caller(&name[i], r->ecx + i, 1) != 0)
+                if (from_caller(&name[i], a->a1 + i, 1) != 0)
                     return -EFAULT;
 
                 if (!name[i])
@@ -2625,14 +2643,14 @@ static int32_t sys_prctl(registers_t *r)
         case PR_GET_NAME:
             memcpy(name, proc->name, sizeof(name));
             name[sizeof(name) - 1] = '\0';
-            return to_caller(r->ecx, name, sizeof(name));
+            return to_caller(a->a1, name, sizeof(name));
 
         default:
             return -EINVAL;
     }
 }
 
-static int32_t sys_uname(registers_t *r)
+static long sys_uname(syscall_args_t *a)
 {
     struct utsname u;
 
@@ -2644,59 +2662,59 @@ static int32_t sys_uname(registers_t *r)
     copy_field(u.machine, "i686");
     copy_field(u.domainname, "(none)");
 
-    return to_caller(r->ebx, &u, sizeof(u));
+    return to_caller(a->a0, &u, sizeof(u));
 }
 
 /* getuid, geteuid, getgid, getegid (16- and 32-bit): there is only root. */
-static int32_t sys_getid(registers_t *r)
+static long sys_getid(syscall_args_t *a)
 {
-    (void)r;
+    (void)a;
 
     return 0;
 }
 
-static int32_t sys_getppid(registers_t *r)
+static long sys_getppid(syscall_args_t *a)
 {
-    (void)r;
+    (void)a;
 
     process_t *parent = G(process_current())->parent;
 
     return parent ? (int32_t)parent->pid : 0;
 }
 
-static int32_t sys_getpgrp(registers_t *r)
+static long sys_getpgrp(syscall_args_t *a)
 {
-    (void)r;
+    (void)a;
 
     return (int32_t)G(process_current())->pgid;
 }
 
-static int32_t sys_umask(registers_t *r)
+static long sys_umask(syscall_args_t *a)
 {
     process_t *proc = process_current();
     uint32_t old = G(proc)->umask;
 
-    G(proc)->umask = r->ebx & 0777;
+    G(proc)->umask = a->a0 & 0777;
 
     return (int32_t)old;
 }
 
 /* tkill(tid, sig): to one thread. */
-static int32_t sys_tkill(registers_t *r)
+static long sys_tkill(syscall_args_t *a)
 {
-    if ((int32_t)r->ebx <= 0)
+    if ((int32_t)a->a0 <= 0)
         return -EINVAL;
 
-    return process_send_thread_signal(0, (int)r->ebx, (int)r->ecx);
+    return process_send_thread_signal(0, (int)a->a0, (int)a->a1);
 }
 
 /* tgkill(tgid, tid, sig): to thread tid, which must be in process tgid. */
-static int32_t sys_tgkill(registers_t *r)
+static long sys_tgkill(syscall_args_t *a)
 {
-    if ((int32_t)r->ebx <= 0 || (int32_t)r->ecx <= 0)
+    if ((int32_t)a->a0 <= 0 || (int32_t)a->a1 <= 0)
         return -EINVAL;
 
-    return process_send_thread_signal((int)r->ebx, (int)r->ecx, (int)r->edx);
+    return process_send_thread_signal((int)a->a0, (int)a->a1, (int)a->a2);
 }
 
 /*
@@ -2704,9 +2722,9 @@ static int32_t sys_tgkill(registers_t *r)
  * ends the process. A stop ends the sleep too, and the call starts again
  * on SIGCONT (process_syscall_exit).
  */
-static int32_t sys_pause(registers_t *r)
+static long sys_pause(syscall_args_t *a)
 {
-    (void)r;
+    (void)a;
 
     wait_queue_t wq = WAIT_QUEUE_INIT;
     uint32_t flags = irq_save();
@@ -2744,7 +2762,7 @@ static int clock_read(uint32_t clk, uint32_t *sec, uint32_t *ms)
 }
 
 /* clock_gettime(clk, &ts) with a 32-bit (time64 = 0) or 64-bit timespec. */
-static int32_t clock_gettime_to(uint32_t clk, uint32_t dst, int time64)
+static int32_t clock_gettime_to(uint32_t clk, uaddr_t dst, int time64)
 {
     uint32_t sec, ms;
     int err = clock_read(clk, &sec, &ms);
@@ -2764,18 +2782,18 @@ static int32_t clock_gettime_to(uint32_t clk, uint32_t dst, int time64)
     return to_caller(dst, &ts, sizeof(ts));
 }
 
-static int32_t sys_clock_gettime(registers_t *r)
+static long sys_clock_gettime(syscall_args_t *a)
 {
-    return clock_gettime_to(r->ebx, r->ecx, 0);
+    return clock_gettime_to(a->a0, a->a1, 0);
 }
 
-static int32_t sys_clock_gettime64(registers_t *r)
+static long sys_clock_gettime64(syscall_args_t *a)
 {
-    return clock_gettime_to(r->ebx, r->ecx, 1);
+    return clock_gettime_to(a->a0, a->a1, 1);
 }
 
 /* clock_getres(clk, &ts): the clocks step in milliseconds. */
-static int32_t clock_getres_to(uint32_t clk, uint32_t dst, int time64)
+static int32_t clock_getres_to(uint32_t clk, uaddr_t dst, int time64)
 {
     uint32_t sec, ms;
     int err = clock_read(clk, &sec, &ms);
@@ -2795,36 +2813,36 @@ static int32_t clock_getres_to(uint32_t clk, uint32_t dst, int time64)
     return to_caller(dst, &ts, sizeof(ts));
 }
 
-static int32_t sys_clock_getres(registers_t *r)
+static long sys_clock_getres(syscall_args_t *a)
 {
-    return clock_getres_to(r->ebx, r->ecx, 0);
+    return clock_getres_to(a->a0, a->a1, 0);
 }
 
-static int32_t sys_clock_getres_time64(registers_t *r)
+static long sys_clock_getres_time64(syscall_args_t *a)
 {
-    return clock_getres_to(r->ebx, r->ecx, 1);
+    return clock_getres_to(a->a0, a->a1, 1);
 }
 
 /* gettimeofday(&tv, &tz): tz (struct timezone, two ints) is zeros. */
-static int32_t sys_gettimeofday(registers_t *r)
+static long sys_gettimeofday(syscall_args_t *a)
 {
     uint32_t sec, ms;
 
     rtc_now_split(&sec, &ms);
 
-    if (r->ebx)
+    if (a->a0)
     {
         struct linux_timeval tv = { (long)sec, (long)(ms * 1000) };
 
-        if (to_caller(r->ebx, &tv, sizeof(tv)) != 0)
+        if (to_caller(a->a0, &tv, sizeof(tv)) != 0)
             return -EFAULT;
     }
 
-    if (r->ecx)
+    if (a->a1)
     {
         int tz[2] = { 0, 0 };
 
-        if (to_caller(r->ecx, tz, sizeof(tz)) != 0)
+        if (to_caller(a->a1, tz, sizeof(tz)) != 0)
             return -EFAULT;
     }
 
@@ -2874,7 +2892,7 @@ static int nap(uint32_t sec, uint32_t nsec, uint32_t *left_sec, uint32_t *left_m
  * clock_nanosleep(clk, flags, &req, &rem) and nanosleep(&req, &rem), with
  * 32-bit or 64-bit timespecs. TIMER_ABSTIME: req is a time of clock clk.
  */
-static int32_t do_nanosleep(uint32_t clk, uint32_t flags, uint32_t ureq, uint32_t urem, int time64)
+static int32_t do_nanosleep(uint32_t clk, uint32_t flags, uaddr_t ureq, uaddr_t urem, int time64)
 {
     long long sec;
     long nsec;
@@ -2964,19 +2982,19 @@ static int32_t do_nanosleep(uint32_t clk, uint32_t flags, uint32_t ureq, uint32_
     return err;
 }
 
-static int32_t sys_nanosleep(registers_t *r)
+static long sys_nanosleep(syscall_args_t *a)
 {
-    return do_nanosleep(CLOCK_MONOTONIC, 0, r->ebx, r->ecx, 0);
+    return do_nanosleep(CLOCK_MONOTONIC, 0, a->a0, a->a1, 0);
 }
 
-static int32_t sys_clock_nanosleep(registers_t *r)
+static long sys_clock_nanosleep(syscall_args_t *a)
 {
-    return do_nanosleep(r->ebx, r->ecx, r->edx, r->esi, 0);
+    return do_nanosleep(a->a0, a->a1, a->a2, a->a3, 0);
 }
 
-static int32_t sys_clock_nanosleep_time64(registers_t *r)
+static long sys_clock_nanosleep_time64(syscall_args_t *a)
 {
-    return do_nanosleep(r->ebx, r->ecx, r->edx, r->esi, 1);
+    return do_nanosleep(a->a0, a->a1, a->a2, a->a3, 1);
 }
 
 /* ---- Signals (abi.h, kernel/signal.c) ---- */
@@ -2988,27 +3006,27 @@ static int ignored_by_default(int sig)
 }
 
 /* rt_sigaction(sig, &act, &oldact, sigsetsize) */
-static int32_t sys_rt_sigaction(registers_t *r)
+static long sys_rt_sigaction(syscall_args_t *a)
 {
     process_t *proc = process_current();
-    int sig = (int)r->ebx;
+    int sig = (int)a->a0;
     struct k_sigaction act, old;
 
-    if (r->esi != KSIGSET_SIZE || sig < 1 || sig > 64)
+    if (a->a3 != KSIGSET_SIZE || sig < 1 || sig > 64)
         return -EINVAL;
 
-    if (r->ecx && (sig == SIGKILL || sig == SIGSTOP))
+    if (a->a1 && (sig == SIGKILL || sig == SIGSTOP))
         return -EINVAL;
 
-    if (r->ecx && from_caller(&act, r->ecx, sizeof(act)) != 0)
+    if (a->a1 && from_caller(&act, a->a1, sizeof(act)) != 0)
         return -EFAULT;
 
     old = G(proc)->sig_actions[sig];
 
-    if (r->edx && to_caller(r->edx, &old, sizeof(old)) != 0)
+    if (a->a2 && to_caller(a->a2, &old, sizeof(old)) != 0)
         return -EFAULT;
 
-    if (r->ecx)
+    if (a->a1)
     {
         uint32_t flags = irq_save();
 
@@ -3025,15 +3043,15 @@ static int32_t sys_rt_sigaction(registers_t *r)
 }
 
 /* rt_sigpending(&set, sigsetsize): blocked signals that are waiting. */
-static int32_t sys_rt_sigpending(registers_t *r)
+static long sys_rt_sigpending(syscall_args_t *a)
 {
     process_t *proc = process_current();
     ksigset_t set = proc->sig_pending & proc->sig_mask;
 
-    if (r->ecx != KSIGSET_SIZE)
+    if (a->a1 != KSIGSET_SIZE)
         return -EINVAL;
 
-    return to_caller(r->ebx, &set, sizeof(set));
+    return to_caller(a->a0, &set, sizeof(set));
 }
 
 /*
@@ -3041,15 +3059,15 @@ static int32_t sys_rt_sigpending(registers_t *r)
  * signal is caught (or ends the process). Always -EINTR; the old mask
  * comes back when the handler returns (signal_deliver keeps it).
  */
-static int32_t sys_rt_sigsuspend(registers_t *r)
+static long sys_rt_sigsuspend(syscall_args_t *a)
 {
     process_t *proc = process_current();
     ksigset_t set;
 
-    if (r->ecx != KSIGSET_SIZE)
+    if (a->a1 != KSIGSET_SIZE)
         return -EINVAL;
 
-    if (from_caller(&set, r->ebx, sizeof(set)) != 0)
+    if (from_caller(&set, a->a0, sizeof(set)) != 0)
         return -EFAULT;
 
     uint32_t flags = irq_save();
@@ -3073,18 +3091,18 @@ static int32_t sys_rt_sigsuspend(registers_t *r)
     return -EINTR;
 }
 
-static int32_t sys_sigreturn(registers_t *r)
+static long sys_sigreturn(syscall_args_t *a)
 {
-    return signal_sigreturn(r, 0);
+    return signal_sigreturn(a->frame, 0);
 }
 
-static int32_t sys_rt_sigreturn(registers_t *r)
+static long sys_rt_sigreturn(syscall_args_t *a)
 {
-    return signal_sigreturn(r, 1);
+    return signal_sigreturn(a->frame, 1);
 }
 
 /* sigaltstack(&ss, &old): per thread; see abi.h. */
-static int32_t sys_sigaltstack(registers_t *r)
+static long sys_sigaltstack(syscall_args_t *a)
 {
     process_t *proc = process_current();
     stack_t ss, old;
@@ -3093,18 +3111,18 @@ static int32_t sys_sigaltstack(registers_t *r)
     if (!is_user(proc))
         return -EPERM;
 
-    signal_get_altstack(proc, r->useresp, &old);
+    signal_get_altstack(proc, frame_user_sp(a->frame), &old);
 
-    if (r->ebx)
+    if (a->a0)
     {
-        if (from_caller(&ss, r->ebx, sizeof(ss)) != 0)
+        if (from_caller(&ss, a->a0, sizeof(ss)) != 0)
             return -EFAULT;
 
-        if ((err = signal_set_altstack(proc, r->useresp, &ss)) != 0)
+        if ((err = signal_set_altstack(proc, frame_user_sp(a->frame), &ss)) != 0)
             return err;
     }
 
-    return r->ecx ? to_caller(r->ecx, &old, sizeof(old)) : 0;
+    return a->a1 ? to_caller(a->a1, &old, sizeof(old)) : 0;
 }
 
 /*
@@ -3112,7 +3130,7 @@ static int32_t sys_sigaltstack(registers_t *r)
  * &info): sig with the caller's siginfo. To another process the code must
  * be negative (SI_QUEUE ...): a program cannot pose as the kernel or kill().
  */
-static int32_t do_sigqueueinfo(int tgid, int tid, int sig, uint32_t uinfo)
+static int32_t do_sigqueueinfo(int tgid, int tid, int sig, uaddr_t uinfo)
 {
     process_t *proc = process_current();
     siginfo_t info;
@@ -3131,17 +3149,17 @@ static int32_t do_sigqueueinfo(int tgid, int tid, int sig, uint32_t uinfo)
     return process_queue_signal(tgid, tid, sig, &src);
 }
 
-static int32_t sys_rt_sigqueueinfo(registers_t *r)
+static long sys_rt_sigqueueinfo(syscall_args_t *a)
 {
-    return do_sigqueueinfo((int)r->ebx, 0, (int)r->ecx, r->edx);
+    return do_sigqueueinfo((int)a->a0, 0, (int)a->a1, a->a2);
 }
 
-static int32_t sys_rt_tgsigqueueinfo(registers_t *r)
+static long sys_rt_tgsigqueueinfo(syscall_args_t *a)
 {
-    if ((int)r->ecx <= 0)
+    if ((int)a->a1 <= 0)
         return -EINVAL;
 
-    return do_sigqueueinfo((int)r->ebx, (int)r->ecx, (int)r->edx, r->esi);
+    return do_sigqueueinfo((int)a->a0, (int)a->a1, (int)a->a2, a->a3);
 }
 
 /* ---- ITIMER_REAL: setitimer, getitimer, alarm ---- */
@@ -3196,55 +3214,55 @@ static void itimer_set(process_t *proc, uint32_t value, uint32_t interval)
 }
 
 /* setitimer(which, &new, &old) */
-static int32_t sys_setitimer(registers_t *r)
+static long sys_setitimer(syscall_args_t *a)
 {
     process_t *proc = process_current();
     struct linux_itimerval nv, old;
 
-    if (r->ebx != ITIMER_REAL)
+    if (a->a0 != ITIMER_REAL)
         return -EINVAL;
 
-    if (r->ecx && from_caller(&nv, r->ecx, sizeof(nv)) != 0)
+    if (a->a1 && from_caller(&nv, a->a1, sizeof(nv)) != 0)
         return -EFAULT;
 
-    if (r->ecx && (nv.it_value.tv_sec < 0 || nv.it_value.tv_usec < 0 || nv.it_value.tv_usec >= 1000000 ||
+    if (a->a1 && (nv.it_value.tv_sec < 0 || nv.it_value.tv_usec < 0 || nv.it_value.tv_usec >= 1000000 ||
                    nv.it_interval.tv_sec < 0 || nv.it_interval.tv_usec < 0 ||
                    nv.it_interval.tv_usec >= 1000000))
         return -EINVAL;
 
     itimer_get(proc, &old);
 
-    if (r->edx && to_caller(r->edx, &old, sizeof(old)) != 0)
+    if (a->a2 && to_caller(a->a2, &old, sizeof(old)) != 0)
         return -EFAULT;
 
-    if (r->ecx)
+    if (a->a1)
         itimer_set(proc, timeval_ticks(&nv.it_value), timeval_ticks(&nv.it_interval));
 
     return 0;
 }
 
 /* getitimer(which, &value) */
-static int32_t sys_getitimer(registers_t *r)
+static long sys_getitimer(syscall_args_t *a)
 {
     struct linux_itimerval cur;
 
-    if (r->ebx != ITIMER_REAL)
+    if (a->a0 != ITIMER_REAL)
         return -EINVAL;
 
     itimer_get(process_current(), &cur);
 
-    return to_caller(r->ecx, &cur, sizeof(cur));
+    return to_caller(a->a1, &cur, sizeof(cur));
 }
 
 /* alarm(seconds): SIGALRM after that long (0 cancels); returns the seconds left on the old one. */
-static int32_t sys_alarm(registers_t *r)
+static long sys_alarm(syscall_args_t *a)
 {
     process_t *proc = process_current();
     struct linux_itimerval old;
 
     itimer_get(proc, &old);
 
-    uint32_t sec = r->ebx > 2000000 ? 2000000 : r->ebx;
+    uint32_t sec = a->a0 > 2000000 ? 2000000 : a->a0;
 
     itimer_set(proc, ms_to_ticks(sec * 1000), 0);
 
@@ -3252,20 +3270,20 @@ static int32_t sys_alarm(registers_t *r)
 }
 
 /* rt_sigprocmask(how, &set, &oldset, sigsetsize) */
-static int32_t sys_rt_sigprocmask(registers_t *r)
+static long sys_rt_sigprocmask(syscall_args_t *a)
 {
     process_t *proc = process_current();
     ksigset_t set, old = proc->sig_mask;
 
-    if (r->esi != KSIGSET_SIZE)
+    if (a->a3 != KSIGSET_SIZE)
         return -EINVAL;
 
-    if (r->ecx)
+    if (a->a1)
     {
-        if (from_caller(&set, r->ecx, sizeof(set)) != 0)
+        if (from_caller(&set, a->a1, sizeof(set)) != 0)
             return -EFAULT;
 
-        switch (r->ebx)
+        switch (a->a0)
         {
             case SIG_BLOCK:
                 set |= old;
@@ -3283,11 +3301,11 @@ static int32_t sys_rt_sigprocmask(registers_t *r)
         }
     }
 
-    if (r->edx && to_caller(r->edx, &old, sizeof(old)) != 0)
+    if (a->a2 && to_caller(a->a2, &old, sizeof(old)) != 0)
         return -EFAULT;
 
     /* SIGKILL and SIGSTOP cannot be blocked. */
-    if (r->ecx)
+    if (a->a1)
         proc->sig_mask = set & ~(SIGBIT(SIGKILL) | SIGBIT(SIGSTOP));
 
     return 0;
@@ -3297,9 +3315,9 @@ static int32_t sys_rt_sigprocmask(registers_t *r)
 /* ---- Threads ---- */
 
 /* clone(flags, stack, &ptid, &user_desc, &ctid) */
-static int32_t sys_clone(registers_t *r)
+static long sys_clone(syscall_args_t *a)
 {
-    uint32_t flags = r->ebx;
+    uint32_t flags = a->a0;
     struct user_desc tls;
     const uint32_t known = 0xFF | CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
                            CLONE_VFORK | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS |
@@ -3312,14 +3330,14 @@ static int32_t sys_clone(registers_t *r)
         return -EINVAL;
     }
 
-    if ((flags & CLONE_SETTLS) && from_caller(&tls, r->esi, sizeof(tls)) != 0)
+    if ((flags & CLONE_SETTLS) && from_caller(&tls, a->a3, sizeof(tls)) != 0)
         return -EFAULT;
 
-    return process_clone(r, flags, r->ecx, r->edx, &tls, r->edi);
+    return process_clone(a->frame, flags, a->a1, a->a2, &tls, a->a4);
 }
 
 /* A futex timeout as ticks to wait (at least 1); -EINVAL, -EFAULT, -ETIMEDOUT if it has passed. */
-static int futex_ticks(uint32_t uts, int time64, int absolute, uint32_t clk, uint32_t *ticks)
+static int futex_ticks(uaddr_t uts, int time64, int absolute, uint32_t clk, uint32_t *ticks)
 {
     long long sec;
     long long nsec;
@@ -3381,7 +3399,7 @@ static int futex_ticks(uint32_t uts, int time64, int absolute, uint32_t clk, uin
  * time is up, -EINTR if another signal's handler runs. The set's signals
  * should be blocked; they wake the thread while it waits.
  */
-static int32_t do_sigtimedwait(registers_t *r, int time64)
+static long do_sigtimedwait(syscall_args_t *a, int time64)
 {
     process_t *proc = process_current();
     ksigset_t set;
@@ -3393,15 +3411,15 @@ static int32_t do_sigtimedwait(registers_t *r, int time64)
     if (!is_user(proc))
         return -EPERM;
 
-    if (r->esi != KSIGSET_SIZE)
+    if (a->a3 != KSIGSET_SIZE)
         return -EINVAL;
 
-    if (from_caller(&set, r->ebx, sizeof(set)) != 0)
+    if (from_caller(&set, a->a0, sizeof(set)) != 0)
         return -EFAULT;
 
     set &= ~(SIGBIT(SIGKILL) | SIGBIT(SIGSTOP));
 
-    if (r->edx)
+    if (a->a2)
     {
         long long sec, nsec;
 
@@ -3409,7 +3427,7 @@ static int32_t do_sigtimedwait(registers_t *r, int time64)
         {
             struct linux_timespec64 ts;
 
-            if (from_caller(&ts, r->edx, sizeof(ts)) != 0)
+            if (from_caller(&ts, a->a2, sizeof(ts)) != 0)
                 return -EFAULT;
             sec = ts.tv_sec;
             nsec = ts.tv_nsec;
@@ -3418,7 +3436,7 @@ static int32_t do_sigtimedwait(registers_t *r, int time64)
         {
             struct linux_timespec ts;
 
-            if (from_caller(&ts, r->edx, sizeof(ts)) != 0)
+            if (from_caller(&ts, a->a2, sizeof(ts)) != 0)
                 return -EFAULT;
             sec = ts.tv_sec;
             nsec = ts.tv_nsec;
@@ -3427,7 +3445,7 @@ static int32_t do_sigtimedwait(registers_t *r, int time64)
         /* A zero timeout only looks; futex_ticks would round it up to a tick. */
         if (sec == 0 && nsec == 0)
             poll_only = 1;
-        else if ((err = futex_ticks(r->edx, time64, 0, CLOCK_MONOTONIC, &ticks)) != 0)
+        else if ((err = futex_ticks(a->a2, time64, 0, CLOCK_MONOTONIC, &ticks)) != 0)
             return err;
     }
 
@@ -3441,14 +3459,14 @@ static int32_t do_sigtimedwait(registers_t *r, int time64)
     {
         int32_t left = (int32_t)(deadline - pit_get_ticks());
 
-        if (poll_only || (r->edx && left <= 0))
+        if (poll_only || (a->a2 && left <= 0))
         {
             sig = -EAGAIN;
             break;
         }
 
         wait_queue_t wq = WAIT_QUEUE_INIT;
-        int w = r->edx ? wait_queue_sleep_timeout(&wq, 1, (uint32_t)left)
+        int w = a->a2 ? wait_queue_sleep_timeout(&wq, 1, (uint32_t)left)
                        : wait_queue_sleep(&wq, 1);
 
         /* Woken by a signal: one of set is taken above; another one runs its handler. */
@@ -3462,20 +3480,20 @@ static int32_t do_sigtimedwait(registers_t *r, int time64)
     proc->sig_waitset = 0;
     irq_restore(flags);
 
-    if (sig > 0 && r->ecx && to_caller(r->ecx, &info, sizeof(info)) != 0)
+    if (sig > 0 && a->a1 && to_caller(a->a1, &info, sizeof(info)) != 0)
         return -EFAULT;
 
     return sig;
 }
 
-static int32_t sys_rt_sigtimedwait(registers_t *r)
+static long sys_rt_sigtimedwait(syscall_args_t *a)
 {
-    return do_sigtimedwait(r, 0);
+    return do_sigtimedwait(a, 0);
 }
 
-static int32_t sys_rt_sigtimedwait_time64(registers_t *r)
+static long sys_rt_sigtimedwait_time64(syscall_args_t *a)
 {
-    return do_sigtimedwait(r, 1);
+    return do_sigtimedwait(a, 1);
 }
 
 /*
@@ -3483,10 +3501,10 @@ static int32_t sys_rt_sigtimedwait_time64(registers_t *r)
  * REQUEUE, CMP_REQUEUE, WAKE_OP, WAIT_BITSET, WAKE_BITSET. Private and
  * shared futexes are the same here; there are no PI futexes.
  */
-static int32_t do_futex(registers_t *r, int time64)
+static long do_futex(syscall_args_t *a, int time64)
 {
     process_t *proc = process_current();
-    uint32_t addr = r->ebx, op = r->ecx, val = r->edx;
+    uint32_t addr = a->a0, op = a->a1, val = a->a2;
     uint32_t cmd = op & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
     uint32_t ticks = 0;
     int err;
@@ -3498,33 +3516,33 @@ static int32_t do_futex(registers_t *r, int time64)
     {
         case FUTEX_WAIT:
         case FUTEX_WAIT_BITSET:
-            if (cmd == FUTEX_WAIT_BITSET && r->ebp == 0)
+            if (cmd == FUTEX_WAIT_BITSET && a->a5 == 0)
                 return -EINVAL;
 
-            if (r->esi && (err = futex_ticks(r->esi, time64, cmd == FUTEX_WAIT_BITSET,
+            if (a->a3 && (err = futex_ticks(a->a3, time64, cmd == FUTEX_WAIT_BITSET,
                                              op & FUTEX_CLOCK_REALTIME ? CLOCK_REALTIME : CLOCK_MONOTONIC,
                                              &ticks)) != 0)
                 return err;
 
             return futex_wait(proc->page_directory, addr, val, ticks,
-                              cmd == FUTEX_WAIT ? FUTEX_BITSET_MATCH_ANY : r->ebp);
+                              cmd == FUTEX_WAIT ? FUTEX_BITSET_MATCH_ANY : a->a5);
 
         case FUTEX_WAKE:
         case FUTEX_WAKE_BITSET:
-            if (cmd == FUTEX_WAKE_BITSET && r->ebp == 0)
+            if (cmd == FUTEX_WAKE_BITSET && a->a5 == 0)
                 return -EINVAL;
 
             return futex_wake_bitset(proc->page_directory, addr, (int)val,
-                                     cmd == FUTEX_WAKE ? FUTEX_BITSET_MATCH_ANY : r->ebp);
+                                     cmd == FUTEX_WAKE ? FUTEX_BITSET_MATCH_ANY : a->a5);
 
         case FUTEX_WAKE_OP:
             /* The timeout argument is the second count. */
-            return futex_wake_op(proc->page_directory, addr, (int)val, r->edi, (int)r->esi, r->ebp);
+            return futex_wake_op(proc->page_directory, addr, (int)val, a->a4, (int)a->a3, a->a5);
 
         case FUTEX_REQUEUE:
         case FUTEX_CMP_REQUEUE:
-            return futex_requeue(proc->page_directory, addr, (int)val, r->edi, (int)r->esi,
-                                 cmd == FUTEX_CMP_REQUEUE, r->ebp);
+            return futex_requeue(proc->page_directory, addr, (int)val, a->a4, (int)a->a3,
+                                 cmd == FUTEX_CMP_REQUEUE, a->a5);
 
         default:
             klog("[futex] pid %u: op %u not supported\n", proc->pid, op);
@@ -3532,41 +3550,41 @@ static int32_t do_futex(registers_t *r, int time64)
     }
 }
 
-static int32_t sys_futex(registers_t *r)
+static long sys_futex(syscall_args_t *a)
 {
-    return do_futex(r, 0);
+    return do_futex(a, 0);
 }
 
-static int32_t sys_futex_time64(registers_t *r)
+static long sys_futex_time64(syscall_args_t *a)
 {
-    return do_futex(r, 1);
+    return do_futex(a, 1);
 }
 
 /* set_robust_list(head, len): the caller's list, walked when it exits or execs. */
-static int32_t sys_set_robust_list(registers_t *r)
+static long sys_set_robust_list(syscall_args_t *a)
 {
-    if (r->ecx != sizeof(struct robust_list_head))
+    if (a->a1 != sizeof(struct robust_list_head))
         return -EINVAL;
 
-    process_current()->robust_list = r->ebx;
+    process_current()->robust_list = a->a0;
 
     return 0;
 }
 
 /* get_robust_list(tid, &head, &len): of the caller (tid 0) or a thread of its process. */
-static int32_t sys_get_robust_list(registers_t *r)
+static long sys_get_robust_list(syscall_args_t *a)
 {
     process_t *proc = process_current();
     uint32_t len = sizeof(struct robust_list_head);
     uint32_t head;
 
-    if ((int)r->ebx < 0)
+    if ((int)a->a0 < 0)
         return -EINVAL;
 
-    if (r->ebx)
+    if (a->a0)
     {
         uint32_t flags = irq_save();
-        process_t *t = process_find(r->ebx);
+        process_t *t = process_find(a->a0);
         int ok = t && t->state != PROCESS_UNUSED && t->state != PROCESS_EXITED && G(t) == G(proc);
 
         head = ok ? t->robust_list : 0;
@@ -3580,7 +3598,7 @@ static int32_t sys_get_robust_list(registers_t *r)
         head = proc->robust_list;
     }
 
-    if (to_caller(r->ecx, &head, sizeof(head)) != 0 || to_caller(r->edx, &len, sizeof(len)) != 0)
+    if (to_caller(a->a1, &head, sizeof(head)) != 0 || to_caller(a->a2, &len, sizeof(len)) != 0)
         return -EFAULT;
 
     return 0;
@@ -3798,8 +3816,7 @@ static void restart_after_signal(process_t *proc, registers_t *r, uint32_t nr)
     if (caught && !((act->flags & SA_RESTART) && restartable(nr)))
         return;
 
-    r->eip -= 2;
-    r->eax = nr;
+    frame_restart_syscall(r, nr);
 }
 
 void syscall_handler(registers_t *r)
@@ -3809,7 +3826,13 @@ void syscall_handler(registers_t *r)
     if (is_user(proc))
         proc->trapframe = r;
 
-    uint32_t nr = r->eax;
+    syscall_args_t args = {
+        .nr = r->eax,
+        .a0 = r->ebx, .a1 = r->ecx, .a2 = r->edx,
+        .a3 = r->esi, .a4 = r->edi, .a5 = r->ebp,
+        .frame = r,
+    };
+    uint32_t nr = args.nr;
     syscall_fn fn = syscall_lookup(nr);
 
     /* Not implemented (yet): logged, so the list of what to add next is in the serial log. */
@@ -3817,13 +3840,13 @@ void syscall_handler(registers_t *r)
     {
         klog("[syscall] pid %u (%s): unknown syscall %u (0x%x)\n",
              proc ? proc->pid : 0, proc ? proc->name : "?", nr, nr);
-        r->eax = (uint32_t)-ENOSYS;
+        frame_set_syscall_result(r, -ENOSYS);
         return;
     }
 
-    r->eax = (uint32_t)fn(r);
+    frame_set_syscall_result(r, fn(&args));
 
-    if (is_user(proc) && (r->cs & 3) == 3 && (int32_t)r->eax == -EINTR &&
+    if (is_user(proc) && frame_from_user(r) && frame_syscall_result(r) == -EINTR &&
         nr != SYS_SIGRETURN && nr != SYS_RT_SIGRETURN)
         restart_after_signal(proc, r, nr);
 
@@ -3831,6 +3854,6 @@ void syscall_handler(registers_t *r)
      * On the way back to user mode, holding no kernel state: a process
      * killed meanwhile exits, one told to stop stops.
      */
-    if (is_user(proc) && (r->cs & 3) == 3 && (proc->killed || proc->sig_stop))
+    if (is_user(proc) && frame_from_user(r) && (proc->killed || proc->sig_stop))
         process_syscall_exit(proc, r, nr);
 }

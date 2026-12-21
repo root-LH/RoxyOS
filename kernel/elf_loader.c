@@ -47,9 +47,9 @@ static int elf_check_header(const Elf32_Ehdr *ehdr, uint32_t size)
     return 0;
 }
 
-static int user_range_valid(uint32_t start, uint32_t len, uint32_t limit)
+static int user_range_valid(uaddr_t start, size_t len, uaddr_t limit)
 {
-    uint32_t end = start + len;
+    uaddr_t end = start + len;
 
     return end >= start && start >= USER_SPACE_START && end <= limit;
 }
@@ -59,20 +59,20 @@ static int user_range_valid(uint32_t start, uint32_t len, uint32_t limit)
  * kernel-visible address. Pages shared by two segments are reused, and
  * their rights only ever widen.
  */
-static uint8_t *ensure_user_page(uint32_t *pd, uint32_t virt, uint32_t flags)
+static uint8_t *ensure_user_page(pte_t *pd, uaddr_t virt, uint32_t flags)
 {
-    uint32_t page = virt & PAGE_MASK;
-    uint32_t pte = vmm_get_pte(pd, page);
+    uaddr_t page = virt & PAGE_MASK;
+    pte_t pte = vmm_get_pte(pd, page);
 
     if (pte)
     {
         if ((pte & flags) != flags)
-            vmm_map(pd, page, pte & PAGE_MASK, (pte & 0xFFF) | flags);
+            vmm_map(pd, page, PTE_ADDR(pte), (pte & 0xFFF) | flags);
 
-        return (uint8_t *)P2V(pte & PAGE_MASK);
+        return (uint8_t *)P2V(PTE_ADDR(pte));
     }
 
-    uint32_t frame = (uint32_t)pmm_alloc_frame();
+    phys_addr_t frame = (phys_addr_t)pmm_alloc_frame();
 
     if (!frame)
         return 0;
@@ -90,8 +90,8 @@ static uint8_t *ensure_user_page(uint32_t *pd, uint32_t virt, uint32_t flags)
 }
 
 /* Copies (or zero-fills when src == 0) len bytes into the user address space. */
-static int copy_to_user_space(uint32_t *pd, uint32_t dst, const uint8_t *src,
-                              uint32_t len, uint32_t flags)
+static int copy_to_user_space(pte_t *pd, uaddr_t dst, const uint8_t *src,
+                              size_t len, uint32_t flags)
 {
     while (len > 0)
     {
@@ -100,8 +100,8 @@ static int copy_to_user_space(uint32_t *pd, uint32_t dst, const uint8_t *src,
         if (!page)
             return -1;
 
-        uint32_t offset = dst & (PAGE_SIZE - 1);
-        uint32_t chunk = PAGE_SIZE - offset;
+        size_t offset = dst & (PAGE_SIZE - 1);
+        size_t chunk = PAGE_SIZE - offset;
 
         if (chunk > len)
             chunk = len;
@@ -167,8 +167,8 @@ static int load_span(const uint8_t *image, uint32_t *lo, uint32_t *hi)
  * Maps every PT_LOAD segment, moved by bias (0 for a fixed-address
  * program); *image_end is the end of the highest one.
  */
-static int load_segments(uint32_t *pd, const uint8_t *image, uint32_t size,
-                         uint32_t bias, uint32_t *image_end)
+static int load_segments(pte_t *pd, const uint8_t *image, uint32_t size,
+                         uaddr_t bias, uaddr_t *image_end)
 {
     const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
     const Elf32_Phdr *phdr = (const Elf32_Phdr *)(image + ehdr->e_phoff);
@@ -190,7 +190,7 @@ static int load_segments(uint32_t *pd, const uint8_t *image, uint32_t size,
             seg->p_offset + seg->p_filesz > size)
             return -1;
 
-        uint32_t vaddr = seg->p_vaddr + bias;
+        uaddr_t vaddr = seg->p_vaddr + bias;
 
         /* Segments must stay in user space, below the stack. */
         if (!user_range_valid(vaddr, seg->p_memsz, USER_STACK_BOTTOM))
@@ -221,10 +221,10 @@ static int load_segments(uint32_t *pd, const uint8_t *image, uint32_t size,
     return loaded > 0 ? 0 : -1;
 }
 
-static int map_user_stack(uint32_t *pd)
+static int map_user_stack(pte_t *pd)
 {
     /* The rest of the stack area is mapped when it is first touched. */
-    for (uint32_t va = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+    for (uaddr_t va = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
          va < USER_STACK_TOP; va += PAGE_SIZE)
     {
         if (!ensure_user_page(pd, va, PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER))
@@ -235,14 +235,14 @@ static int map_user_stack(uint32_t *pd)
 }
 
 /* Copies len bytes below *sp; returns the user address of the copy, 0 on failure. */
-static uint32_t push_bytes(uint32_t *pd, uint32_t *sp, const void *data, uint32_t len)
+static uaddr_t push_bytes(pte_t *pd, uaddr_t *sp, const void *data, size_t len)
 {
     *sp -= len;
 
     return copy_to_user(pd, *sp, data, len) == 0 ? *sp : 0;
 }
 
-static uint32_t push_string(uint32_t *pd, uint32_t *sp, const char *str)
+static uaddr_t push_string(pte_t *pd, uaddr_t *sp, const char *str)
 {
     return push_bytes(pd, sp, str, strlen(str) + 1);
 }
@@ -260,9 +260,9 @@ static uint32_t cpuid_edx(void)
 typedef struct
 {
     const char *path;           /* AT_EXECFN */
-    uint32_t entry;             /* the program's own entry point (AT_ENTRY) */
-    uint32_t base;              /* where the interpreter was loaded (AT_BASE), 0 = none */
-    uint32_t phdr;              /* user address of the program headers, 0 = not loaded */
+    uaddr_t entry;              /* the program's own entry point (AT_ENTRY) */
+    uaddr_t base;               /* where the interpreter was loaded (AT_BASE), 0 = none */
+    uaddr_t phdr;               /* user address of the program headers, 0 = not loaded */
     const void *phdr_data;      /* the headers in the file, copied to the stack if phdr is 0 */
     uint32_t phnum;
 } start_info_t;
@@ -284,8 +284,8 @@ typedef struct
  * crt0 finds argv at esp + 4 and envp after argv's NULL. Pages below the
  * mapped top of the stack are grown by copy_to_user as needed.
  */
-static int push_args(uint32_t *pd, const exec_args_t *args, const start_info_t *info,
-                     uint32_t *esp, uint32_t *arg_start, uint32_t *arg_end)
+static int push_args(pte_t *pd, const exec_args_t *args, const start_info_t *info,
+                     uaddr_t *esp, uaddr_t *arg_start, uaddr_t *arg_end)
 {
     uint32_t total = 0;
 
@@ -302,20 +302,21 @@ static int push_args(uint32_t *pd, const exec_args_t *args, const start_info_t *
     if (total > EXEC_MAX_ARGLEN)
         return -1;
 
+    /* argc, argv, envp and auxv are 32-bit words: the i386 ABI's (an ia32 process's) layout. */
     uint32_t nwords = 1 + (args->argc + 1) + (args->envc + 1) + 2 * AUXV_MAX;
     uint32_t *words = kmalloc(nwords * 4);
 
     if (!words)
         return -1;
 
-    uint32_t sp = USER_STACK_TOP;
+    uaddr_t sp = USER_STACK_TOP;
     uint32_t *argv = words + 1;
     uint32_t *envp = argv + args->argc + 1;
     uint32_t *auxv = envp + args->envc + 1;
     uint8_t random[16];
     int result = -1;
 
-    uint32_t execfn = push_string(pd, &sp, info->path);
+    uaddr_t execfn = push_string(pd, &sp, info->path);
 
     /* Last first, so argv[0] "\0" argv[1] ... lie in order (/proc/<pid>/cmdline). */
     *arg_end = sp;
@@ -330,13 +331,13 @@ static int push_args(uint32_t *pd, const exec_args_t *args, const start_info_t *
         if (!(envp[i] = push_string(pd, &sp, args->envp[i])))
             goto out;
 
-    uint32_t platform = push_string(pd, &sp, "i686");
+    uaddr_t platform = push_string(pd, &sp, "i686");
 
-    sp &= ~15u;
+    sp &= ~(uaddr_t)15;
     random_get(random, sizeof(random));
 
-    uint32_t random_at = push_bytes(pd, &sp, random, sizeof(random));
-    uint32_t phdr = info->phdr;
+    uaddr_t random_at = push_bytes(pd, &sp, random, sizeof(random));
+    uaddr_t phdr = info->phdr;
 
     if (!phdr)
         phdr = push_bytes(pd, &sp, info->phdr_data, info->phnum * sizeof(Elf32_Phdr));
@@ -373,7 +374,7 @@ static int push_args(uint32_t *pd, const exec_args_t *args, const start_info_t *
 
     uint32_t used = (uint32_t)(auxv + n - words) * 4;
 
-    sp = (sp - used) & ~15u;
+    sp = (sp - used) & ~(uaddr_t)15;
 
     if (copy_to_user(pd, sp, words, used) != 0)
         goto out;
@@ -388,11 +389,11 @@ out:
 
 typedef struct
 {
-    uint32_t *pd;
-    uint32_t entry;
-    uint32_t esp;
-    uint32_t brk;   /* page-aligned end of the image: start of the heap */
-    uint32_t arg_start, arg_end;    /* the argv strings on the stack */
+    pte_t *pd;
+    uaddr_t entry;
+    uaddr_t esp;
+    uaddr_t brk;    /* page-aligned end of the image: start of the heap */
+    uaddr_t arg_start, arg_end;    /* the argv strings on the stack */
     char exe[PATH_MAX];     /* absolute path (/proc/self/exe) */
 } elf_image_t;
 
@@ -428,7 +429,7 @@ static int find_interp(const uint8_t *image, uint32_t size, char *out)
  * file's addresses): PT_PHDR, or a PT_LOAD segment whose file range
  * holds them (*phdr = 0 if none does).
  */
-static void find_phdr(const uint8_t *image, uint32_t *phdr)
+static void find_phdr(const uint8_t *image, uaddr_t *phdr)
 {
     const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
     const Elf32_Phdr *ph = (const Elf32_Phdr *)(image + ehdr->e_phoff);
@@ -456,10 +457,11 @@ static void find_phdr(const uint8_t *image, uint32_t *phdr)
  * Loads the interpreter at path (ld.so, position independent) into pd,
  * in the mmap area. *base is where it went, *entry its entry point.
  */
-static int load_interp(uint32_t *pd, const char *path, uint32_t *base, uint32_t *entry)
+static int load_interp(pte_t *pd, const char *path, uaddr_t *base, uaddr_t *entry)
 {
     uint8_t *image;
-    uint32_t size, lo, hi, end;
+    uint32_t size, lo, hi;
+    uaddr_t end;
     char nested[PATH_MAX];
     int result;
 
@@ -482,12 +484,12 @@ static int load_interp(uint32_t *pd, const char *path, uint32_t *base, uint32_t 
 
     result = -ENOMEM;
 
-    uint32_t start = vmm_find_free(pd, USER_MMAP_BASE, USER_MMAP_END, hi - lo);
+    uaddr_t start = vmm_find_free(pd, USER_MMAP_BASE, USER_MMAP_END, hi - lo);
 
     if (!start)
         goto out;
 
-    uint32_t bias = start - lo;
+    uaddr_t bias = start - lo;
 
     if (load_segments(pd, image, size, bias, &end) != 0)
         goto out;
@@ -541,8 +543,8 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
     if ((result = vfs_read_all(path, &image, &size)) != 0)
         return result;
 
-    uint32_t *pd = 0;
-    uint32_t image_end;
+    pte_t *pd = 0;
+    uaddr_t image_end;
 
     result = -ENOEXEC;
 
@@ -555,7 +557,8 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
     const Elf32_Ehdr *ehdr = (const Elf32_Ehdr *)image;
     char interp[PATH_MAX];
     int dynamic = find_interp(image, size, interp);
-    uint32_t bias = 0, lo, hi;
+    uaddr_t bias = 0;
+    uint32_t lo, hi;
 
     if (dynamic < 0 || load_span(image, &lo, &hi) != 0)
     {
@@ -567,7 +570,7 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
     if (ehdr->e_type == ET_DYN)
         bias = USER_SPACE_START - lo;
 
-    uint32_t entry = ehdr->e_entry + bias;
+    uaddr_t entry = ehdr->e_entry + bias;
 
     if (!user_range_valid(entry, 1, USER_STACK_BOTTOM))
     {
@@ -593,7 +596,7 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
         goto out;
 
     /* Dynamically linked: ld.so starts first and finds the program through the auxv. */
-    uint32_t start = entry;
+    uaddr_t start = entry;
 
     if (dynamic && (result = load_interp(pd, interp, &info.base, &start)) != 0)
         goto out;
@@ -699,7 +702,7 @@ int elf_exec(registers_t *frame, const char *path, const exec_args_t *args)
     /* Robust futexes the old image holds are released in it, as on Linux. */
     process_exit_robust_list(proc);
 
-    uint32_t *old_pd = proc->page_directory;
+    pte_t *old_pd = proc->page_directory;
 
     proc->page_directory = group->page_directory = img.pd;
     vmm_switch(img.pd);
@@ -717,14 +720,8 @@ int elf_exec(registers_t *frame, const char *path, const exec_args_t *args)
     process_clear_tls(proc, frame);
     process_reset_signals(proc);
 
-    /* Return from this int 0x80 into the new program, registers cleared. */
-    frame->edi = frame->esi = frame->ebp = frame->esp = 0;
-    frame->ebx = frame->edx = frame->ecx = frame->eax = 0;
-
-    frame->gs = frame->fs = frame->es = frame->ds = 0x23;
-    frame->eip = img.entry;
-    frame->useresp = img.esp;
-    frame->eflags = 0x202;
+    /* Return from this system call into the new program, registers cleared. */
+    frame_start_user(frame, img.entry, img.esp);
 
     klog("[elf] pid %u exec %s, entry %p\n", proc->pid, path, (void *)img.entry);
 

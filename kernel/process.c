@@ -173,8 +173,8 @@ process_t *process_create_kernel(void (*entry)(void))
     return proc;
 }
 
-process_t *process_create_user(uint32_t *page_directory,
-                               uint32_t entry, uint32_t user_esp)
+process_t *process_create_user(pte_t *page_directory,
+                               uaddr_t entry, uaddr_t user_esp)
 {
     process_t *proc = process_alloc(PROCESS_USER);
 
@@ -188,10 +188,10 @@ process_t *process_create_user(uint32_t *page_directory,
     tf->gs = tf->fs = tf->es = tf->ds = 0x23;
 
     /* First schedule irets straight into ring 3 with this frame. */
-    tf->eip = entry;
+    frame_set_ip(tf, entry);
     tf->cs = 0x1B;
     tf->eflags = 0x202;
-    tf->useresp = user_esp;
+    frame_set_user_sp(tf, user_esp);
     tf->ss = 0x23;
 
     return proc;
@@ -205,7 +205,7 @@ process_t *process_create_user(uint32_t *page_directory,
 static process_t *copy_process(process_t *self, registers_t *frame, int *err)
 {
     process_t *parent = G(self);
-    uint32_t *pd = vmm_clone_address_space(self->page_directory);
+    pte_t *pd = vmm_clone_address_space(self->page_directory);
 
     if (!pd)
     {
@@ -245,7 +245,7 @@ static process_t *copy_process(process_t *self, registers_t *frame, int *err)
     child->umask = parent->umask;
 
     *child->trapframe = *frame;
-    child->trapframe->eax = 0;
+    frame_set_syscall_result(child->trapframe, 0);
 
     return child;
 }
@@ -293,15 +293,15 @@ static process_t *new_thread(process_t *self, registers_t *frame, int *err)
     t->sig_mask = self->sig_mask;     /* a new thread has no sigaltstack */
 
     *t->trapframe = *frame;
-    t->trapframe->eax = 0;
+    frame_set_syscall_result(t->trapframe, 0);
 
     leader->nr_threads++;
 
     return t;
 }
 
-int process_clone(registers_t *frame, uint32_t flags, uint32_t stack,
-                  uint32_t ptid, struct user_desc *tls, uint32_t ctid)
+int process_clone(registers_t *frame, uint32_t flags, uaddr_t stack,
+                  uaddr_t ptid, struct user_desc *tls, uaddr_t ctid)
 {
     process_t *self = current_process;
     process_t *child;
@@ -332,7 +332,7 @@ int process_clone(registers_t *frame, uint32_t flags, uint32_t stack,
     }
 
     if (stack)
-        child->trapframe->useresp = stack;
+        frame_set_user_sp(child->trapframe, stack);
 
     if (flags & CLONE_SETTLS)
     {
@@ -489,7 +489,7 @@ static void terminate(process_t *proc, int code)
      * interrupted context, which may be in the middle of a syscall. A
      * stopped process always stopped in user mode.
      */
-    if ((proc->trapframe->cs & 3) == 3)
+    if (frame_from_user(proc->trapframe))
     {
         /*
          * Running or preempted in user mode: it holds no kernel state, so
@@ -727,7 +727,7 @@ static void stop_thread(process_t *proc, int sig)
     if (proc->stopped || proc->killed)
         return;
 
-    if ((proc->trapframe->cs & 3) == 3)
+    if (frame_from_user(proc->trapframe))
     {
         stop_now(proc, sig);
         return;
@@ -868,7 +868,7 @@ static int deliver(process_t *leader, process_t *target, int sig, const sig_sour
     return 0;
 }
 
-void process_fault_signal(process_t *proc, int sig, int code, uint32_t addr)
+void process_fault_signal(process_t *proc, int sig, int code, uaddr_t addr)
 {
     uint32_t flags = irq_save();
     const struct k_sigaction *act = &G(proc)->sig_actions[sig];
@@ -1134,11 +1134,8 @@ void process_syscall_exit(process_t *proc, registers_t *r, uint32_t nr)
          * process continues: back to the int 0x80 (2 bytes) with the call
          * number in eax. The argument registers are unchanged.
          */
-        if ((int32_t)r->eax == -EINTR && nr != SYS_SIGRETURN && nr != SYS_RT_SIGRETURN)
-        {
-            r->eip -= 2;
-            r->eax = nr;
-        }
+        if (frame_syscall_result(r) == -EINTR && nr != SYS_SIGRETURN && nr != SYS_RT_SIGRETURN)
+            frame_restart_syscall(r, nr);
 
         /* Still the frame of this call: a nested sleep may have left another. */
         proc->trapframe = r;
@@ -1229,22 +1226,18 @@ int process_setpgid(uint32_t pid, uint32_t pgid)
     return result;
 }
 
-static int32_t process_sbrk(process_t *proc, int32_t increment)
+/* Moves proc's heap end to new_brk: maps zeroed pages or frees them. 0 or -errno. */
+static int set_brk(process_t *proc, uaddr_t new_brk)
 {
-    uint32_t old_brk = proc->brk;
-    uint32_t new_brk = old_brk + (uint32_t)increment;
+    uaddr_t old_brk = proc->brk;
+    uaddr_t first = PAGE_ALIGN_UP(old_brk);
 
-    if (increment == 0)
-        return (int32_t)old_brk;
-
-    uint32_t first = PAGE_ALIGN_UP(old_brk);
-
-    if (increment > 0)
+    if (new_brk > old_brk)
     {
-        if (new_brk < old_brk || new_brk > USER_HEAP_LIMIT)
+        if (new_brk > USER_HEAP_LIMIT)
             return -ENOMEM;
 
-        uint32_t last = PAGE_ALIGN_UP(new_brk);
+        uaddr_t last = PAGE_ALIGN_UP(new_brk);
 
         /*
          * Refuse up front what cannot fit, instead of taking every free
@@ -1257,9 +1250,9 @@ static int32_t process_sbrk(process_t *proc, int32_t increment)
         if (last > first && vmm_find_free(proc->page_directory, first, last, last - first) != first)
             return -ENOMEM;
 
-        for (uint32_t va = first; va < last; va += PAGE_SIZE)
+        for (uaddr_t va = first; va < last; va += PAGE_SIZE)
         {
-            uint32_t frame = (uint32_t)pmm_alloc_frame();
+            phys_addr_t frame = (phys_addr_t)pmm_alloc_frame();
 
             if (frame)
             {
@@ -1273,20 +1266,20 @@ static int32_t process_sbrk(process_t *proc, int32_t increment)
             }
 
             /* Out of memory: undo this call's pages. */
-            for (uint32_t undo = first; undo < va; undo += PAGE_SIZE)
+            for (uaddr_t undo = first; undo < va; undo += PAGE_SIZE)
                 pmm_free_frame((void *)vmm_unmap(proc->page_directory, undo));
 
             return -ENOMEM;
         }
     }
-    else
+    else if (new_brk < old_brk)
     {
-        if (new_brk < proc->heap_start || new_brk > old_brk)
+        if (new_brk < proc->heap_start)
             return -EINVAL;
 
-        for (uint32_t va = PAGE_ALIGN_UP(new_brk); va < first; va += PAGE_SIZE)
+        for (uaddr_t va = PAGE_ALIGN_UP(new_brk); va < first; va += PAGE_SIZE)
         {
-            uint32_t frame = vmm_unmap(proc->page_directory, va);
+            phys_addr_t frame = vmm_unmap(proc->page_directory, va);
 
             if (frame)
                 pmm_free_frame((void *)frame);
@@ -1295,19 +1288,15 @@ static int32_t process_sbrk(process_t *proc, int32_t increment)
 
     proc->brk = new_brk;
 
-    return (int32_t)old_brk;
+    return 0;
 }
 
-uint32_t process_brk(process_t *proc, uint32_t addr)
+uaddr_t process_brk(process_t *proc, uaddr_t addr)
 {
     proc = G(proc);     /* one heap per process */
 
-    /* Growth past 2 GB could never be backed by memory anyway. */
-    if (addr < proc->heap_start || addr > USER_HEAP_LIMIT ||
-        (addr > proc->brk && addr - proc->brk > 0x7FFFFFFFu))
-        return proc->brk;
-
-    process_sbrk(proc, (int32_t)(addr - proc->brk));
+    if (addr >= proc->heap_start && addr <= USER_HEAP_LIMIT)
+        set_brk(proc, addr);
 
     return proc->brk;
 }
@@ -1537,9 +1526,9 @@ static void group_finish(process_t *leader)
  * handle_futex_death). pending: it came from list_op_pending, so the
  * thread may have died between taking the lock and listing it.
  */
-static void robust_futex_died(process_t *proc, uint32_t addr, int pi, int pending)
+static void robust_futex_died(process_t *proc, uaddr_t addr, int pi, int pending)
 {
-    uint32_t *pd = proc->page_directory;
+    pte_t *pd = proc->page_directory;
     uint32_t val;
 
     if ((addr & 3) || copy_from_user(pd, &val, addr, sizeof(val)) != 0)
@@ -1566,8 +1555,9 @@ static void robust_futex_died(process_t *proc, uint32_t addr, int pi, int pendin
 
 void process_exit_robust_list(process_t *proc)
 {
-    uint32_t head = proc->robust_list;
-    uint32_t *pd = proc->page_directory;
+    uaddr_t head = proc->robust_list;
+    pte_t *pd = proc->page_directory;
+    /* struct robust_list_head of an i386 process (a native one has 64-bit fields). */
     struct { uint32_t next; int32_t offset; uint32_t pending; } h;
 
     proc->robust_list = 0;
@@ -1576,26 +1566,26 @@ void process_exit_robust_list(process_t *proc)
         copy_from_user(pd, &h, head, sizeof(h)) != 0)
         return;
 
-    uint32_t entry = h.next;
-    uint32_t pending = h.pending;
+    uaddr_t entry = h.next;
+    uaddr_t pending = h.pending;
 
     /* Bounded, as on Linux: a list that loops back on itself somewhere else ends here. */
     for (int n = 0; entry != head && n < ROBUST_LIST_LIMIT; n++)
     {
         uint32_t next;
 
-        if (copy_from_user(pd, &next, entry & ~1u, sizeof(next)) != 0)
+        if (copy_from_user(pd, &next, entry & ~(uaddr_t)1, sizeof(next)) != 0)
             break;
 
         /* The pending one is done below, once. */
         if (entry != pending)
-            robust_futex_died(proc, (entry & ~1u) + (uint32_t)h.offset, entry & 1, 0);
+            robust_futex_died(proc, (entry & ~(uaddr_t)1) + (uaddr_t)(intptr_t)h.offset, entry & 1, 0);
 
         entry = next;
     }
 
     if (pending)
-        robust_futex_died(proc, (pending & ~1u) + (uint32_t)h.offset, pending & 1, 1);
+        robust_futex_died(proc, (pending & ~(uaddr_t)1) + (uaddr_t)(intptr_t)h.offset, pending & 1, 1);
 }
 
 /* clear_child_tid: 0 there and one futex waiter woken (pthread_join). */

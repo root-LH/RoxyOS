@@ -443,8 +443,9 @@ static void add(char *text, uint32_t *len, const char *fmt, ...)
  */
 static void maps_text(process_t *proc, char *text, uint32_t *len)
 {
-    uint32_t *pd = proc->page_directory;
-    uint32_t addr = USER_SPACE_START, end, flags;
+    pte_t *pd = proc->page_directory;
+    uaddr_t addr = USER_SPACE_START, end;
+    uint32_t flags;
 
     while (*len < TEXT_MAX - 1 && vmm_next_region(pd, &addr, &end, &flags))
     {
@@ -490,7 +491,7 @@ static int process_text(uint32_t pid, int kind, char *text, uint32_t *len)
 
     char state = state_char(proc);
     uint32_t ppid = proc->parent ? proc->parent->pid : 0;
-    uint32_t pages = proc->type == PROCESS_USER && proc->state != PROCESS_EXITED &&
+    size_t pages = proc->type == PROCESS_USER && proc->state != PROCESS_EXITED &&
                      proc->page_directory ? vmm_user_page_count(proc->page_directory) : 0;
 
     switch (kind)
@@ -520,7 +521,7 @@ static int process_text(uint32_t pid, int kind, char *text, uint32_t *len)
         case PID_CMDLINE:
         {
             /* The argv strings, each with its NUL, read from the process's stack. */
-            uint32_t n = proc->arg_end - proc->arg_start;
+            size_t n = proc->arg_end - proc->arg_start;
 
             if (proc->type != PROCESS_USER || proc->state == PROCESS_EXITED ||
                 !proc->page_directory || proc->arg_end <= proc->arg_start)

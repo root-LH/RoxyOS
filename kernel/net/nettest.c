@@ -123,9 +123,9 @@ static void test_dma(void)
 
     for (int i = 0; ok && i < 3; i++)
     {
-        uint32_t pa;
+        phys_addr_t pa;
 
-        ok = vmm_get_physaddr(vmm_kernel_directory(), (uint32_t)virt + i * PAGE_SIZE, &pa) == 0 &&
+        ok = vmm_get_physaddr(vmm_kernel_directory(), (uintptr_t)virt + i * PAGE_SIZE, &pa) == 0 &&
              pa == phys + i * PAGE_SIZE;
     }
 

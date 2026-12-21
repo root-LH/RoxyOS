@@ -7,30 +7,47 @@
 #define OUT_CONSOLE 0x1
 #define OUT_SERIAL  0x2
 
-static void out_char(int targets, char c)
+/* Where formatted text goes: the console and/or COM1, or a buffer (ksnprintf). */
+typedef struct
 {
-    if (targets & OUT_CONSOLE)
+    int targets;
+    char *buf;          /* OUT_BUFFER: holds up to size - 1 characters + NUL */
+    size_t size;
+    size_t len;
+} sink_t;
+
+#define OUT_BUFFER  0x4
+
+static void out_char(sink_t *sink, char c)
+{
+    if (sink->targets & OUT_CONSOLE)
         console_putchar(c);
 
-    if (targets & OUT_SERIAL)
+    if (sink->targets & OUT_SERIAL)
         serial_putchar(c);
+
+    if ((sink->targets & OUT_BUFFER) && sink->len + 1 < sink->size)
+        sink->buf[sink->len++] = c;
 }
 
-static void out_str(int targets, const char *s)
+static void out_str(sink_t *sink, const char *s)
 {
     while (*s)
-        out_char(targets, *s++);
+        out_char(sink, *s++);
 }
+
+static sink_t sink_console = { OUT_CONSOLE | OUT_SERIAL, 0, 0, 0 };
+static sink_t sink_serial = { OUT_SERIAL, 0, 0, 0 };
 
 void printk(const char *str)
 {
-    out_str(OUT_CONSOLE | OUT_SERIAL, str);
+    out_str(&sink_console, str);
 }
 
 void printk_write(const char *buf, size_t len)
 {
     for (size_t i = 0; i < len; i++)
-        out_char(OUT_CONSOLE | OUT_SERIAL, buf[i]);
+        out_char(&sink_console, buf[i]);
 }
 
 void printk_hex(uint32_t value)
@@ -58,7 +75,7 @@ static int utoa_rev(uint32_t value, unsigned base, int upper, char *buf)
     return n;
 }
 
-static int vformat(int targets, const char *fmt, va_list ap)
+static int vformat(sink_t *sink, const char *fmt, va_list ap)
 {
     int count = 0;
 
@@ -66,7 +83,7 @@ static int vformat(int targets, const char *fmt, va_list ap)
     {
         if (*fmt != '%')
         {
-            out_char(targets, *fmt);
+            out_char(sink, *fmt);
             count++;
             continue;
         }
@@ -143,7 +160,7 @@ static int vformat(int targets, const char *fmt, va_list ap)
                 break;
 
             case 'p':
-                out_str(targets, "0x");
+                out_str(sink, "0x");
                 count += 2;
                 len = utoa_rev((uint32_t)va_arg(ap, void *), 16, 0, tmp);
                 reversed = 1;
@@ -163,8 +180,8 @@ static int vformat(int targets, const char *fmt, va_list ap)
 
             default:
                 /* unknown specifier: print it literally */
-                out_char(targets, '%');
-                out_char(targets, *fmt);
+                out_char(sink, '%');
+                out_char(sink, *fmt);
                 count += 2;
                 continue;
         }
@@ -173,25 +190,25 @@ static int vformat(int targets, const char *fmt, va_list ap)
         int padding = width > total ? width - total : 0;
 
         if (neg && pad == '0')
-            out_char(targets, '-');
+            out_char(sink, '-');
 
         if (!left)
             for (int i = 0; i < padding; i++)
-                out_char(targets, pad);
+                out_char(sink, pad);
 
         if (neg && pad != '0')
-            out_char(targets, '-');
+            out_char(sink, '-');
 
         if (reversed)
             for (int i = len - 1; i >= 0; i--)
-                out_char(targets, s[i]);
+                out_char(sink, s[i]);
         else
             for (int i = 0; i < len; i++)
-                out_char(targets, s[i]);
+                out_char(sink, s[i]);
 
         if (left)
             for (int i = 0; i < padding; i++)
-                out_char(targets, ' ');
+                out_char(sink, ' ');
 
         count += total + padding;
     }
@@ -201,14 +218,14 @@ static int vformat(int targets, const char *fmt, va_list ap)
 
 int kvprintf(const char *fmt, va_list ap)
 {
-    return vformat(OUT_CONSOLE | OUT_SERIAL, fmt, ap);
+    return vformat(&sink_console, fmt, ap);
 }
 
 int kprintf(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    int n = vformat(OUT_CONSOLE | OUT_SERIAL, fmt, ap);
+    int n = vformat(&sink_console, fmt, ap);
     va_end(ap);
     return n;
 }
@@ -217,7 +234,27 @@ int klog(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    int n = vformat(OUT_SERIAL, fmt, ap);
+    int n = vformat(&sink_serial, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+int kvsnprintf(char *buf, size_t size, const char *fmt, va_list ap)
+{
+    sink_t sink = { OUT_BUFFER, buf, size, 0 };
+    int n = vformat(&sink, fmt, ap);
+
+    if (size > 0)
+        buf[sink.len] = '\0';
+
+    return n;
+}
+
+int ksnprintf(char *buf, size_t size, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = kvsnprintf(buf, size, fmt, ap);
     va_end(ap);
     return n;
 }

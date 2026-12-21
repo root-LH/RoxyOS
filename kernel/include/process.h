@@ -163,6 +163,7 @@ typedef struct process
     /* Working directory: a normalized absolute path (see vfs_abspath). */
     char cwd[PATH_MAX];
     char exe[PATH_MAX];         /* absolute path of the program (/proc/self/exe), "" for kernel */
+    uint32_t arg_start, arg_end;    /* user addresses of the argv strings (/proc/<pid>/cmdline) */
 
     /*
      * x87/SSE registers while another process owns the FPU (fpu.h).

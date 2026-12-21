@@ -230,6 +230,8 @@ static process_t *copy_process(process_t *self, registers_t *frame, int *err)
     memcpy(child->name, self->name, PROCESS_NAME_LEN);
     strcpy(child->cwd, parent->cwd);
     strcpy(child->exe, parent->exe);
+    child->arg_start = parent->arg_start;
+    child->arg_end = parent->arg_end;
 
     fd_copy(child, parent);
     fpu_copy(child, self);

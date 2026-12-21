@@ -411,6 +411,24 @@ void vmm_destroy_address_space(uint32_t *pd)
     pmm_free_frame((void *)V2P(pd));
 }
 
+uint32_t vmm_user_page_count(uint32_t *pd)
+{
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < KERNEL_PDE_START; i++)
+    {
+        if (!(pd[i] & PAGE_PRESENT))
+            continue;
+
+        uint32_t *table = (uint32_t *)P2V(ENTRY_ADDR(pd[i]));
+
+        for (uint32_t j = 0; j < PTE_COUNT; j++)
+            count += (table[j] & PAGE_PRESENT) != 0;
+    }
+
+    return count;
+}
+
 void vmm_switch(uint32_t *pd)
 {
     if (!pd)

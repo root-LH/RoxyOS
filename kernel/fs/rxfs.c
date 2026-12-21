@@ -939,6 +939,17 @@ static int rx_truncate(inode_t *inode)
     return r < 0 ? -EIO : r;
 }
 
+static int rx_store(inode_t *inode)
+{
+    rxfs_t *rx = RX(inode->fs);
+
+    kmutex_lock(&rx->lock);
+    int r = inode_store(inode);
+    kmutex_unlock(&rx->lock);
+
+    return r < 0 ? -EIO : 0;
+}
+
 static int rx_statfs(fs_t *fs, statfs_t *out)
 {
     rxfs_t *rx = RX(fs);
@@ -993,6 +1004,7 @@ static const fs_ops_t rxfs_ops =
     .write    = rx_write,
     .truncate = rx_truncate,
     .statfs   = rx_statfs,
+    .store    = rx_store,
 };
 
 /* ------------------------------------------------------------------ */

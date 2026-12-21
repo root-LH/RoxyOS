@@ -1,6 +1,7 @@
 #include "../include/vfs.h"
 #include "../include/rxfs.h"
 #include "../include/devfs.h"
+#include "../include/rtc.h"
 #include "../include/procfs.h"
 #include "../include/ata.h"
 #include "../include/process.h"
@@ -125,6 +126,15 @@ int vfs_mount(const char *path, fs_t *fs)
     klog("[vfs] %s mounted on %s\n", fs->type, path);
 
     return 0;
+}
+
+const char *vfs_mount_info(int i, fs_t **fs)
+{
+    if (i < 0 || i >= mount_count)
+        return 0;
+
+    *fs = mounts[i].fs;
+    return mounts[i].path;
 }
 
 static int is_mount_point(const char *abs)
@@ -413,6 +423,10 @@ int vfs_mkdir(const char *path)
     char name[NAME_MAX + 1];
     int r = walk_parent(path, &dir, name);
 
+    /* "/" and mount points exist: mkdir -p walks through them. */
+    if (r == -EBUSY)
+        return -EEXIST;
+
     if (r != 0)
         return r;
 
@@ -538,6 +552,14 @@ int vfs_stat(const char *path, struct stat *st)
     inode_put(inode);
 
     return 0;
+}
+
+int vfs_set_mtime(inode_t *inode, uint32_t mtime)
+{
+    inode->mtime = mtime;
+    inode->ctime = rtc_now();
+
+    return inode->fs->ops->store ? inode->fs->ops->store(inode) : 0;
 }
 
 int vfs_chdir(const char *path)

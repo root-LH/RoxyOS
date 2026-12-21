@@ -1,0 +1,13 @@
+# busybox: changes to "make defconfig" (tools/kconfig.py applies them).
+
+# Static: the image has no glibc, and musl's libc.a is linked by tools/musl-cc.
+CONFIG_STATIC=y
+
+# busybox sh runs applets directly (there are no links /bin/ls -> busybox):
+# "ls" inside "busybox sh" is busybox's ls, not RoxyOS's /bin/ls.
+CONFIG_FEATURE_SH_STANDALONE=y
+CONFIG_FEATURE_PREFER_APPLETS=y
+
+# tc uses the CBQ scheduler definitions, gone from Linux UAPI headers since 6.8.
+# CONFIG_TC is not set
+# CONFIG_FEATURE_TC_INGRESS is not set

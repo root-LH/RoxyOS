@@ -1,72 +1,490 @@
+#include <stdarg.h>
 #include "../include/procfs.h"
 #include "../include/process.h"
 #include "../include/string.h"
 #include "../include/rtc.h"
+#include "../include/pit.h"
+#include "../include/memory.h"
+#include "../include/paging.h"
+#include "../include/printk.h"
+#include "../include/cpu.h"
 
+/*
+ * Inode numbers. The root is permanent; everything else is made on
+ * lookup in the VFS inode cache and goes when the last reference does.
+ * A process's directory and files encode its pid:
+ *   PID_BASE + pid * PID_STRIDE + PID_DIR / PID_STAT / ...
+ */
 enum
 {
     PROC_ROOT = 1,
-    PROC_SELF,
-    PROC_COUNT
+    PROC_MEMINFO,
+    PROC_MOUNTS,
+    PROC_UPTIME,
+    PROC_STAT,
+    PROC_LOADAVG,
 };
 
-static fs_t procfs;
-static inode_t proc_inodes[PROC_COUNT];     /* permanent, like devfs's */
-
-/* The calling process's program, looked up through the VFS each time. */
-static int lookup_exe(inode_t **out)
+enum
 {
-    process_t *proc = process_current();
+    PID_DIR = 0,
+    PID_STAT,
+    PID_STATUS,
+    PID_CMDLINE,
+    PID_COMM,
+    PID_EXE,
+    PID_STRIDE = 8,
+};
 
-    if (!proc || proc->type != PROCESS_USER || !G(proc)->exe[0])
-        return -ENOENT;
+#define PID_BASE 0x10000u
 
-    return vfs_lookup(G(proc)->exe, out);
+#define TEXT_MAX 4096   /* the most one file's text holds */
+
+static fs_t procfs;
+static inode_t root_inode;
+
+static const struct
+{
+    const char *name;
+    uint32_t ino;
+} root_files[] =
+{
+    { "self",    0 },   /* the caller's own directory */
+    { "meminfo", PROC_MEMINFO },
+    { "mounts",  PROC_MOUNTS },
+    { "uptime",  PROC_UPTIME },
+    { "stat",    PROC_STAT },
+    { "loadavg", PROC_LOADAVG },
+};
+
+#define ROOT_FILES (sizeof(root_files) / sizeof(root_files[0]))
+
+static const char *const pid_files[] = { "stat", "status", "cmdline", "comm", "exe" };
+
+#define PID_FILES (sizeof(pid_files) / sizeof(pid_files[0]))
+
+static uint32_t pid_ino(uint32_t pid, int kind)
+{
+    return PID_BASE + pid * PID_STRIDE + (uint32_t)kind;
+}
+
+static int is_pid_ino(uint32_t ino)
+{
+    return ino >= PID_BASE;
+}
+
+static uint32_t ino_pid(uint32_t ino)
+{
+    return (ino - PID_BASE) / PID_STRIDE;
+}
+
+static int ino_kind(uint32_t ino)
+{
+    return (int)((ino - PID_BASE) % PID_STRIDE);
+}
+
+/* A process /proc shows: a live group leader (threads are part of it). */
+static process_t *shown_process(uint32_t pid)
+{
+    process_t *proc = process_find(pid);
+
+    if (!proc || proc->state == PROCESS_UNUSED || G(proc) != proc)
+        return 0;
+
+    return proc;
+}
+
+/* The referenced inode for ino, made if it is not cached. */
+static int make_inode(uint32_t ino, int type, inode_t **out)
+{
+    int is_new;
+    inode_t *inode = inode_get(&procfs, ino, &is_new);
+
+    if (!inode)
+        return -ENFILE;
+
+    if (is_new)
+    {
+        inode->type = type;
+        inode->nlink = type == INODE_DIR ? 2 : 1;
+        inode->size = 0;    /* the text is made when read, as on Linux */
+        inode->mtime = inode->ctime = rtc_boot_time();
+    }
+
+    *out = inode;
+    return 0;
+}
+
+/* Parses a pid (decimal digits only). 0 if name is not one. */
+static uint32_t parse_pid(const char *name)
+{
+    uint32_t pid = 0;
+
+    if (!*name)
+        return 0;
+
+    for (; *name; name++)
+    {
+        if (*name < '0' || *name > '9' || pid > 100000000)
+            return 0;
+
+        pid = pid * 10 + (uint32_t)(*name - '0');
+    }
+
+    return pid;
+}
+
+/* The program of pid, looked up through the VFS each time. */
+static int lookup_exe(uint32_t pid, inode_t **out)
+{
+    char exe[PATH_MAX];
+    uint32_t flags = irq_save();
+    process_t *proc = shown_process(pid);
+    int ok = proc && proc->type == PROCESS_USER && proc->exe[0];
+
+    if (ok)
+        strcpy(exe, proc->exe);
+
+    irq_restore(flags);
+
+    return ok ? vfs_lookup(exe, out) : -ENOENT;
 }
 
 static int proc_lookup(inode_t *dir, const char *name, inode_t **out)
 {
-    if (dir->ino == PROC_ROOT && strcmp(name, "self") == 0)
+    if (dir->ino == PROC_ROOT)
     {
-        *out = inode_dup(&proc_inodes[PROC_SELF]);
-        return 0;
+        uint32_t pid;
+
+        if (strcmp(name, "self") == 0)
+        {
+            process_t *self = process_current();
+
+            if (!self)
+                return -ENOENT;
+
+            pid = G(self)->pid;
+        }
+        else
+        {
+            for (uint32_t i = 1; i < ROOT_FILES; i++)
+                if (strcmp(name, root_files[i].name) == 0)
+                    return make_inode(root_files[i].ino, INODE_FILE, out);
+
+            pid = parse_pid(name);
+
+            uint32_t flags = irq_save();
+            int found = pid && shown_process(pid);
+
+            irq_restore(flags);
+
+            if (!found)
+                return -ENOENT;
+        }
+
+        return make_inode(pid_ino(pid, PID_DIR), INODE_DIR, out);
     }
 
-    if (dir->ino == PROC_SELF && strcmp(name, "exe") == 0)
-        return lookup_exe(out);
+    if (is_pid_ino(dir->ino) && ino_kind(dir->ino) == PID_DIR)
+    {
+        uint32_t pid = ino_pid(dir->ino);
+
+        for (uint32_t i = 0; i < PID_FILES; i++)
+        {
+            if (strcmp(name, pid_files[i]) != 0)
+                continue;
+
+            if (i + 1 == PID_EXE)
+                return lookup_exe(pid, out);
+
+            return make_inode(pid_ino(pid, (int)i + 1), INODE_FILE, out);
+        }
+    }
 
     return -ENOENT;
 }
 
+static void dirent(vfs_dirent_t *out, uint32_t ino, int type, const char *name)
+{
+    out->ino = ino;
+    out->type = type;
+    strcpy(out->name, name);
+}
+
+/*
+ * The root lists ".", "..", the fixed files, then one directory per
+ * process: position 2 + ROOT_FILES + slot, so a reader that stops and
+ * goes on later carries on after the last process it saw.
+ */
 static int proc_readdir(inode_t *dir, uint32_t *pos, vfs_dirent_t *out)
 {
     uint32_t i = *pos;
 
-    if (i >= 3)
-        return 0;
-
     if (i < 2)
     {
-        out->ino = dir->ino;
-        out->type = INODE_DIR;
-        strcpy(out->name, i == 0 ? "." : "..");
-    }
-    else if (dir->ino == PROC_ROOT)
-    {
-        out->ino = PROC_SELF;
-        out->type = INODE_DIR;
-        strcpy(out->name, "self");
-    }
-    else
-    {
-        out->ino = PROC_COUNT;
-        out->type = INODE_FILE;     /* really a link; there is no link type */
-        strcpy(out->name, "exe");
+        dirent(out, dir->ino, INODE_DIR, i == 0 ? "." : "..");
+        (*pos)++;
+        return 1;
     }
 
-    (*pos)++;
+    i -= 2;
 
-    return 1;
+    if (dir->ino != PROC_ROOT)
+    {
+        if (i >= PID_FILES)
+            return 0;
+
+        dirent(out, pid_ino(ino_pid(dir->ino), (int)i + 1), INODE_FILE, pid_files[i]);
+        (*pos)++;
+        return 1;
+    }
+
+    if (i < ROOT_FILES)
+    {
+        process_t *self = process_current();
+        uint32_t ino = root_files[i].ino;
+
+        if (i == 0)
+            ino = pid_ino(self ? G(self)->pid : 0, PID_DIR);
+
+        dirent(out, ino, i == 0 ? INODE_DIR : INODE_FILE, root_files[i].name);
+        (*pos)++;
+        return 1;
+    }
+
+    for (int slot = (int)(i - ROOT_FILES); slot < MAX_PROCESS; slot++)
+    {
+        uint32_t flags = irq_save();
+        process_t *proc = process_get_slot(slot);
+        uint32_t pid = proc->pid;
+        int shown = proc->state != PROCESS_UNUSED && G(proc) == proc;
+
+        irq_restore(flags);
+
+        if (!shown)
+            continue;
+
+        char name[12];
+
+        ksnprintf(name, sizeof(name), "%u", pid);
+        dirent(out, pid_ino(pid, PID_DIR), INODE_DIR, name);
+        *pos = 2 + ROOT_FILES + (uint32_t)slot + 1;
+        return 1;
+    }
+
+    return 0;
+}
+
+/* ---- The text of each file ---- */
+
+static char state_char(const process_t *proc)
+{
+    if (proc->state == PROCESS_EXITED)
+        return 'Z';
+
+    if (proc->stopped)
+        return 'T';
+
+    if (proc->state == PROCESS_WAITING && !proc->wait_interruptible)
+        return 'D';
+
+    return proc->state == PROCESS_BLOCKED || proc->state == PROCESS_WAITING ? 'S' : 'R';
+}
+
+static const char *state_name(char c)
+{
+    switch (c)
+    {
+        case 'R': return "running";
+        case 'S': return "sleeping";
+        case 'T': return "stopped";
+        case 'D': return "disk sleep";
+        default:  return "zombie";
+    }
+}
+
+/* Appends to text[*len] (TEXT_MAX), dropping what does not fit. */
+static void add(char *text, uint32_t *len, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+
+static void add(char *text, uint32_t *len, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    int n = kvsnprintf(text + *len, TEXT_MAX - *len, fmt, ap);
+    va_end(ap);
+
+    *len += (uint32_t)n < TEXT_MAX - *len ? (uint32_t)n : TEXT_MAX - *len - 1;
+}
+
+static int process_text(uint32_t pid, int kind, char *text, uint32_t *len)
+{
+    process_t *proc = shown_process(pid);
+
+    if (!proc)
+        return -ESRCH;
+
+    char state = state_char(proc);
+    uint32_t ppid = proc->parent ? proc->parent->pid : 0;
+    uint32_t pages = proc->type == PROCESS_USER && proc->state != PROCESS_EXITED &&
+                     proc->page_directory ? vmm_user_page_count(proc->page_directory) : 0;
+
+    switch (kind)
+    {
+        case PID_STAT:
+            /* The 52 fields of Linux's /proc/<pid>/stat; what is not kept is 0. */
+            add(text, len, "%u (%s) %c %u %u %u 0 -1 0 0 0 0 0 0 0 0 0 20 0 %d 0 0 %u %u "
+                "4294967295 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d\n",
+                pid, proc->name, state, ppid, proc->pgid, proc->pgid,
+                proc->nr_threads > 0 ? proc->nr_threads : 1, pages * PAGE_SIZE, pages,
+                proc->state == PROCESS_EXITED ? proc->exit_code : 0);
+            return 0;
+
+        case PID_STATUS:
+            add(text, len, "Name:\t%s\nUmask:\t0%u%u%u\nState:\t%c (%s)\nTgid:\t%u\nPid:\t%u\n"
+                "PPid:\t%u\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t%u kB\nVmRSS:\t%u kB\n"
+                "Threads:\t%d\n",
+                proc->name, (proc->umask >> 6) & 7, (proc->umask >> 3) & 7, proc->umask & 7,
+                state, state_name(state), pid, pid, ppid, pages * 4, pages * 4,
+                proc->nr_threads > 0 ? proc->nr_threads : 1);
+            return 0;
+
+        case PID_COMM:
+            add(text, len, "%s\n", proc->name);
+            return 0;
+
+        case PID_CMDLINE:
+        {
+            /* The argv strings, each with its NUL, read from the process's stack. */
+            uint32_t n = proc->arg_end - proc->arg_start;
+
+            if (proc->type != PROCESS_USER || proc->state == PROCESS_EXITED ||
+                !proc->page_directory || proc->arg_end <= proc->arg_start)
+                return 0;
+
+            if (n > TEXT_MAX)
+                n = TEXT_MAX;
+
+            if (copy_from_user(proc->page_directory, text, proc->arg_start, n) == 0)
+                *len = n;
+
+            return 0;
+        }
+    }
+
+    return -ENOENT;
+}
+
+static void meminfo_text(char *text, uint32_t *len)
+{
+    uint32_t total = pmm_total_frame_count() * (PAGE_SIZE / 1024);
+    uint32_t free = pmm_free_frame_count() * (PAGE_SIZE / 1024);
+
+    add(text, len, "MemTotal:       %u kB\nMemFree:        %u kB\nMemAvailable:   %u kB\n"
+        "Buffers:        0 kB\nCached:         0 kB\nShmem:          0 kB\n"
+        "SwapTotal:      0 kB\nSwapFree:       0 kB\n", total, free, free);
+}
+
+static void mounts_text(char *text, uint32_t *len)
+{
+    fs_t *fs;
+    const char *path;
+
+    for (int i = 0; (path = vfs_mount_info(i, &fs)) != 0; i++)
+        add(text, len, "%s %s %s rw 0 0\n", fs->type, path, fs->type);
+}
+
+static uint32_t process_count(uint32_t *running)
+{
+    uint32_t n = 0;
+
+    *running = 0;
+
+    for (int i = 0; i < MAX_PROCESS; i++)
+    {
+        process_t *proc = process_get_slot(i);
+
+        if (proc->state == PROCESS_UNUSED)
+            continue;
+
+        n++;
+        *running += proc->state == PROCESS_RUNNING || proc->state == PROCESS_READY;
+    }
+
+    return n;
+}
+
+/* The whole text of file ino into text (TEXT_MAX bytes); its length in *len. */
+static int file_text(uint32_t ino, char *text, uint32_t *len)
+{
+    uint32_t sec, ms, running, count;
+
+    *len = 0;
+
+    if (is_pid_ino(ino))
+        return process_text(ino_pid(ino), ino_kind(ino), text, len);
+
+    switch (ino)
+    {
+        case PROC_MEMINFO:
+            meminfo_text(text, len);
+            return 0;
+
+        case PROC_MOUNTS:
+            mounts_text(text, len);
+            return 0;
+
+        case PROC_UPTIME:
+            pit_uptime_split(&sec, &ms);
+            add(text, len, "%u.%02u 0.00\n", sec, ms / 10);
+            return 0;
+
+        case PROC_STAT:
+            /* No CPU accounting: all of the uptime counts as idle, in 1/100 s. */
+            pit_uptime_split(&sec, &ms);
+            count = process_count(&running);
+            add(text, len, "cpu  0 0 0 %u 0 0 0 0 0 0\ncpu0 0 0 0 %u 0 0 0 0 0 0\n"
+                "btime %u\nprocesses %u\nprocs_running %u\nprocs_blocked 0\n",
+                sec * 100 + ms / 10, sec * 100 + ms / 10, rtc_boot_time(), count, running);
+            return 0;
+
+        case PROC_LOADAVG:
+            count = process_count(&running);
+            add(text, len, "0.00 0.00 0.00 %u/%u 0\n", running, count);
+            return 0;
+    }
+
+    return -ENOENT;
+}
+
+static int proc_read(inode_t *inode, uint32_t offset, void *buf, uint32_t len)
+{
+    if (inode->type == INODE_DIR)
+        return -EISDIR;
+
+    char *text = kmalloc(TEXT_MAX);
+
+    if (!text)
+        return -ENOMEM;
+
+    uint32_t size;
+    uint32_t flags = irq_save();
+    int err = file_text(inode->ino, text, &size);
+
+    irq_restore(flags);
+
+    int n = 0;
+
+    if (err)
+        n = err;
+    else if (offset < size)
+    {
+        n = (int)(size - offset < len ? size - offset : len);
+        memcpy(buf, text + offset, (uint32_t)n);
+    }
+
+    kfree(text);
+    return n;
 }
 
 static int proc_create(inode_t *dir, const char *name, int type, inode_t **out)
@@ -87,22 +505,15 @@ static int proc_rename(inode_t *a, const char *an, inode_t *b, const char *bn)
     return -EROFS;
 }
 
-static int proc_read(inode_t *inode, uint32_t offset, void *buf, uint32_t len)
-{
-    (void)inode; (void)offset; (void)buf; (void)len;
-    return -EISDIR;     /* only directories live here */
-}
-
 static int proc_write(inode_t *inode, uint32_t offset, const void *buf, uint32_t len)
 {
-    (void)inode; (void)offset; (void)buf; (void)len;
-    return -EISDIR;
+    (void)offset; (void)buf; (void)len;
+    return inode->type == INODE_DIR ? -EISDIR : -EACCES;
 }
 
 static int proc_truncate(inode_t *inode)
 {
-    (void)inode;
-    return -EISDIR;
+    return inode->type == INODE_DIR ? -EISDIR : -EACCES;
 }
 
 static int proc_statfs(fs_t *fs, statfs_t *out)
@@ -125,22 +536,48 @@ static const fs_ops_t procfs_ops =
     .statfs   = proc_statfs,
 };
 
+/*
+ * readlink of /proc/self/exe or /proc/<pid>/exe: the program's path.
+ */
 int procfs_readlink(const char *abs, char *out, uint32_t size)
 {
-    process_t *proc = process_current();
+    static const char prefix[] = "/proc/";
+    char name[16];
+    const char *p = abs + sizeof(prefix) - 1;
+    uint32_t i = 0;
 
-    if (strcmp(abs, "/proc/self/exe") != 0)
+    if (memcmp(abs, prefix, sizeof(prefix) - 1) != 0)
         return -EINVAL;
 
-    if (!proc || !G(proc)->exe[0])
+    while (*p && *p != '/' && i < sizeof(name) - 1)
+        name[i++] = *p++;
+
+    name[i] = '\0';
+
+    if (strcmp(p, "/exe") != 0)
+        return -EINVAL;
+
+    process_t *self = process_current();
+    uint32_t pid = strcmp(name, "self") == 0 ? (self ? G(self)->pid : 0) : parse_pid(name);
+    char exe[PATH_MAX];
+    uint32_t flags = irq_save();
+    process_t *proc = pid ? shown_process(pid) : 0;
+    int ok = proc && proc->exe[0];
+
+    if (ok)
+        strcpy(exe, proc->exe);
+
+    irq_restore(flags);
+
+    if (!ok)
         return -ENOENT;
 
-    uint32_t n = strlen(G(proc)->exe);
+    uint32_t n = strlen(exe);
 
     if (n > size)
         n = size;
 
-    memcpy(out, G(proc)->exe, n);
+    memcpy(out, exe, n);
 
     return (int)n;
 }
@@ -150,19 +587,14 @@ fs_t *procfs_create(void)
     procfs.type = "proc";
     procfs.ops = &procfs_ops;
 
-    for (int i = PROC_ROOT; i < PROC_COUNT; i++)
-    {
-        inode_t *inode = &proc_inodes[i];
+    root_inode.fs = &procfs;
+    root_inode.ino = PROC_ROOT;
+    root_inode.refcount = 1;
+    root_inode.type = INODE_DIR;
+    root_inode.nlink = 2;
+    root_inode.mtime = root_inode.ctime = rtc_boot_time();
 
-        inode->fs = &procfs;
-        inode->ino = (uint32_t)i;
-        inode->refcount = 1;
-        inode->type = INODE_DIR;
-        inode->nlink = 2;
-        inode->mtime = inode->ctime = rtc_boot_time();
-    }
-
-    procfs.root = &proc_inodes[PROC_ROOT];
+    procfs.root = &root_inode;
 
     return &procfs;
 }

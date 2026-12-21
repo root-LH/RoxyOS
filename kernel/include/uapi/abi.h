@@ -299,6 +299,33 @@ struct linux_timeval
     long tv_usec;
 };
 
+/* prctl() options */
+#define PR_SET_NAME 15
+#define PR_GET_NAME 16
+
+/* utimensat: tv_nsec values meaning "the current time" and "leave it". */
+#define UTIME_NOW   0x3fffffff
+#define UTIME_OMIT  0x3ffffffe
+
+/* sysinfo(): Linux i386 layout (64 bytes). Sizes in mem_unit bytes. */
+struct linux_sysinfo
+{
+    long uptime;                /* seconds since boot */
+    unsigned long loads[3];     /* 1, 5, 15 minute load averages << 16 */
+    unsigned long totalram;
+    unsigned long freeram;
+    unsigned long sharedram;
+    unsigned long bufferram;
+    unsigned long totalswap;
+    unsigned long freeswap;
+    unsigned short procs;
+    unsigned short pad;
+    unsigned long totalhigh;
+    unsigned long freehigh;
+    unsigned int mem_unit;
+    char reserved[8];
+};
+
 /* setitimer(): the time left and the period (0 = once), 1 ms steps. */
 struct linux_itimerval
 {
@@ -807,6 +834,27 @@ struct statfs
     char f_type[8];             /* "rxfs", "devfs" */
 };
 
+/* Linux statfs64()/fstatfs64() (i386: packed, 84 bytes). */
+struct linux_statfs64
+{
+    unsigned int f_type;        /* magic: RXFS_MAGIC_FS, PROC_SUPER_MAGIC ... */
+    unsigned int f_bsize;
+    unsigned long long f_blocks;
+    unsigned long long f_bfree;
+    unsigned long long f_bavail;
+    unsigned long long f_files;
+    unsigned long long f_ffree;
+    int f_fsid[2];
+    unsigned int f_namelen;
+    unsigned int f_frsize;
+    unsigned int f_flags;
+    unsigned int f_spare[4];
+} __attribute__((packed, aligned(4)));
+
+#define RXFS_SUPER_MAGIC  0x52584653    /* "RXFS" */
+#define PROC_SUPER_MAGIC  0x9fa0
+#define DEVFS_SUPER_MAGIC 0x1373
+
 /* pciinfo(): one PCI function found at boot */
 struct pciinfo
 {
@@ -876,6 +924,7 @@ struct netconfig
 #define SOCKOP_SHUTDOWN    13   /* fd, SHUT_* */
 #define SOCKOP_SETSOCKOPT  14   /* fd, level, name, &value, len */
 #define SOCKOP_GETSOCKOPT  15   /* fd, level, name, &value, &len */
+#define SOCKOP_ACCEPT4     18   /* fd, &addr, &addrlen, SOCK_NONBLOCK|SOCK_CLOEXEC -> new fd */
 
 #define AF_UNSPEC        0      /* getaddrinfo hints: any family (IPv4 is the only one) */
 #define AF_INET          2

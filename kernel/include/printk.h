@@ -19,6 +19,13 @@ void printk_dec(uint32_t value);
 int kprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int kvprintf(const char *fmt, va_list ap);
 
+/*
+ * Formats into buf (size bytes, always NUL-terminated when size > 0).
+ * Returns the length the whole text would have, like snprintf.
+ */
+int ksnprintf(char *buf, size_t size, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+int kvsnprintf(char *buf, size_t size, const char *fmt, va_list ap);
+
 /* Serial-only log: goes to COM1, never touches the screen. */
 int klog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 

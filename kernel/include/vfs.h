@@ -91,6 +91,9 @@ typedef struct fs_ops
     int (*truncate)(inode_t *inode);
 
     int (*statfs)(struct fs *fs, statfs_t *out);
+
+    /* Writes the inode's fields (mtime, ctime) back; 0 = kept in memory only. */
+    int (*store)(inode_t *inode);
 } fs_ops_t;
 
 typedef struct fs
@@ -129,6 +132,9 @@ void inode_put(inode_t *inode);
 
 /* Mounts fs at an absolute, normalized path ("/" first). Returns 0 or -1. */
 int vfs_mount(const char *path, fs_t *fs);
+
+/* Mount i (0 = "/"): its path and *fs, or 0 past the last one. */
+const char *vfs_mount_info(int i, fs_t **fs);
 
 /* Mounts the disk file system on / (formatting it if it is invalid) and devfs on /dev. */
 void vfs_init(void);
@@ -170,6 +176,9 @@ int vfs_inode_dtype(int type);
 
 /* Working directory of the calling process. */
 int vfs_chdir(const char *path);
+
+/* Sets inode's mtime (ctime becomes now) and writes it back. Returns 0 or -errno. */
+int vfs_set_mtime(inode_t *inode, uint32_t mtime);
 const char *vfs_getcwd(void);
 
 /* Reads a whole file into a kmalloc'ed buffer (*size bytes). Returns 0 or -errno. */

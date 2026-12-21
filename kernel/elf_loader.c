@@ -2,6 +2,7 @@
 #include "include/elf_loader.h"
 #include "include/elf.h"
 #include "include/vfs.h"
+#include "include/procfs.h"
 #include "include/string.h"
 #include "include/memory.h"
 #include "include/paging.h"
@@ -284,7 +285,7 @@ typedef struct
  * mapped top of the stack are grown by copy_to_user as needed.
  */
 static int push_args(uint32_t *pd, const exec_args_t *args, const start_info_t *info,
-                     uint32_t *esp)
+                     uint32_t *esp, uint32_t *arg_start, uint32_t *arg_end)
 {
     uint32_t total = 0;
 
@@ -316,9 +317,14 @@ static int push_args(uint32_t *pd, const exec_args_t *args, const start_info_t *
 
     uint32_t execfn = push_string(pd, &sp, info->path);
 
-    for (int i = 0; i < args->argc; i++)
+    /* Last first, so argv[0] "\0" argv[1] ... lie in order (/proc/<pid>/cmdline). */
+    *arg_end = sp;
+
+    for (int i = args->argc - 1; i >= 0; i--)
         if (!(argv[i] = push_string(pd, &sp, args->argv[i])))
             goto out;
+
+    *arg_start = sp;
 
     for (int i = 0; i < args->envc; i++)
         if (!(envp[i] = push_string(pd, &sp, args->envp[i])))
@@ -386,6 +392,7 @@ typedef struct
     uint32_t entry;
     uint32_t esp;
     uint32_t brk;   /* page-aligned end of the image: start of the heap */
+    uint32_t arg_start, arg_end;    /* the argv strings on the stack */
     char exe[PATH_MAX];     /* absolute path (/proc/self/exe) */
 } elf_image_t;
 
@@ -593,11 +600,24 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
 
     result = -E2BIG;
 
-    if (push_args(pd, args, &info, &out->esp) != 0)
+    if (push_args(pd, args, &info, &out->esp, &out->arg_start, &out->arg_end) != 0)
         goto out;
 
     if (vfs_abspath(vfs_getcwd(), path, out->exe) != 0)
         out->exe[0] = '\0';
+
+    /*
+     * Started through /proc/<pid>/exe (busybox runs its applets that way):
+     * keep the program's own path, or that link would lead back to itself.
+     */
+    char target[PATH_MAX];
+    int n = procfs_readlink(out->exe, target, PATH_MAX - 1);
+
+    if (n > 0)
+    {
+        target[n] = '\0';
+        strcpy(out->exe, target);
+    }
 
     out->pd = pd;
     out->entry = start;
@@ -635,6 +655,8 @@ process_t *elf_spawn(const char *path, int argc, char *const argv[])
     proc->heap_start = proc->brk = img.brk;
     strcpy(proc->cwd, vfs_getcwd());     /* a new process: its own group */
     strcpy(proc->exe, img.exe);
+    proc->arg_start = img.arg_start;
+    proc->arg_end = img.arg_end;
 
     if (fd_open_stdio(proc) != 0)
     {
@@ -683,6 +705,8 @@ int elf_exec(registers_t *frame, const char *path, const exec_args_t *args)
     process_set_name(proc, path);
     process_set_name(group, path);
     strcpy(group->exe, img.exe);
+    group->arg_start = img.arg_start;
+    group->arg_end = img.arg_end;
 
     /* The new program starts with a clean FPU on its first use, no TLS and no signal handlers. */
     fpu_release(proc);

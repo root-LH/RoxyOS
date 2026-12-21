@@ -101,6 +101,9 @@ uint32_t vmm_find_free(uint32_t *pd, uint32_t lo, uint32_t hi, uint32_t len);
  */
 void vmm_unmap_range(uint32_t *pd, uint32_t start, uint32_t len);
 
+/* Pages mapped in the user half of pd (all of them are in memory: no swap). */
+uint32_t vmm_user_page_count(uint32_t *pd);
+
 /* Loads pd into CR3 if it is not already active. */
 void vmm_switch(uint32_t *pd);
 

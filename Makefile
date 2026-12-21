@@ -90,7 +90,7 @@ else
 QEMU_FLAGS += -nic none
 endif
 
-.PHONY: all user tcc linux run debug gdb clean
+.PHONY: all user tcc linux busybox run debug gdb clean
 
 all: $(BUILD)/os.img
 
@@ -285,6 +285,49 @@ $(LINUX_BUILD)/dyn/%: $(LINUX_BUILD)/dyn/%.o $(MUSL_SO) $(DYN_LINKED)
 
 linux: $(LINUX_ELFS) $(DYN_ELFS) $(DYN_SOS)
 
+# ---- busybox (L6): 정적 i386 busybox → /bin/busybox ----
+# musl과 같이 릴리스를 받아(SHA-256 확인) defconfig + ports/busybox/config로 설정하고, tools/musl-cc
+# (musl 헤더 + 호스트 Linux UAPI 헤더, libc.a로 정적 링크)로 빌드. 애플릿 링크가 없어서
+# `busybox ls` 처럼 부르거나 `busybox sh` 안에서 이름만으로 부름 (FEATURE_SH_STANDALONE)
+BUSYBOX_VERSION = 1.36.1
+BUSYBOX_TARBALL = busybox-$(BUSYBOX_VERSION).tar.bz2
+BUSYBOX_URL     = https://busybox.net/downloads/$(BUSYBOX_TARBALL)
+BUSYBOX_SHA256  = b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314
+BUSYBOX_BUILD   = $(BUILD)/busybox
+BUSYBOX_SRC     = $(BUSYBOX_BUILD)/busybox-$(BUSYBOX_VERSION)
+BUSYBOX_BIN     = $(BUSYBOX_BUILD)/busybox
+# linux/·asm/·asm-generic/·mtd/ 헤더. asm은 호스트(x86_64) 것이지만 __i386__이면 32비트 정의를 고름
+BUSYBOX_UAPI    = $(BUSYBOX_BUILD)/uapi
+HOST_ASM_DIR   := /usr/include/$(shell $(CC) -dumpmachine)/asm
+# busybox만 따로 병렬 빌드 (최상위 make가 -j 없이 돌아도 수백 개 파일을 한 번에 하나씩 하지 않도록)
+BUSYBOX_JOBS   ?= $(shell nproc)
+
+$(BUSYBOX_BUILD)/$(BUSYBOX_TARBALL):
+	@mkdir -p $(@D)
+	curl -fsSL -o $@.part $(BUSYBOX_URL)
+	echo "$(BUSYBOX_SHA256)  $@.part" | sha256sum -c --quiet
+	mv $@.part $@
+
+$(BUSYBOX_BIN): $(BUSYBOX_BUILD)/$(BUSYBOX_TARBALL) ports/busybox/config tools/musl-cc tools/kconfig.py \
+                $(MUSL_LIBC) $(LINUX_RT)
+	rm -rf $(BUSYBOX_SRC) $(BUSYBOX_UAPI)
+	tar -xjf $< -C $(BUSYBOX_BUILD)
+	mkdir -p $(BUSYBOX_UAPI)
+	ln -s /usr/include/linux $(BUSYBOX_UAPI)/linux
+	ln -s /usr/include/asm-generic $(BUSYBOX_UAPI)/asm-generic
+	ln -s /usr/include/mtd $(BUSYBOX_UAPI)/mtd
+	ln -s $(HOST_ASM_DIR) $(BUSYBOX_UAPI)/asm
+	install -m 755 tools/musl-cc $(BUSYBOX_BUILD)/musl-cc
+	$(MAKE) -C $(BUSYBOX_SRC) defconfig > $(BUSYBOX_BUILD)/build.log 2>&1
+	python3 tools/kconfig.py $(BUSYBOX_SRC)/.config ports/busybox/config
+	yes '' | $(MAKE) -C $(BUSYBOX_SRC) oldconfig >> $(BUSYBOX_BUILD)/build.log 2>&1
+	MUSL_ROOT=$(abspath $(MUSL_ROOT)) MUSL_UAPI=$(abspath $(BUSYBOX_UAPI)) MUSL_RT="$(abspath $(LINUX_RT))" \
+	    $(MAKE) -j$(BUSYBOX_JOBS) -C $(BUSYBOX_SRC) CC=$(abspath $(BUSYBOX_BUILD))/musl-cc HOSTCC=$(CC) busybox \
+	    >> $(BUSYBOX_BUILD)/build.log 2>&1 || (tail -30 $(BUSYBOX_BUILD)/build.log; false)
+	cp $(BUSYBOX_SRC)/busybox $@
+
+busybox: $(BUSYBOX_BIN)
+
 # ---- Kernel image ----
 
 $(BUILD)/kernel.elf: $(KERNEL_OBJS) kernel/linker.ld
@@ -347,13 +390,14 @@ IMG_FILES = $(foreach p,$(USER_PROGS),/bin/$(p) $(USER_BUILD)/$(p).elf) \
             $(foreach p,$(DYN_PROGS),/linux/dyn/$(p) $(LINUX_BUILD)/dyn/$(p)) \
             $(foreach l,$(DYN_LIBS),/usr/lib/$(l).so $(LINUX_BUILD)/lib/$(l).so) \
             $(LINUX_INTERP) $(MUSL_SO) \
+            /bin/busybox $(BUSYBOX_BIN) \
             /bin/tcc $(USER_BUILD)/tcc.elf \
             /usr/lib/tcc/libtcc1.a $(TCC_BUILD)/libtcc1.a \
             $(foreach h,$(TCC_HEADERS),/usr/lib/tcc/include/$(h) $(TCC_SRC)/include/$(h)) \
             $(SRC_FILES)
 
 $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin \
-                 $(USER_ELFS) $(LINUX_ELFS) $(DYN_ELFS) $(DYN_SOS) $(MUSL_SO) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) $(SRC_DEPS) $(ETC_FILES) \
+                 $(USER_ELFS) $(LINUX_ELFS) $(DYN_ELFS) $(DYN_SOS) $(MUSL_SO) $(BUSYBOX_BIN) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) $(SRC_DEPS) $(ETC_FILES) \
                  tools/fsadd.py
 	@# 기존 이미지는 파일 시스템을 보존하고, 작으면 IMG_SIZE까지만 늘림 (truncate '>' = 최소 크기)
 	truncate -s '>$(IMG_SIZE)' $@
@@ -389,4 +433,5 @@ gdb:
 clean:
 	rm -rf $(BUILD)
 
--include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
+# busybox 소스 트리(build/busybox)에는 init.d 같은 디렉터리가 있어서 제외
+-include $(shell find $(BUILD) -path $(BUILD)/busybox -prune -o -name '*.d' -type f -print 2>/dev/null)

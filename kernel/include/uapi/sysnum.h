@@ -23,6 +23,8 @@
 #define SYS_EXECVE      11   /* execve(path, argv, envp), returns only on failure */
 #define SYS_CHDIR       12   /* chdir(path)                                    */
 #define SYS_TIME        13   /* time(&t or 0) -> seconds since 1970 (RTC, local time) */
+#define SYS_CHMOD       15   /* chmod(path, mode): checks the path; permissions are fixed */
+#define SYS_LCHOWN      16   /* lchown(path, uid, gid): the same (16-bit ids) */
 #define SYS_LSEEK       19   /* lseek(fd, offset, whence) -> new offset        */
 #define SYS_GETPID      20   /* getpid()                                       */
 #define SYS_GETUID      24   /* getuid() -> 0: everything runs as root         */
@@ -47,14 +49,18 @@
 #define SYS_GETPPID     64   /* getppid() -> parent pid, 0 if none             */
 #define SYS_GETPGRP     65   /* getpgrp() = getpgid(0)                         */
 #define SYS_GETTIMEOFDAY 78  /* gettimeofday(&tv, &tz): tz is zeros            */
+#define SYS_GETGROUPS   80   /* getgroups(size, list) -> 0: no supplementary groups */
 #define SYS_READLINK    85   /* readlink(path, buf, size): /proc/self/exe; -EINVAL for the rest */
 #define SYS_MUNMAP      91   /* munmap(addr, len)                              */
+#define SYS_FCHMOD      94   /* fchmod(fd, mode): checks fd */
+#define SYS_FCHOWN      95
 #define SYS_SOCKETCALL 102   /* socketcall(SOCKOP_*, args[]): the socket calls  */
 #define SYS_SETITIMER  104   /* setitimer(ITIMER_REAL, &new, &old)            */
 #define SYS_GETITIMER  105   /* getitimer(ITIMER_REAL, &value)                */
 #define SYS_STAT       106   /* stat(path, &st)                                */
 #define SYS_FSTAT      108   /* fstat(fd, &st)                                 */
 #define SYS_WAIT4      114   /* wait4(pid, &status, options, &rusage) -> pid (rusage zeros) */
+#define SYS_SYSINFO    116   /* sysinfo(&info): uptime, memory, process count  */
 #define SYS_SIGRETURN  119   /* sigreturn(): end of a handler without SA_SIGINFO (restorer) */
 #define SYS_CLONE      120   /* clone(flags, stack, &ptid, &user_desc, &ctid)  */
 #define SYS_UNAME      122   /* uname(&utsname)                                */
@@ -66,6 +72,7 @@
 #define SYS_SCHED_YIELD 158  /* sched_yield()                                  */
 #define SYS_NANOSLEEP  162   /* nanosleep(&req, &rem): 32-bit timespec         */
 #define SYS_POLL       168   /* poll(fds, nfds, timeout_ms) -> descriptors ready, 0 on timeout */
+#define SYS_PRCTL      172   /* prctl(PR_SET_NAME / PR_GET_NAME, name)         */
 #define SYS_RT_SIGRETURN 173 /* rt_sigreturn(): end of a SA_SIGINFO handler    */
 #define SYS_RT_SIGACTION 174 /* rt_sigaction(sig, &act, &oldact, 8): see abi.h  */
 #define SYS_RT_SIGPROCMASK 175 /* rt_sigprocmask(how, &set, &old, 8)          */
@@ -73,20 +80,27 @@
 #define SYS_RT_SIGSUSPEND 179  /* rt_sigsuspend(&mask, 8): wait for a caught signal with mask set */
 #define SYS_PREAD64    180   /* pread64(fd, buf, len, off_lo, off_hi): file offset unchanged */
 #define SYS_PWRITE64   181   /* pwrite64(fd, buf, len, off_lo, off_hi)         */
+#define SYS_CHOWN      182
 #define SYS_GETCWD     183   /* getcwd(buf, size) -> length with the NUL       */
+#define SYS_SENDFILE   187   /* sendfile(out, in, &off, count)                  */
 #define SYS_VFORK      190   /* vfork() = fork() (the address space is copied) */
 #define SYS_MMAP2      192   /* mmap2(addr, len, prot, flags, fd, pgoff): private copies */
 #define SYS_STAT64     195   /* stat64(path, &st64)                            */
 #define SYS_LSTAT64    196   /* lstat64(path, &st64) = stat64 (no symbolic links) */
 #define SYS_FSTAT64    197   /* fstat64(fd, &st64)                             */
+#define SYS_LCHOWN32   198
 #define SYS_GETUID32   199   /* the 32-bit id calls: all 0                     */
 #define SYS_GETGID32   200
 #define SYS_GETEUID32  201
 #define SYS_GETEGID32  202
+#define SYS_GETGROUPS32 205
+#define SYS_FCHOWN32   207
+#define SYS_CHOWN32    212
 #define SYS_GETDENTS64 220   /* getdents64(fd, buf, size) -> bytes filled, 0 at the end */
 #define SYS_FCNTL64    221   /* fcntl64 = fcntl                                */
 #define SYS_GETTID     224   /* gettid() -> thread id (= getpid() in the first thread) */
 #define SYS_TKILL      238   /* tkill(tid, sig): to that thread                */
+#define SYS_SENDFILE64 239   /* sendfile64(out, in, &off64, count)              */
 #define SYS_FUTEX      240   /* futex(addr, op, val, &ts32 | val2, addr2, val3) */
 #define SYS_SET_THREAD_AREA 243  /* set_thread_area(&user_desc): a TLS segment for %gs */
 #define SYS_EXIT_GROUP 252   /* exit_group(code): every thread (exit ends only the caller) */
@@ -94,18 +108,38 @@
 #define SYS_CLOCK_GETTIME 265    /* clock_gettime(clock, &ts32)                */
 #define SYS_CLOCK_GETRES  266    /* clock_getres(clock, &ts32): 1 ms           */
 #define SYS_CLOCK_NANOSLEEP 267  /* clock_nanosleep(clock, flags, &req32, &rem32) */
+#define SYS_STATFS64   268   /* statfs64(path, sizeof, &buf)                    */
+#define SYS_FSTATFS64  269   /* fstatfs64(fd, sizeof, &buf)                     */
 #define SYS_TGKILL     270   /* tgkill(tgid, tid, sig): to thread tid of tgid  */
+#define SYS_UTIMES     271   /* utimes(path, tv[2]): only the mtime is kept     */
+#define SYS_FCHOWNAT   298   /* fchownat(dirfd, path, uid, gid, flags) */
+#define SYS_FUTIMESAT  299   /* futimesat(dirfd, path, tv[2])                   */
 #define SYS_FSTATAT64  300   /* fstatat64(dirfd, path, &st64, flags)           */
 #define SYS_READLINKAT 305   /* readlinkat(dirfd, path, buf, size)             */
+#define SYS_FCHMODAT   306   /* fchmodat(dirfd, path, mode) */
 #define SYS_FACCESSAT  307   /* faccessat(dirfd, path, mode, flags)            */
 #define SYS_SET_ROBUST_LIST 311  /* set_robust_list(head, len): accepted, not walked at exit */
+#define SYS_UTIMENSAT  320   /* utimensat(dirfd, path, ts[2], flags): mtime only */
 #define SYS_PIPE2      331   /* pipe2(fds, O_CLOEXEC | O_NONBLOCK)             */
 #define SYS_GETRANDOM  355   /* getrandom(buf, len, flags): never blocks       */
+#define SYS_SOCKET     359   /* the socketcall operations as calls of their own */
+#define SYS_BIND       361
+#define SYS_CONNECT    362
+#define SYS_LISTEN     363
+#define SYS_ACCEPT4    364   /* accept4(fd, &addr, &len, SOCK_NONBLOCK|SOCK_CLOEXEC) */
+#define SYS_GETSOCKOPT 365
+#define SYS_SETSOCKOPT 366
+#define SYS_GETSOCKNAME 367
+#define SYS_GETPEERNAME 368
+#define SYS_SENDTO     369
+#define SYS_RECVFROM   371
+#define SYS_SHUTDOWN   373
 #define SYS_MEMBARRIER 375   /* membarrier(cmd, 0): no-ops on one CPU          */
 #define SYS_STATX      383   /* statx(dirfd, path, flags, mask, &statx)        */
 #define SYS_CLOCK_GETTIME64 403  /* clock_gettime64(clock, &ts64)              */
 #define SYS_CLOCK_GETRES_TIME64 406  /* clock_getres_time64(clock, &ts64)      */
 #define SYS_CLOCK_NANOSLEEP_TIME64 407  /* clock_nanosleep_time64(clock, flags, &req64, &rem64) */
+#define SYS_UTIMENSAT_TIME64 412  /* utimensat with 64-bit timespecs            */
 #define SYS_FUTEX_TIME64 422  /* futex with a 64-bit timespec                  */
 
 /* Table size for the Linux numbers (the highest Linux i386 call is below this). */

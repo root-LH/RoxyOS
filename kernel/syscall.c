@@ -1238,6 +1238,71 @@ static int32_t sys_meminfo(registers_t *r)
     return to_caller(r->ebx, &info, sizeof(info));
 }
 
+/* Fills Linux's statfs64 for the file system holding inode. */
+static int linux_statfs(inode_t *inode, struct linux_statfs64 *st)
+{
+    statfs_t fs;
+    int err = inode->fs->ops->statfs(inode->fs, &fs);
+
+    if (err != 0)
+        return err;
+
+    memset(st, 0, sizeof(*st));
+
+    const char *type = inode->fs->type;
+
+    st->f_type = strcmp(type, "proc") == 0  ? PROC_SUPER_MAGIC
+               : strcmp(type, "devfs") == 0 ? DEVFS_SUPER_MAGIC : RXFS_SUPER_MAGIC;
+    st->f_bsize = st->f_frsize = fs.block_size ? fs.block_size : PAGE_SIZE;
+    st->f_blocks = fs.total_blocks;
+    st->f_bfree = st->f_bavail = fs.free_blocks;
+    st->f_files = fs.total_inodes;
+    st->f_ffree = fs.free_inodes;
+    st->f_fsid[0] = (int)inode->fs->dev;
+    st->f_namelen = NAME_MAX;
+
+    return 0;
+}
+
+/* statfs64(path, size, &buf) and fstatfs64(fd, size, &buf). */
+static int32_t sys_statfs64(registers_t *r)
+{
+    char path[PATH_MAX];
+    inode_t *inode;
+    struct linux_statfs64 st;
+    int err;
+
+    if (r->ecx != sizeof(st))
+        return -EINVAL;
+
+    if ((err = path_from_caller(path, r->ebx)) != 0 || (err = vfs_lookup(path, &inode)) != 0)
+        return err;
+
+    err = linux_statfs(inode, &st);
+    inode_put(inode);
+
+    return err ? err : to_caller(r->edx, &st, sizeof(st));
+}
+
+static int32_t sys_fstatfs64(registers_t *r)
+{
+    file_t *file = fd_get(process_current(), (int)r->ebx);
+    struct linux_statfs64 st;
+
+    if (!file)
+        return -EBADF;
+
+    if (r->ecx != sizeof(st))
+        return -EINVAL;
+
+    if (file->type != FILE_INODE)
+        return -ENOSYS;     /* pipefs / sockfs have nothing to report */
+
+    int err = linux_statfs(file->inode, &st);
+
+    return err ? err : to_caller(r->edx, &st, sizeof(st));
+}
+
 static int32_t sys_statfs(registers_t *r)
 {
     char path[PATH_MAX];
@@ -1639,27 +1704,12 @@ static int32_t sock_recv_call(socket_t *so, uint32_t *a, int nonblock)
     return n;
 }
 
-static int32_t sys_socketcall(registers_t *r)
+/*
+ * One socket operation, its arguments in a[] (as socketcall passes them
+ * or, for the direct calls such as socket(359), from the registers).
+ */
+static int32_t socket_op(uint32_t op, uint32_t *a)
 {
-    /* Argument words each call takes. */
-    static const uint8_t nargs[] =
-    {
-        [SOCKOP_SOCKET] = 3, [SOCKOP_BIND] = 3, [SOCKOP_CONNECT] = 3,
-        [SOCKOP_LISTEN] = 2, [SOCKOP_ACCEPT] = 3,
-        [SOCKOP_GETSOCKNAME] = 3, [SOCKOP_GETPEERNAME] = 3,
-        [SOCKOP_SENDTO] = 6, [SOCKOP_RECVFROM] = 6, [SOCKOP_SHUTDOWN] = 2,
-        [SOCKOP_SETSOCKOPT] = 5, [SOCKOP_GETSOCKOPT] = 5,
-    };
-
-    uint32_t op = r->ebx;
-    uint32_t a[6];
-
-    if (op >= sizeof(nargs) || nargs[op] == 0)
-        return -EINVAL;
-
-    if (from_caller(a, r->ecx, nargs[op] * sizeof(uint32_t)) != 0)
-        return -EFAULT;
-
     if (op == SOCKOP_SOCKET)
         return sock_new(a);
 
@@ -1695,6 +1745,23 @@ static int32_t sys_socketcall(registers_t *r)
 
         case SOCKOP_ACCEPT:
             return sock_accept_call(so, a, nonblock);
+
+        case SOCKOP_ACCEPT4:
+        {
+            if (a[3] & ~(uint32_t)(SOCK_NONBLOCK | SOCK_CLOEXEC))
+                return -EINVAL;
+
+            int fd = sock_accept_call(so, a, nonblock);
+            process_t *proc = process_current();
+
+            if (fd >= 0 && (a[3] & SOCK_NONBLOCK))
+                fd_get(proc, fd)->flags |= O_NONBLOCK;
+
+            if (fd >= 0 && (a[3] & SOCK_CLOEXEC))
+                G(proc)->fd_flags[fd] = FD_CLOEXEC;
+
+            return fd;
+        }
 
         case SOCKOP_SHUTDOWN:
             return sock_shutdown(so, (int)a[1]);
@@ -1743,6 +1810,51 @@ static int32_t sys_socketcall(registers_t *r)
 
     return -EINVAL;
 }
+
+static int32_t sys_socketcall(registers_t *r)
+{
+    /* Argument words each call takes. */
+    static const uint8_t nargs[] =
+    {
+        [SOCKOP_SOCKET] = 3, [SOCKOP_BIND] = 3, [SOCKOP_CONNECT] = 3,
+        [SOCKOP_LISTEN] = 2, [SOCKOP_ACCEPT] = 3,
+        [SOCKOP_GETSOCKNAME] = 3, [SOCKOP_GETPEERNAME] = 3,
+        [SOCKOP_SENDTO] = 6, [SOCKOP_RECVFROM] = 6, [SOCKOP_SHUTDOWN] = 2,
+        [SOCKOP_SETSOCKOPT] = 5, [SOCKOP_GETSOCKOPT] = 5, [SOCKOP_ACCEPT4] = 4,
+    };
+
+    uint32_t op = r->ebx;
+    uint32_t a[6];
+
+    if (op >= sizeof(nargs) || nargs[op] == 0)
+        return -EINVAL;
+
+    if (from_caller(a, r->ecx, nargs[op] * sizeof(uint32_t)) != 0)
+        return -EFAULT;
+
+    return socket_op(op, a);
+}
+
+/* The direct socket calls (Linux 4.3): the same operations, arguments in registers. */
+static int32_t socket_direct(registers_t *r, uint32_t op)
+{
+    uint32_t a[6] = { r->ebx, r->ecx, r->edx, r->esi, r->edi, r->ebp };
+
+    return socket_op(op, a);
+}
+
+static int32_t sys_socket(registers_t *r)      { return socket_direct(r, SOCKOP_SOCKET); }
+static int32_t sys_bind(registers_t *r)        { return socket_direct(r, SOCKOP_BIND); }
+static int32_t sys_connect(registers_t *r)     { return socket_direct(r, SOCKOP_CONNECT); }
+static int32_t sys_listen(registers_t *r)      { return socket_direct(r, SOCKOP_LISTEN); }
+static int32_t sys_accept4(registers_t *r)     { return socket_direct(r, SOCKOP_ACCEPT4); }
+static int32_t sys_getsockopt(registers_t *r)  { return socket_direct(r, SOCKOP_GETSOCKOPT); }
+static int32_t sys_setsockopt(registers_t *r)  { return socket_direct(r, SOCKOP_SETSOCKOPT); }
+static int32_t sys_getsockname(registers_t *r) { return socket_direct(r, SOCKOP_GETSOCKNAME); }
+static int32_t sys_getpeername(registers_t *r) { return socket_direct(r, SOCKOP_GETPEERNAME); }
+static int32_t sys_sendto(registers_t *r)      { return socket_direct(r, SOCKOP_SENDTO); }
+static int32_t sys_recvfrom(registers_t *r)    { return socket_direct(r, SOCKOP_RECVFROM); }
+static int32_t sys_shutdown(registers_t *r)    { return socket_direct(r, SOCKOP_SHUTDOWN); }
 
 _Static_assert(ARP_STATE_INCOMPLETE == ARPINFO_INCOMPLETE &&
                ARP_STATE_REACHABLE == ARPINFO_REACHABLE,
@@ -1938,6 +2050,284 @@ static int at_stat(int dirfd, uint32_t upath, int flags, struct stat *st)
     return file ? file_stat(file, st) : vfs_stat(path, st);
 }
 
+/* ---- File times: utimensat, utimes, futimesat ---- */
+
+/*
+ * Sets the mtime of (dirfd, upath), or of dirfd itself when upath is 0
+ * (futimens). now: use the current time; omit: change nothing. Only the
+ * mtime is kept (there is no atime); ctime becomes now.
+ */
+static int32_t set_mtime_at(int dirfd, uint32_t upath, int flags, uint32_t mtime, int now, int omit)
+{
+    char path[PATH_MAX];
+    file_t *file = 0;
+    inode_t *inode;
+    int err;
+
+    if (now)
+        mtime = rtc_now();
+
+    if (upath == 0)
+    {
+        file = fd_get(process_current(), dirfd);
+
+        if (!file)
+            return -EBADF;
+    }
+    else if ((err = at_path(dirfd, upath, flags & AT_EMPTY_PATH, path, &file)) != 0)
+        return err;
+
+    if (file)
+    {
+        /* Pipes and sockets have no stored times to change. */
+        if (omit || file->type != FILE_INODE)
+            return 0;
+
+        return vfs_set_mtime(file->inode, mtime);
+    }
+
+    if ((err = vfs_lookup(path, &inode)) != 0)
+        return err;
+
+    if (!omit)
+        err = vfs_set_mtime(inode, mtime);
+
+    inode_put(inode);
+    return err;
+}
+
+/* utimensat(dirfd, path, times[2], flags), times as 32-bit (time64 = 0) or 64-bit timespecs. */
+static int32_t utimensat_call(registers_t *r, int time64)
+{
+    uint32_t sec = 0;
+    long nsec = UTIME_NOW;
+
+    if (r->edx)
+    {
+        if (time64)
+        {
+            struct linux_timespec64 ts[2];
+
+            if (from_caller(ts, r->edx, sizeof(ts)) != 0)
+                return -EFAULT;
+
+            sec = (uint32_t)ts[1].tv_sec;
+            nsec = (long)ts[1].tv_nsec;
+        }
+        else
+        {
+            struct linux_timespec ts[2];
+
+            if (from_caller(ts, r->edx, sizeof(ts)) != 0)
+                return -EFAULT;
+
+            sec = (uint32_t)ts[1].tv_sec;
+            nsec = ts[1].tv_nsec;
+        }
+
+        if (nsec != UTIME_NOW && nsec != UTIME_OMIT && (nsec < 0 || nsec >= 1000000000))
+            return -EINVAL;
+    }
+
+    if (r->esi & ~(uint32_t)(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+        return -EINVAL;
+
+    return set_mtime_at((int)r->ebx, r->ecx, (int)r->esi, sec, nsec == UTIME_NOW, nsec == UTIME_OMIT);
+}
+
+static int32_t sys_utimensat(registers_t *r)
+{
+    return utimensat_call(r, 0);
+}
+
+static int32_t sys_utimensat_time64(registers_t *r)
+{
+    return utimensat_call(r, 1);
+}
+
+/* futimesat(dirfd, path, tv[2]) and utimes(path, tv[2]): timevals, 0 = now. */
+static int32_t futimesat_call(int dirfd, uint32_t upath, uint32_t utv)
+{
+    struct linux_timeval tv[2];
+
+    if (!upath)
+        return -EFAULT;
+
+    if (utv)
+    {
+        if (from_caller(tv, utv, sizeof(tv)) != 0)
+            return -EFAULT;
+
+        if (tv[1].tv_usec < 0 || tv[1].tv_usec >= 1000000)
+            return -EINVAL;
+    }
+
+    return set_mtime_at(dirfd, upath, 0, utv ? (uint32_t)tv[1].tv_sec : 0, !utv, 0);
+}
+
+static int32_t sys_futimesat(registers_t *r)
+{
+    return futimesat_call((int)r->ebx, r->ecx, r->edx);
+}
+
+static int32_t sys_utimes(registers_t *r)
+{
+    return futimesat_call(AT_FDCWD, r->ebx, r->ecx);
+}
+
+/* ---- sendfile ---- */
+
+/*
+ * sendfile(out, in, &offset, count): copies from in to out through a
+ * kernel buffer. With an offset, reads from there and stores where it
+ * stopped, leaving in's own offset alone. A regular file is copied up to
+ * count or its end; a pipe or socket gives what one read returns.
+ */
+static int32_t sendfile_call(registers_t *r, int off64)
+{
+    process_t *proc = process_current();
+    file_t *out = fd_get(proc, (int)r->ebx);
+    file_t *in = fd_get(proc, (int)r->ecx);
+    uint32_t count = r->esi;
+
+    if (!out || !in)
+        return -EBADF;
+
+    int regular = in->type == FILE_INODE && in->inode->type == INODE_FILE;
+    uint32_t pos;
+
+    if (r->edx)
+    {
+        if (!regular)
+            return -ESPIPE;
+
+        if (off64)
+        {
+            long long off;
+
+            if (from_caller(&off, r->edx, sizeof(off)) != 0)
+                return -EFAULT;
+
+            if (off < 0)
+                return -EINVAL;
+
+            if (off > 0x7FFFFFFF)
+                return 0;
+
+            pos = (uint32_t)off;
+        }
+        else
+        {
+            int32_t off;
+
+            if (from_caller(&off, r->edx, sizeof(off)) != 0)
+                return -EFAULT;
+
+            if (off < 0)
+                return -EINVAL;
+
+            pos = (uint32_t)off;
+        }
+    }
+    else
+        pos = regular ? in->offset : 0;
+
+    if (count > 0x7FFFF000)
+        count = 0x7FFFF000;
+
+    if (count == 0)
+        return 0;
+
+    char *buf = kmalloc(chunk_size(count));
+
+    if (!buf)
+        return -ENOMEM;
+
+    uint32_t done = 0;
+    int32_t error = 0;
+
+    while (done < count)
+    {
+        uint32_t chunk = chunk_size(count - done);
+        int n = regular ? file_read_at(in, buf, chunk, pos) : file_read(in, buf, chunk);
+
+        if (n <= 0)
+        {
+            error = n;
+            break;
+        }
+
+        int w = file_write(out, buf, (uint32_t)n);
+
+        if (w < 0)
+        {
+            error = w;
+            break;
+        }
+
+        done += (uint32_t)w;
+        pos += (uint32_t)w;
+
+        if (!regular || w < n || (uint32_t)n < chunk)
+            break;
+    }
+
+    kfree(buf);
+
+    if (r->edx)
+    {
+        long long off = pos;
+
+        /* The low word first: an off_t is its first four bytes. */
+        if (to_caller(r->edx, &off, off64 ? sizeof(off) : sizeof(int32_t)) != 0)
+            return -EFAULT;
+    }
+    else if (regular)
+        in->offset = pos;
+
+    return done > 0 ? (int32_t)done : error;
+}
+
+static int32_t sys_sendfile(registers_t *r)
+{
+    return sendfile_call(r, 0);
+}
+
+static int32_t sys_sendfile64(registers_t *r)
+{
+    return sendfile_call(r, 1);
+}
+
+/* ---- sysinfo, getgroups ---- */
+
+static int32_t sys_sysinfo(registers_t *r)
+{
+    struct linux_sysinfo info;
+    uint32_t flags = irq_save();
+    unsigned short procs = 0;
+
+    for (int i = 0; i < MAX_PROCESS; i++)
+        procs += process_get_slot(i)->state != PROCESS_UNUSED;
+
+    irq_restore(flags);
+
+    memset(&info, 0, sizeof(info));
+    info.uptime = (long)pit_uptime_seconds();
+    info.totalram = pmm_total_frame_count();
+    info.freeram = pmm_free_frame_count();
+    info.procs = procs;
+    info.mem_unit = PAGE_SIZE;
+
+    return to_caller(r->ebx, &info, sizeof(info));
+}
+
+/* getgroups(size, list): every process is root with no supplementary groups. */
+static int32_t sys_getgroups(registers_t *r)
+{
+    (void)r;
+    return 0;
+}
+
 static int32_t stat64_to_caller(uint32_t dst, const struct stat *st)
 {
     struct stat64 st64;
@@ -2034,6 +2424,39 @@ static int32_t sys_faccessat(registers_t *r)
         return err;
 
     return check_access(&st, r->edx);
+}
+
+/*
+ * chmod / chown and their f-, l- and -at forms. Files have fixed
+ * permissions and every process is root, so these only check that the
+ * file is there and succeed, as cp -p and tar expect.
+ */
+static int32_t sys_chmod(registers_t *r)    /* chmod, chown, lchown (path first) */
+{
+    char path[PATH_MAX];
+    struct stat st;
+    int err = path_from_caller(path, r->ebx);
+
+    return err ? err : vfs_stat(path, &st);
+}
+
+static int32_t sys_fchmod(registers_t *r)   /* fchmod, fchown */
+{
+    return fd_get(process_current(), (int)r->ebx) ? 0 : -EBADF;
+}
+
+static int32_t sys_fchmodat(registers_t *r) /* fchmodat(dirfd, path, mode) */
+{
+    struct stat st;
+
+    return at_stat((int)r->ebx, r->ecx, 0, &st);
+}
+
+static int32_t sys_fchownat(registers_t *r) /* fchownat(dirfd, path, uid, gid, flags) */
+{
+    struct stat st;
+
+    return at_stat((int)r->ebx, r->ecx, (int)r->edi, &st);
 }
 
 /* readlink(path, buf, size): nothing is a symbolic link, so an existing path is -EINVAL. */
@@ -2150,6 +2573,45 @@ static int32_t sys_wait4(registers_t *r)
 static void copy_field(char *dst, const char *src)
 {
     copy_name(dst, src, UTSNAME_LEN);
+}
+
+/*
+ * prctl(option, arg2, ...): only the thread's name (PR_SET_NAME /
+ * PR_GET_NAME, 16 bytes with the NUL), which ps and /proc/<pid>/comm
+ * show. busybox renames itself after running an applet via
+ * /proc/self/exe. Anything else is -EINVAL.
+ */
+static int32_t sys_prctl(registers_t *r)
+{
+    process_t *proc = process_current();
+    char name[PROCESS_NAME_LEN];
+
+    switch (r->ebx)
+    {
+        case PR_SET_NAME:
+            memset(name, 0, sizeof(name));
+
+            /* Longer names are cut, not refused: read byte by byte up to the limit. */
+            for (uint32_t i = 0; i < sizeof(name) - 1; i++)
+            {
+                if (from_caller(&name[i], r->ecx + i, 1) != 0)
+                    return -EFAULT;
+
+                if (!name[i])
+                    break;
+            }
+
+            memcpy(proc->name, name, sizeof(name));
+            return 0;
+
+        case PR_GET_NAME:
+            memcpy(name, proc->name, sizeof(name));
+            name[sizeof(name) - 1] = '\0';
+            return to_caller(r->ecx, name, sizeof(name));
+
+        default:
+            return -EINVAL;
+    }
 }
 
 static int32_t sys_uname(registers_t *r)
@@ -3011,6 +3473,40 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_CLOCK_GETTIME64] = sys_clock_gettime64,
     [SYS_CLOCK_GETRES_TIME64] = sys_clock_getres_time64,
     [SYS_CLOCK_NANOSLEEP_TIME64] = sys_clock_nanosleep_time64,
+    [SYS_CHMOD]       = sys_chmod,
+    [SYS_LCHOWN]      = sys_chmod,
+    [SYS_CHOWN]       = sys_chmod,
+    [SYS_LCHOWN32]    = sys_chmod,
+    [SYS_CHOWN32]     = sys_chmod,
+    [SYS_FCHMOD]      = sys_fchmod,
+    [SYS_FCHOWN]      = sys_fchmod,
+    [SYS_FCHOWN32]    = sys_fchmod,
+    [SYS_FCHMODAT]    = sys_fchmodat,
+    [SYS_FCHOWNAT]    = sys_fchownat,
+    [SYS_STATFS64]    = sys_statfs64,
+    [SYS_FSTATFS64]   = sys_fstatfs64,
+    [SYS_PRCTL]       = sys_prctl,
+    [SYS_GETGROUPS]   = sys_getgroups,
+    [SYS_GETGROUPS32] = sys_getgroups,
+    [SYS_SYSINFO]     = sys_sysinfo,
+    [SYS_SENDFILE]    = sys_sendfile,
+    [SYS_SENDFILE64]  = sys_sendfile64,
+    [SYS_UTIMES]      = sys_utimes,
+    [SYS_FUTIMESAT]   = sys_futimesat,
+    [SYS_UTIMENSAT]   = sys_utimensat,
+    [SYS_UTIMENSAT_TIME64] = sys_utimensat_time64,
+    [SYS_SOCKET]      = sys_socket,
+    [SYS_BIND]        = sys_bind,
+    [SYS_CONNECT]     = sys_connect,
+    [SYS_LISTEN]      = sys_listen,
+    [SYS_ACCEPT4]     = sys_accept4,
+    [SYS_GETSOCKOPT]  = sys_getsockopt,
+    [SYS_SETSOCKOPT]  = sys_setsockopt,
+    [SYS_GETSOCKNAME] = sys_getsockname,
+    [SYS_GETPEERNAME] = sys_getpeername,
+    [SYS_SENDTO]      = sys_sendto,
+    [SYS_RECVFROM]    = sys_recvfrom,
+    [SYS_SHUTDOWN]    = sys_shutdown,
 };
 
 /* RoxyOS-only calls, from SYS_ROXY_BASE. */

@@ -14,11 +14,14 @@ load_page_directory:
     ret
 
 ; void enable_paging(void)
+; PG, and WP so the kernel too faults on a read-only page: user memory is
+; written only through the physical map (copy_to_user), after checking
+; the page is user-writable.
 enable_paging:
     push ebp
     mov ebp, esp
     mov eax, cr0
-    or eax, 0x80000000
+    or eax, 0x80010000                      ; CR0.PG | CR0.WP
     mov cr0, eax
     mov esp, ebp
     pop ebp

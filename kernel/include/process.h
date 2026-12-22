@@ -148,6 +148,15 @@ typedef struct process
     uint32_t wait_deadline;
     int wait_timed_out;
 
+    /*
+     * vfork: the child (its leader) runs in the address space of the
+     * calling thread, vfork_of, which sleeps on vfork_wq until the child
+     * execs or ends (process_vfork_release) and clears vfork_child.
+     */
+    struct process *vfork_of;
+    struct process *vfork_child;
+    wait_queue_t vfork_wq;
+
     /* Woken when one of this process's children exits. */
     wait_queue_t child_wq;
 
@@ -284,10 +293,24 @@ process_t *process_find(uint32_t pid);
 int process_fork(registers_t *frame);
 
 /*
+ * vfork(): the child borrows the caller's memory instead of copying it,
+ * and the caller sleeps until the child has execed or ended (not
+ * interruptible: a signal for the caller is handled after that).
+ */
+int process_vfork(registers_t *frame);
+
+/*
+ * proc's group execs or ends: if it runs in borrowed memory (vfork), gives
+ * it back and wakes the owner. Returns whether it did; the caller must
+ * then not destroy the address space.
+ */
+int process_vfork_release(process_t *proc);
+
+/*
  * clone(): a new thread in the caller's group (CLONE_THREAD, which must
  * come with CLONE_VM, CLONE_SIGHAND, CLONE_FS and CLONE_FILES), or else
- * a new process like fork() (CLONE_VM without CLONE_THREAD also copies
- * the memory: enough for vfork-style children that exec at once).
+ * a new process like fork(), or like vfork() with CLONE_VM | CLONE_VFORK
+ * (posix_spawn). CLONE_VM alone, without CLONE_THREAD, copies the memory.
  * stack: the child's esp (0 = the caller's). CLONE_SETTLS installs tls (i386)
  * or makes tls_base the FS base (x86-64; -EPERM if it is not a user address),
  * CLONE_PARENT_SETTID / CLONE_CHILD_SETTID store the new tid at ptid /

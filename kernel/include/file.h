@@ -18,6 +18,7 @@ typedef enum
     FILE_INODE,     /* a file, directory or device found through the VFS */
     FILE_PIPE,      /* one end of a pipe: O_RDONLY reads, O_WRONLY writes */
     FILE_SOCKET,    /* a socket (kernel/net/socket.c), freed with the file */
+    FILE_PAIR,      /* one end of a socketpair: reads one pipe, writes another */
 } file_type_t;
 
 /*
@@ -31,7 +32,8 @@ typedef struct file
     int flags;          /* O_* from open() */
     uint32_t offset;    /* bytes; for directories the readdir position */
     inode_t *inode;     /* FILE_INODE */
-    pipe_t *pipe;       /* FILE_PIPE */
+    pipe_t *pipe;       /* FILE_PIPE; FILE_PAIR: what the other end sends */
+    pipe_t *pipe_out;   /* FILE_PAIR: what this end sends */
     struct socket *socket;  /* FILE_SOCKET */
     char path[PATH_MAX];    /* FILE_INODE: the absolute path it was opened by (/proc/<pid>/fd) */
 } file_t;
@@ -46,6 +48,19 @@ int file_open_err(const char *path, int flags, file_t **out);
 
 /* A new pipe: *read_end and *write_end. Returns 0, or -ENOMEM / -ENFILE. */
 int file_pipe(file_t **read_end, file_t **write_end);
+
+/* A connected pair of stream sockets (socketpair). Returns 0, or -ENOMEM / -ENFILE. */
+int file_pair(file_t *ends[2]);
+
+/*
+ * recv and send on one end of a pair, flags MSG_PEEK and MSG_DONTWAIT.
+ * Sending to a closed end gives -EPIPE without a signal, as on our TCP sockets.
+ */
+int file_pair_recv(file_t *file, void *buf, uint32_t len, int flags);
+int file_pair_send(file_t *file, const void *buf, uint32_t len, int flags);
+
+/* shutdown(how) of one end: SHUT_*. Returns 0 or -EINVAL. */
+int file_pair_shutdown(file_t *file, int how);
 
 /* A file for socket so (which it then owns). Returns 0, or -ENFILE. */
 int file_socket(struct socket *so, file_t **out);

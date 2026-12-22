@@ -1053,14 +1053,18 @@ struct netconfig
 #define SOCKOP_ACCEPT       5   /* fd, &addr (0 = don't care), &addrlen -> new fd */
 #define SOCKOP_GETSOCKNAME  6   /* fd, &addr, &addrlen */
 #define SOCKOP_GETPEERNAME  7   /* fd, &addr, &addrlen */
+#define SOCKOP_SOCKETPAIR   8   /* AF_UNIX, SOCK_STREAM, 0, int fds[2] */
 #define SOCKOP_SENDTO      11   /* fd, buf, len, flags, &addr (0 = connected), addrlen */
 #define SOCKOP_RECVFROM    12   /* fd, buf, len, flags, &addr (0 = don't care), &addrlen */
 #define SOCKOP_SHUTDOWN    13   /* fd, SHUT_* */
 #define SOCKOP_SETSOCKOPT  14   /* fd, level, name, &value, len */
 #define SOCKOP_GETSOCKOPT  15   /* fd, level, name, &value, &len */
+#define SOCKOP_SENDMSG     16   /* fd, &msghdr, flags */
+#define SOCKOP_RECVMSG     17   /* fd, &msghdr, flags */
 #define SOCKOP_ACCEPT4     18   /* fd, &addr, &addrlen, SOCK_NONBLOCK|SOCK_CLOEXEC -> new fd */
 
 #define AF_UNSPEC        0      /* getaddrinfo hints: any family (IPv4 is the only one) */
+#define AF_UNIX          1      /* socketpair() only */
 #define AF_INET          2
 #define PF_INET          AF_INET
 
@@ -1077,6 +1081,7 @@ struct netconfig
 
 /* sendto/recvfrom flags */
 #define MSG_PEEK         0x02   /* look at the next datagram without taking it */
+#define MSG_TRUNC        0x20   /* recvmsg's msg_flags: the datagram was longer than the buffers */
 #define MSG_DONTWAIT     0x40   /* fail with EAGAIN instead of blocking */
 
 /* setsockopt/getsockopt */

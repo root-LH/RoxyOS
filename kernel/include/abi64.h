@@ -26,6 +26,19 @@ struct iovec_n64
     uint64_t iov_len;
 };
 
+struct msghdr_n64
+{
+    uint64_t msg_name;
+    uint32_t msg_namelen;
+    uint32_t pad0;
+    uint64_t msg_iov;
+    uint64_t msg_iovlen;
+    uint64_t msg_control;
+    uint64_t msg_controllen;
+    int32_t msg_flags;
+    uint32_t pad1;
+};
+
 struct stat_n64
 {
     uint64_t st_dev;

@@ -19,27 +19,27 @@ pipe_t *pipe_create(void)
     return pipe;
 }
 
-int pipe_read(pipe_t *pipe, void *buf, uint32_t len, int nonblock)
+int pipe_read(pipe_t *pipe, void *buf, uint32_t len, int flags)
 {
-    uint32_t flags = irq_save();
+    uint32_t irq = irq_save();
 
     while (pipe->count == 0)
     {
-        if (pipe->writers == 0)
+        if (pipe->writers == 0 || pipe->shut)
         {
-            irq_restore(flags);
+            irq_restore(irq);
             return 0;
         }
 
-        if (nonblock)
+        if (flags & PIPE_NONBLOCK)
         {
-            irq_restore(flags);
+            irq_restore(irq);
             return -EAGAIN;
         }
 
         if (wait_queue_sleep(&pipe->readable, 1) < 0)
         {
-            irq_restore(flags);
+            irq_restore(irq);
             return -EINTR;
         }
     }
@@ -49,26 +49,32 @@ int pipe_read(pipe_t *pipe, void *buf, uint32_t len, int nonblock)
     for (uint32_t i = 0; i < n; i++)
         ((char *)buf)[i] = pipe->buf[(pipe->head + i) % PIPE_SIZE];
 
-    pipe->head = (pipe->head + n) % PIPE_SIZE;
-    pipe->count -= n;
+    if (!(flags & PIPE_PEEK))
+    {
+        pipe->head = (pipe->head + n) % PIPE_SIZE;
+        pipe->count -= n;
 
-    wait_queue_wake_all(&pipe->writable);
-    poll_wake();
+        wait_queue_wake_all(&pipe->writable);
+        poll_wake();
+    }
 
-    irq_restore(flags);
+    irq_restore(irq);
 
     return (int)n;
 }
 
-int pipe_write(pipe_t *pipe, const void *buf, uint32_t len, int nonblock)
+int pipe_write(pipe_t *pipe, const void *buf, uint32_t len, int flags)
 {
-    uint32_t flags = irq_save();
+    uint32_t irq = irq_save();
     uint32_t done = 0;
+    int broken = 0;
 
     while (done < len)
     {
-        if (pipe->readers == 0)
+        if (pipe->readers == 0 || pipe->shut)
         {
+            broken = 1;
+
             /*
              * Nobody will ever read this: like SIGPIPE, a user process
              * writing here ends (EXIT_PIPE) when its write() returns, so
@@ -76,7 +82,7 @@ int pipe_write(pipe_t *pipe, const void *buf, uint32_t len, int nonblock)
              */
             process_t *self = process_current();
 
-            if (self && self->type == PROCESS_USER && !self->killed)
+            if (!(flags & PIPE_NOSIGNAL) && self && self->type == PROCESS_USER && !self->killed)
             {
                 self->killed = 1;
                 self->kill_code = EXIT_PIPE;
@@ -86,7 +92,7 @@ int pipe_write(pipe_t *pipe, const void *buf, uint32_t len, int nonblock)
 
         if (pipe->count == PIPE_SIZE)
         {
-            if (nonblock)
+            if (flags & PIPE_NONBLOCK)
                 break;
 
             if (wait_queue_sleep(&pipe->writable, 1) < 0)
@@ -108,15 +114,15 @@ int pipe_write(pipe_t *pipe, const void *buf, uint32_t len, int nonblock)
         poll_wake();
     }
 
-    irq_restore(flags);
+    irq_restore(irq);
 
     if (done > 0)
         return (int)done;
 
-    if (pipe->readers == 0)
+    if (broken)
         return -EPIPE;
 
-    return nonblock ? -EAGAIN : -EINTR;
+    return (flags & PIPE_NONBLOCK) ? -EAGAIN : -EINTR;
 }
 
 int pipe_poll(pipe_t *pipe, int write_end)
@@ -126,7 +132,7 @@ int pipe_poll(pipe_t *pipe, int write_end)
 
     if (write_end)
     {
-        if (pipe->readers == 0)
+        if (pipe->readers == 0 || pipe->shut)
             r = POLLERR;
         else if (pipe->count < PIPE_SIZE)
             r = POLLOUT;
@@ -136,12 +142,25 @@ int pipe_poll(pipe_t *pipe, int write_end)
         if (pipe->count > 0)
             r |= POLLIN;
 
-        if (pipe->writers == 0)
+        if (pipe->writers == 0 || pipe->shut)
             r |= POLLIN | POLLHUP;      /* read returns 0 (end of file) */
     }
 
     irq_restore(flags);
     return r;
+}
+
+void pipe_shutdown(pipe_t *pipe)
+{
+    uint32_t flags = irq_save();
+
+    pipe->shut = 1;
+
+    wait_queue_wake_all(&pipe->readable);
+    wait_queue_wake_all(&pipe->writable);
+    poll_wake();
+
+    irq_restore(flags);
 }
 
 void pipe_close(pipe_t *pipe, int write_end)

@@ -46,6 +46,8 @@
 #define SYS64_ACCEPT           43
 #define SYS64_SENDTO           44
 #define SYS64_RECVFROM         45
+#define SYS64_SENDMSG          46
+#define SYS64_RECVMSG          47
 #define SYS64_SHUTDOWN         48
 #define SYS64_BIND             49
 #define SYS64_LISTEN           50
@@ -53,6 +55,7 @@
 #define SYS64_GETPEERNAME      52
 #define SYS64_SETSOCKOPT       54
 #define SYS64_GETSOCKOPT       55
+#define SYS64_SOCKETPAIR       53
 #define SYS64_CLONE            56   /* clone(flags, stack, &ptid, &ctid, tls): not i386's order */
 #define SYS64_FORK             57
 #define SYS64_VFORK            58

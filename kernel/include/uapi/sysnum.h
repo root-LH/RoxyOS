@@ -129,6 +129,7 @@
 #define SYS_RT_TGSIGQUEUEINFO 335 /* rt_tgsigqueueinfo(tgid, tid, sig, &info)   */
 #define SYS_GETRANDOM  355   /* getrandom(buf, len, flags): never blocks       */
 #define SYS_SOCKET     359   /* the socketcall operations as calls of their own */
+#define SYS_SOCKETPAIR 360
 #define SYS_BIND       361
 #define SYS_CONNECT    362
 #define SYS_LISTEN     363
@@ -138,7 +139,9 @@
 #define SYS_GETSOCKNAME 367
 #define SYS_GETPEERNAME 368
 #define SYS_SENDTO     369
+#define SYS_SENDMSG    370
 #define SYS_RECVFROM   371
+#define SYS_RECVMSG    372
 #define SYS_SHUTDOWN   373
 #define SYS_MEMBARRIER 375   /* membarrier(cmd, 0): no-ops on one CPU          */
 #define SYS_STATX      383   /* statx(dirfd, path, flags, mask, &statx)        */

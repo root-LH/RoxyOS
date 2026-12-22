@@ -807,12 +807,16 @@ int elf_exec(registers_t *frame, const char *path, const exec_args_t *args)
     /* Robust futexes the old image holds are released in it, as on Linux. */
     process_exit_robust_list(proc);
 
+    /* A vfork child gives the memory back to its parent, any other destroys it. */
     pte_t *old_pd = proc->page_directory;
+    int borrowed = process_vfork_release(proc);
 
     proc->page_directory = group->page_directory = img.pd;
     proc->native = group->native = img.native;
     vmm_switch(img.pd);
-    vmm_destroy_address_space(old_pd);
+
+    if (!borrowed)
+        vmm_destroy_address_space(old_pd);
 
     group->heap_start = group->brk = img.brk;
     process_set_name(proc, path);

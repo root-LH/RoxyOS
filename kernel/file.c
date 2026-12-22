@@ -8,6 +8,7 @@
 #include "include/tty.h"
 #include "include/devfs.h"
 #include "include/printk.h"
+#include "include/memory.h"
 
 static file_t file_table[MAX_OPEN_FILES];
 
@@ -103,6 +104,72 @@ int file_pipe(file_t **read_end, file_t **write_end)
     return 0;
 }
 
+int file_pair(file_t *ends[2])
+{
+    pipe_t *ab = pipe_create();
+    pipe_t *ba = pipe_create();
+
+    if (!ab || !ba)
+    {
+        kfree(ab);
+        kfree(ba);
+        return -ENOMEM;
+    }
+
+    ends[0] = file_alloc(FILE_PAIR, O_RDWR);
+    ends[1] = file_alloc(FILE_PAIR, O_RDWR);
+
+    if (!ends[0] || !ends[1])
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            if (ends[i])
+                ends[i]->refcount = 0;
+        }
+
+        kfree(ab);
+        kfree(ba);
+        return -ENFILE;
+    }
+
+    ends[0]->pipe_out = ends[1]->pipe = ab;
+    ends[1]->pipe_out = ends[0]->pipe = ba;
+
+    return 0;
+}
+
+int file_pair_recv(file_t *file, void *buf, uint32_t len, int flags)
+{
+    if (len == 0)
+        return 0;
+
+    return pipe_read(file->pipe, buf, len,
+                     (flags & MSG_DONTWAIT ? PIPE_NONBLOCK : 0) | (flags & MSG_PEEK ? PIPE_PEEK : 0));
+}
+
+int file_pair_send(file_t *file, const void *buf, uint32_t len, int flags)
+{
+    if (len == 0)
+        return 0;
+
+    return pipe_write(file->pipe_out, buf, len,
+                      PIPE_NOSIGNAL | (flags & MSG_DONTWAIT ? PIPE_NONBLOCK : 0));
+}
+
+int file_pair_shutdown(file_t *file, int how)
+{
+    if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR)
+        return -EINVAL;
+
+    if (how != SHUT_WR)
+        pipe_shutdown(file->pipe);
+
+    if (how != SHUT_RD)
+        pipe_shutdown(file->pipe_out);
+
+    return 0;
+}
+
 int file_socket(socket_t *so, file_t **out)
 {
     file_t *file = file_alloc(FILE_SOCKET, O_RDWR);
@@ -131,7 +198,7 @@ void file_close(file_t *file)
 {
     uint32_t irq = irq_save();
     inode_t *inode = 0;
-    pipe_t *pipe = 0;
+    pipe_t *pipe = 0, *pipe_out = 0;
     socket_t *so = 0;
     int write_end = (file->flags & O_ACCMODE) != O_RDONLY;
 
@@ -139,9 +206,11 @@ void file_close(file_t *file)
     {
         inode = file->inode;
         pipe = file->pipe;
+        pipe_out = file->pipe_out;
         so = file->socket;
         file->inode = 0;
         file->pipe = 0;
+        file->pipe_out = 0;
         file->socket = 0;
         file->type = FILE_NONE;
     }
@@ -150,8 +219,15 @@ void file_close(file_t *file)
 
     inode_put(inode);
 
-    if (pipe)
+    if (pipe_out)                       /* a pair: reads pipe, writes pipe_out */
+    {
+        pipe_close(pipe, 0);
+        pipe_close(pipe_out, 1);
+    }
+    else if (pipe)
+    {
         pipe_close(pipe, write_end);
+    }
 
     if (so)
         sock_close(so);
@@ -181,7 +257,10 @@ int file_read(file_t *file, void *buf, uint32_t len)
         return 0;
 
     if (file->type == FILE_PIPE)
-        return pipe_read(file->pipe, buf, len, nonblocking(file));
+        return pipe_read(file->pipe, buf, len, nonblocking(file) ? PIPE_NONBLOCK : 0);
+
+    if (file->type == FILE_PAIR)
+        return file_pair_recv(file, buf, len, nonblocking(file) ? MSG_DONTWAIT : 0);
 
     if (file->type == FILE_SOCKET)
         return sock_recvfrom(file->socket, buf, len, nonblocking(file) ? MSG_DONTWAIT : 0, 0, 0);
@@ -225,7 +304,10 @@ int file_write(file_t *file, const void *buf, uint32_t len)
         return 0;
 
     if (file->type == FILE_PIPE)
-        return pipe_write(file->pipe, buf, len, nonblocking(file));
+        return pipe_write(file->pipe, buf, len, nonblocking(file) ? PIPE_NONBLOCK : 0);
+
+    if (file->type == FILE_PAIR)
+        return file_pair_send(file, buf, len, nonblocking(file) ? MSG_DONTWAIT : 0);
 
     if (file->type == FILE_SOCKET)
         return sock_sendto(file->socket, buf, len, nonblocking(file) ? MSG_DONTWAIT : 0, 0, 0);
@@ -269,6 +351,17 @@ int file_poll(file_t *file)
     {
         case FILE_PIPE:
             return pipe_poll(file->pipe, (file->flags & O_ACCMODE) != O_RDONLY);
+
+        case FILE_PAIR:
+        {
+            int in = pipe_poll(file->pipe, 0), out = pipe_poll(file->pipe_out, 1);
+
+            /* Like Linux: a write that would fail is "ready"; POLLHUP only once both ways ended. */
+            if (out & POLLERR)
+                return in | POLLOUT;
+
+            return (in & ~POLLHUP) | out;
+        }
 
         case FILE_SOCKET:
             return sock_poll(file->socket);
@@ -338,11 +431,11 @@ int file_stat(file_t *file, struct stat *st)
         return 0;
     }
 
-    if (file->type == FILE_SOCKET)
+    if (file->type == FILE_SOCKET || file->type == FILE_PAIR)
     {
         memset(st, 0, sizeof(*st));
         st->st_mode = S_IFSOCK | 0600;
-        st->st_size = sock_pending(file->socket);
+        st->st_size = file->type == FILE_PAIR ? (long)file->pipe->count : (long)sock_pending(file->socket);
         st->st_nlink = 1;
         st->st_atime = st->st_mtime = st->st_ctime = (long)rtc_now();
         return 0;
@@ -360,6 +453,8 @@ int file_link_text(file_t *file, char *out, uint32_t size)
     /* Pipes and sockets are named by their kernel object, as Linux names them by inode. */
     if (file->type == FILE_PIPE)
         n = ksnprintf(out, size, "pipe:[%u]", (uint32_t)(((uintptr_t)file->pipe >> 4) & 0xFFFFFF));
+    else if (file->type == FILE_PAIR)
+        n = ksnprintf(out, size, "socket:[%u]", (uint32_t)(((uintptr_t)file->pipe >> 4) & 0xFFFFFF));
     else if (file->type == FILE_SOCKET)
         n = ksnprintf(out, size, "socket:[%u]", (uint32_t)(((uintptr_t)file->socket >> 4) & 0xFFFFFF));
     else

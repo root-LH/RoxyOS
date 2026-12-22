@@ -133,6 +133,12 @@ static int transfers_in_full(const file_t *file)
     return file->type == FILE_INODE && file->inode && file->inode->type == INODE_FILE;
 }
 
+static int is_stream_socket(const file_t *file)
+{
+    return file->type == FILE_PAIR ||
+           (file->type == FILE_SOCKET && file->socket->type == SOCK_STREAM);
+}
+
 static uint32_t chunk_size(size_t left)
 {
     return left < IO_CHUNK ? left : IO_CHUNK;
@@ -164,7 +170,7 @@ static int32_t do_write(int fd, uaddr_t ubuf, size_t len, uint32_t *pos)
 
     /* A stream socket takes all of a write, waiting for room as it goes, like a pipe would. */
     int whole = transfers_in_full(file) ||
-                (file->type == FILE_SOCKET && file->socket->type == SOCK_STREAM);
+                is_stream_socket(file);
 
     while (done < len)
     {
@@ -876,6 +882,11 @@ static long sys_fork(syscall_args_t *a)
     return process_fork(a->frame);
 }
 
+static long sys_vfork(syscall_args_t *a)
+{
+    return process_vfork(a->frame);
+}
+
 /*
  * Copies the NULL-terminated user array of strings at uvec into vec[]
  * (at most EXEC_MAX_ARGS), the strings into strings[*used..EXEC_MAX_ARGLEN).
@@ -1164,28 +1175,22 @@ static long sys_poll(syscall_args_t *a)
     return ready;
 }
 
-/* pipe(int fds[2]): fds[0] is the read end, fds[1] the write end. */
-/* pipe(fds) and pipe2(fds, flags): O_CLOEXEC, O_NONBLOCK on both ends. */
-static int32_t do_pipe(uaddr_t ufds, uint32_t flags)
+/*
+ * Puts two new files into the caller's table and their descriptors into
+ * ufds[2]. flags: O_CLOEXEC, O_NONBLOCK on both. On failure both are closed.
+ */
+static int32_t install_two(uaddr_t ufds, file_t *first, file_t *second, uint32_t flags)
 {
     process_t *proc = process_current();
-    file_t *read_end, *write_end;
+    int err;
 
-    if (flags & ~(O_CLOEXEC | O_NONBLOCK))
-        return -EINVAL;
+    first->flags |= flags & O_NONBLOCK;
+    second->flags |= flags & O_NONBLOCK;
 
-    int err = file_pipe(&read_end, &write_end);
-
-    if (err != 0)
-        return err;
-
-    read_end->flags |= flags & O_NONBLOCK;
-    write_end->flags |= flags & O_NONBLOCK;
-
-    int fds[2] = { fd_install(proc, read_end), -1 };
+    int fds[2] = { fd_install(proc, first), -1 };
 
     if (fds[0] >= 0)
-        fds[1] = fd_install(proc, write_end);
+        fds[1] = fd_install(proc, second);
 
     err = fds[1] < 0 ? -EMFILE : to_caller(ufds, fds, sizeof(fds));
 
@@ -1194,12 +1199,12 @@ static int32_t do_pipe(uaddr_t ufds, uint32_t flags)
         if (fds[0] >= 0)
             fd_close(proc, fds[0]);
         else
-            file_close(read_end);
+            file_close(first);
 
         if (fds[1] >= 0)
             fd_close(proc, fds[1]);
         else
-            file_close(write_end);
+            file_close(second);
 
         return err;
     }
@@ -1208,6 +1213,20 @@ static int32_t do_pipe(uaddr_t ufds, uint32_t flags)
         G(proc)->fd_flags[fds[0]] = G(proc)->fd_flags[fds[1]] = FD_CLOEXEC;
 
     return 0;
+}
+
+/* pipe(int fds[2]): fds[0] is the read end, fds[1] the write end. */
+/* pipe(fds) and pipe2(fds, flags): O_CLOEXEC, O_NONBLOCK on both ends. */
+static int32_t do_pipe(uaddr_t ufds, uint32_t flags)
+{
+    file_t *read_end, *write_end;
+
+    if (flags & ~(O_CLOEXEC | O_NONBLOCK))
+        return -EINVAL;
+
+    int err = file_pipe(&read_end, &write_end);
+
+    return err ? err : install_two(ufds, read_end, write_end, flags);
 }
 
 static long sys_pipe(syscall_args_t *a)
@@ -1635,19 +1654,18 @@ static long sys_netconfig(syscall_args_t *a)
 /* Largest buffer one sendto/recvfrom moves (a UDP datagram is at most 65507 bytes anyway). */
 #define SOCK_IO_MAX 65536
 
-/* The socket behind fd; *nonblock = whether its open file has O_NONBLOCK. */
-static int socket_of(int fd, socket_t **out, int *nonblock)
+/* The socket (FILE_SOCKET or one end of a FILE_PAIR) behind fd. */
+static int socket_of(int fd, file_t **out)
 {
     file_t *file = fd_get(process_current(), fd);
 
     if (!file)
         return -EBADF;
 
-    if (file->type != FILE_SOCKET)
+    if (file->type != FILE_SOCKET && file->type != FILE_PAIR)
         return -ENOTSOCK;
 
-    *out = file->socket;
-    *nonblock = (file->flags & O_NONBLOCK) != 0;
+    *out = file;
     return 0;
 }
 
@@ -1761,15 +1779,38 @@ static int32_t sock_accept_call(socket_t *so, const uintptr_t *a, int nonblock)
     return fd;
 }
 
-static int32_t sock_send_call(socket_t *so, const uintptr_t *a, int nonblock)
+/* One transfer between a kernel buffer and a socket of either kind; O_NONBLOCK counts as MSG_DONTWAIT. */
+static int32_t sock_put(file_t *file, const void *buf, uint32_t len, int flags,
+                        const uint32_t *addr, const uint16_t *port)
+{
+    if (file->flags & O_NONBLOCK)
+        flags |= MSG_DONTWAIT;
+
+    if (file->type == FILE_PAIR)
+        return addr ? -EISCONN : file_pair_send(file, buf, len, flags);
+
+    return sock_sendto(file->socket, buf, len, flags, addr, port);
+}
+
+static int32_t sock_take(file_t *file, void *buf, uint32_t len, int flags, uint32_t *addr, uint16_t *port)
+{
+    if (file->flags & O_NONBLOCK)
+        flags |= MSG_DONTWAIT;
+
+    if (file->type == FILE_PAIR)
+        return file_pair_recv(file, buf, len, flags);
+
+    return sock_recvfrom(file->socket, buf, len, flags, addr, port);
+}
+
+static int32_t sock_send_call(file_t *file, const uintptr_t *a)
 {
     size_t len = a[2];
-    int flags = (int)a[3] | (nonblock ? MSG_DONTWAIT : 0);
     uint32_t addr;
     uint16_t port;
 
     /* A stream takes what it can in one call; the caller sends the rest. */
-    if (so->type == SOCK_STREAM && len > SOCK_IO_MAX)
+    if (is_stream_socket(file) && len > SOCK_IO_MAX)
         len = SOCK_IO_MAX;
 
     if (len > SOCK_IO_MAX)
@@ -1789,13 +1830,13 @@ static int32_t sock_send_call(socket_t *so, const uintptr_t *a, int nonblock)
         return -ENOMEM;
 
     int32_t r = from_caller(buf, a[1], len) != 0 ? -EFAULT
-              : sock_sendto(so, buf, len, flags, a[4] ? &addr : 0, a[4] ? &port : 0);
+              : sock_put(file, buf, len, (int)a[3], a[4] ? &addr : 0, a[4] ? &port : 0);
 
     kfree(buf);
     return r;
 }
 
-static int32_t sock_recv_call(socket_t *so, const uintptr_t *a, int nonblock)
+static int32_t sock_recv_call(file_t *file, const uintptr_t *a)
 {
     uint32_t len = a[2] < SOCK_IO_MAX ? a[2] : SOCK_IO_MAX;
     process_t *proc = process_current();
@@ -1811,12 +1852,19 @@ static int32_t sock_recv_call(socket_t *so, const uintptr_t *a, int nonblock)
 
     uint32_t addr;
     uint16_t port;
-    int32_t n = sock_recvfrom(so, buf, len, (int)a[3] | (nonblock ? MSG_DONTWAIT : 0), &addr, &port);
+    int32_t n = sock_take(file, buf, len, (int)a[3], &addr, &port);
 
     if (n > 0 && to_caller(a[1], buf, (uint32_t)n) != 0)
         n = -EFAULT;
 
     kfree(buf);
+
+    if (n >= 0 && a[4] && file->type == FILE_PAIR)
+    {
+        uint32_t none = 0;              /* the other end has no address */
+
+        return to_caller(a[5], &none, sizeof(none)) != 0 ? -EFAULT : n;
+    }
 
     if (n >= 0 && a[4])
     {
@@ -1827,6 +1875,261 @@ static int32_t sock_recv_call(socket_t *so, const uintptr_t *a, int nonblock)
     }
 
     return n;
+}
+
+/* The caller's struct msghdr in one layout, its buffers copied so that they are checked only once. */
+typedef struct
+{
+    struct msghdr_n64 hdr;
+    struct iovec_n64 *iov;
+    uint32_t total;             /* bytes in all buffers, at most SOCK_IO_MAX + 1 */
+} message_t;
+
+static int message_from_caller(uaddr_t umsg, int native, message_t *m)
+{
+    if (native)
+    {
+        if (from_caller(&m->hdr, umsg, sizeof(m->hdr)) != 0)
+            return -EFAULT;
+    }
+    else
+    {
+        uint32_t w[7];          /* name, namelen, iov, iovlen, control, controllen, flags */
+
+        if (from_caller(w, umsg, sizeof(w)) != 0)
+            return -EFAULT;
+
+        m->hdr = (struct msghdr_n64){
+            .msg_name = w[0], .msg_namelen = w[1], .msg_iov = w[2], .msg_iovlen = w[3],
+            .msg_control = w[4], .msg_controllen = w[5], .msg_flags = (int32_t)w[6],
+        };
+    }
+
+    if (m->hdr.msg_iovlen > IOV_MAX)
+        return -EMSGSIZE;
+
+    uint32_t count = (uint32_t)m->hdr.msg_iovlen;
+    syscall_args_t abi = { .native = native };
+
+    m->total = 0;
+    m->iov = kmalloc((count ? count : 1) * sizeof(*m->iov));
+
+    if (!m->iov)
+        return -ENOMEM;
+
+    for (uint32_t i = 0; i < count; i++)
+    {
+        if (iovec_from_caller(&abi, (uaddr_t)m->hdr.msg_iov, i, &m->iov[i]) != 0)
+        {
+            kfree(m->iov);
+            return -EFAULT;
+        }
+
+        uint32_t room = SOCK_IO_MAX + 1 - m->total;
+
+        m->total += m->iov[i].iov_len < room ? (uint32_t)m->iov[i].iov_len : room;
+    }
+
+    return 0;
+}
+
+/* Copies n bytes between buf and the message's buffers, in order. */
+static int message_copy(const message_t *m, char *buf, uint32_t n, int to_user)
+{
+    for (uint32_t i = 0, at = 0; at < n; i++)
+    {
+        uint32_t part = m->iov[i].iov_len < n - at ? (uint32_t)m->iov[i].iov_len : n - at;
+        uaddr_t base = (uaddr_t)m->iov[i].iov_base;
+
+        if (part && (to_user ? to_caller(base, buf + at, part) : from_caller(buf + at, base, part)) != 0)
+            return -EFAULT;
+
+        at += part;
+    }
+
+    return 0;
+}
+
+/* sendmsg(fd, &msghdr, flags): sendto from several buffers. Control data (passing descriptors) is refused. */
+static int32_t sock_sendmsg_call(file_t *file, const uintptr_t *a, int native)
+{
+    message_t m;
+    uint32_t addr;
+    uint16_t port;
+    int32_t r = message_from_caller(a[1], native, &m);
+
+    if (r)
+        return r;
+
+    char *buf = 0;
+    int named = m.hdr.msg_name != 0;
+
+    if (m.hdr.msg_controllen)
+        r = -EOPNOTSUPP;
+    else if (named)
+        r = sockaddr_from_caller((uaddr_t)m.hdr.msg_name, m.hdr.msg_namelen, &addr, &port);
+
+    if (r == 0 && m.total > SOCK_IO_MAX)
+    {
+        if (is_stream_socket(file))
+            m.total = SOCK_IO_MAX;
+        else
+            r = -EMSGSIZE;
+    }
+
+    if (r == 0 && !(buf = kmalloc(m.total ? m.total : 1)))
+        r = -ENOMEM;
+
+    if (r == 0 && (r = message_copy(&m, buf, m.total, 0)) == 0)
+        r = sock_put(file, buf, m.total, (int)a[2], named ? &addr : 0, named ? &port : 0);
+
+    kfree(buf);
+    kfree(m.iov);
+    return r;
+}
+
+/* recvmsg(fd, &msghdr, flags): recvfrom into several buffers; msg_flags says whether a datagram was cut. */
+static int32_t sock_recvmsg_call(file_t *file, const uintptr_t *a, int native)
+{
+    process_t *proc = process_current();
+    int stream = is_stream_socket(file);
+    message_t m;
+    int32_t n = message_from_caller(a[1], native, &m);
+
+    if (n)
+        return n;
+
+    if (m.total > SOCK_IO_MAX)
+        m.total = SOCK_IO_MAX;
+
+    /* Fail before taking anything if it could not be stored. */
+    for (uint32_t i = 0, left = m.total; is_user(proc) && left; i++)
+    {
+        uint32_t part = m.iov[i].iov_len < left ? (uint32_t)m.iov[i].iov_len : left;
+
+        if (part && !vmm_user_range_ok(proc->page_directory, (uaddr_t)m.iov[i].iov_base, part, 1))
+        {
+            kfree(m.iov);
+            return -EFAULT;
+        }
+
+        left -= part;
+    }
+
+    /* Room for one byte more than asked shows whether a datagram is longer. */
+    uint32_t room = m.total + (stream ? 0 : 1);
+    char *buf = kmalloc(room ? room : 1);
+    uint32_t addr, namelen = 0;
+    uint16_t port;
+    int32_t flags = 0;
+
+    n = buf ? sock_take(file, buf, room, (int)a[2], &addr, &port) : -ENOMEM;
+
+    if (n > (int32_t)m.total)
+    {
+        n = (int32_t)m.total;
+        flags = MSG_TRUNC;
+    }
+
+    if (n > 0 && message_copy(&m, buf, (uint32_t)n, 1) != 0)
+        n = -EFAULT;
+
+    kfree(buf);
+    kfree(m.iov);
+
+    if (n < 0)
+        return n;
+
+    uaddr_t len_at = a[1] + (native ? __builtin_offsetof(struct msghdr_n64, msg_namelen) : 4);
+    uaddr_t control_at = a[1] + (native ? __builtin_offsetof(struct msghdr_n64, msg_controllen) : 20);
+    uaddr_t flags_at = a[1] + (native ? __builtin_offsetof(struct msghdr_n64, msg_flags) : 24);
+    uint64_t no_control = 0;
+
+    if (m.hdr.msg_name)
+    {
+        /* A stream's peer is not reported, as on Linux. */
+        int err = stream ? (to_caller(len_at, &namelen, sizeof(namelen)) != 0 ? -EFAULT : 0)
+                         : sockaddr_to_caller((uaddr_t)m.hdr.msg_name, len_at, addr, port);
+
+        if (err)
+            return err;
+    }
+
+    if (to_caller(control_at, &no_control, native ? 8 : 4) != 0 ||
+        to_caller(flags_at, &flags, sizeof(flags)) != 0)
+        return -EFAULT;
+
+    return n;
+}
+
+/* socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) */
+static int32_t sock_pair_call(const uintptr_t *a)
+{
+    int type = (int)a[1] & ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
+    file_t *ends[2];
+
+    if ((int)a[0] != AF_UNIX)
+        return (int)a[0] == AF_INET ? -EOPNOTSUPP : -EAFNOSUPPORT;
+
+    if (type != SOCK_STREAM || ((int)a[2] != 0 && (int)a[2] != AF_UNIX))
+        return -EPROTONOSUPPORT;
+
+    int err = file_pair(ends);
+
+    return err ? err : install_two(a[3], ends[0], ends[1],
+                                   (a[1] & SOCK_NONBLOCK ? O_NONBLOCK : 0) |
+                                   (a[1] & SOCK_CLOEXEC ? O_CLOEXEC : 0));
+}
+
+/* The other operations on one end of a socketpair, which is always connected and has no address. */
+static int32_t pair_op(file_t *file, uint32_t op, const uintptr_t *a)
+{
+    switch (op)
+    {
+        case SOCKOP_SHUTDOWN:
+            return file_pair_shutdown(file, (int)a[1]);
+
+        case SOCKOP_CONNECT:
+            return -EISCONN;
+
+        case SOCKOP_GETSOCKNAME:
+        case SOCKOP_GETPEERNAME:
+        {
+            uint16_t family = AF_UNIX;
+            uint32_t len;
+
+            if (from_caller(&len, a[2], sizeof(len)) != 0 ||
+                to_caller(a[1], &family, len < sizeof(family) ? len : sizeof(family)) != 0)
+                return -EFAULT;
+
+            len = sizeof(family);
+            return to_caller(a[2], &len, sizeof(len)) != 0 ? -EFAULT : 0;
+        }
+
+        case SOCKOP_GETSOCKOPT:
+        {
+            int32_t value;
+            uint32_t len;
+
+            if ((int)a[1] != SOL_SOCKET || ((int)a[2] != SO_TYPE && (int)a[2] != SO_ERROR))
+                return -ENOPROTOOPT;
+
+            value = (int)a[2] == SO_TYPE ? SOCK_STREAM : 0;
+
+            if (from_caller(&len, a[4], sizeof(len)) != 0)
+                return -EFAULT;
+
+            if (len > sizeof(value))
+                len = sizeof(value);
+
+            return to_caller(a[3], &value, len) != 0 || to_caller(a[4], &len, sizeof(len)) != 0 ? -EFAULT : 0;
+        }
+
+        case SOCKOP_SETSOCKOPT:
+            return -ENOPROTOOPT;
+    }
+
+    return -EOPNOTSUPP;
 }
 
 /* SO_RCVTIMEO and SO_SNDTIMEO take a struct timeval, wider for an x86-64 program. */
@@ -1845,13 +2148,29 @@ static int32_t socket_op(uint32_t op, const uintptr_t *a, int native)
     if (op == SOCKOP_SOCKET)
         return sock_new(a);
 
-    socket_t *so;
-    int nonblock;
-    int err = socket_of((int)a[0], &so, &nonblock);
+    if (op == SOCKOP_SOCKETPAIR)
+        return sock_pair_call(a);
+
+    file_t *file;
+    int err = socket_of((int)a[0], &file);
 
     if (err)
         return err;
 
+    /* What both kinds of socket do. */
+    switch (op)
+    {
+        case SOCKOP_SENDTO:   return sock_send_call(file, a);
+        case SOCKOP_RECVFROM: return sock_recv_call(file, a);
+        case SOCKOP_SENDMSG:  return sock_sendmsg_call(file, a, native);
+        case SOCKOP_RECVMSG:  return sock_recvmsg_call(file, a, native);
+    }
+
+    if (file->type == FILE_PAIR)
+        return pair_op(file, op, a);
+
+    socket_t *so = file->socket;
+    int nonblock = (file->flags & O_NONBLOCK) != 0;
     uint32_t addr;
     uint16_t port;
 
@@ -1897,12 +2216,6 @@ static int32_t socket_op(uint32_t op, const uintptr_t *a, int native)
 
         case SOCKOP_SHUTDOWN:
             return sock_shutdown(so, (int)a[1]);
-
-        case SOCKOP_SENDTO:
-            return sock_send_call(so, a, nonblock);
-
-        case SOCKOP_RECVFROM:
-            return sock_recv_call(so, a, nonblock);
 
         case SOCKOP_SETSOCKOPT:
         {
@@ -1984,6 +2297,7 @@ static long sys_socketcall(syscall_args_t *a)
         [SOCKOP_GETSOCKNAME] = 3, [SOCKOP_GETPEERNAME] = 3,
         [SOCKOP_SENDTO] = 6, [SOCKOP_RECVFROM] = 6, [SOCKOP_SHUTDOWN] = 2,
         [SOCKOP_SETSOCKOPT] = 5, [SOCKOP_GETSOCKOPT] = 5, [SOCKOP_ACCEPT4] = 4,
+        [SOCKOP_SOCKETPAIR] = 4, [SOCKOP_SENDMSG] = 3, [SOCKOP_RECVMSG] = 3,
     };
 
     uint32_t op = a->a0;
@@ -2022,6 +2336,9 @@ static long sys_getpeername(syscall_args_t *a) { return socket_direct(a, SOCKOP_
 static long sys_sendto(syscall_args_t *a)      { return socket_direct(a, SOCKOP_SENDTO); }
 static long sys_recvfrom(syscall_args_t *a)    { return socket_direct(a, SOCKOP_RECVFROM); }
 static long sys_shutdown(syscall_args_t *a)    { return socket_direct(a, SOCKOP_SHUTDOWN); }
+static long sys_socketpair(syscall_args_t *a)  { return socket_direct(a, SOCKOP_SOCKETPAIR); }
+static long sys_sendmsg(syscall_args_t *a)     { return socket_direct(a, SOCKOP_SENDMSG); }
+static long sys_recvmsg(syscall_args_t *a)     { return socket_direct(a, SOCKOP_RECVMSG); }
 
 _Static_assert(ARP_STATE_INCOMPLETE == ARPINFO_INCOMPLETE &&
                ARP_STATE_REACHABLE == ARPINFO_REACHABLE,
@@ -3992,6 +4309,9 @@ static const syscall_fn syscall64_table[SYSCALL_LINUX64_COUNT] =
     [SYS64_ACCEPT]           = sys_accept,
     [SYS64_SENDTO]           = sys_sendto,
     [SYS64_RECVFROM]         = sys_recvfrom,
+    [SYS64_SENDMSG]          = sys_sendmsg,
+    [SYS64_RECVMSG]          = sys_recvmsg,
+    [SYS64_SOCKETPAIR]       = sys_socketpair,
     [SYS64_SHUTDOWN]         = sys_shutdown,
     [SYS64_BIND]             = sys_bind,
     [SYS64_LISTEN]           = sys_listen,
@@ -4001,7 +4321,7 @@ static const syscall_fn syscall64_table[SYSCALL_LINUX64_COUNT] =
     [SYS64_GETSOCKOPT]       = sys_getsockopt,
     [SYS64_CLONE]            = sys_clone,
     [SYS64_FORK]             = sys_fork,
-    [SYS64_VFORK]            = sys_fork,
+    [SYS64_VFORK]            = sys_vfork,
     [SYS64_EXECVE]           = sys_exec,
     [SYS64_EXIT]             = sys_exit,
     [SYS64_WAIT4]            = sys_wait4,
@@ -4135,7 +4455,7 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_RT_SIGPENDING] = sys_rt_sigpending,
     [SYS_RT_SIGSUSPEND] = sys_rt_sigsuspend,
     [SYS_GETCWD]      = sys_getcwd,
-    [SYS_VFORK]       = sys_fork,
+    [SYS_VFORK]       = sys_vfork,
     [SYS_MMAP2]       = sys_mmap2,
     [SYS_STAT64]      = sys_stat64,
     [SYS_LSTAT64]     = sys_stat64,
@@ -4210,6 +4530,9 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_GETPEERNAME] = sys_getpeername,
     [SYS_SENDTO]      = sys_sendto,
     [SYS_RECVFROM]    = sys_recvfrom,
+    [SYS_SENDMSG]     = sys_sendmsg,
+    [SYS_RECVMSG]     = sys_recvmsg,
+    [SYS_SOCKETPAIR]  = sys_socketpair,
     [SYS_SHUTDOWN]    = sys_shutdown,
 };
 

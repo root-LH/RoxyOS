@@ -180,12 +180,13 @@ process_t *process_create_user(pte_t *page_directory,
 /*
  * A new process copying the calling thread (self) and its group: memory,
  * heap break, descriptors, directories, handlers. Not yet scheduled; it
- * resumes from frame with eax = 0. 0 with *err set on failure.
+ * resumes from frame with eax = 0. vfork: it borrows the memory instead
+ * (the caller must then wait with vfork_wait). 0 with *err set on failure.
  */
-static process_t *copy_process(process_t *self, registers_t *frame, int *err)
+static process_t *copy_process(process_t *self, registers_t *frame, int vfork, int *err)
 {
     process_t *parent = G(self);
-    pte_t *pd = vmm_clone_address_space(self->page_directory);
+    pte_t *pd = vfork ? self->page_directory : vmm_clone_address_space(self->page_directory);
 
     if (!pd)
     {
@@ -197,9 +198,17 @@ static process_t *copy_process(process_t *self, registers_t *frame, int *err)
 
     if (!child)
     {
-        vmm_destroy_address_space(pd);
+        if (!vfork)
+            vmm_destroy_address_space(pd);
+
         *err = -EAGAIN;     /* process table full */
         return 0;
+    }
+
+    if (vfork)
+    {
+        child->vfork_of = self;
+        self->vfork_child = child;
     }
 
     child->page_directory = pd;
@@ -233,7 +242,35 @@ static process_t *copy_process(process_t *self, registers_t *frame, int *err)
     return child;
 }
 
-int process_fork(registers_t *frame)
+int process_vfork_release(process_t *proc)
+{
+    uint32_t irq = irq_save();
+    process_t *child = G(proc);
+    process_t *owner = child->vfork_of;
+
+    if (owner)
+    {
+        /* What the child did to the heap stays, like everything else in the shared memory. */
+        G(owner)->brk = child->brk;
+        child->vfork_of = 0;
+        child->page_directory = 0;
+        owner->vfork_child = 0;
+        wait_queue_wake_all(&owner->vfork_wq);
+    }
+
+    irq_restore(irq);
+
+    return owner != 0;
+}
+
+/* Sleeps until self's vfork child gives the memory back. Interrupts off. */
+static void vfork_wait(process_t *self)
+{
+    while (self->vfork_child)
+        wait_queue_sleep(&self->vfork_wq, 0);
+}
+
+static int fork_or_vfork(registers_t *frame, int vfork)
 {
     process_t *self = current_process;
     int err;
@@ -241,16 +278,34 @@ int process_fork(registers_t *frame)
     if (!self || self->type != PROCESS_USER)
         return -EPERM;
 
-    process_t *child = copy_process(self, frame, &err);
+    uint32_t irq = irq_save();
+    process_t *child = copy_process(self, frame, vfork, &err);
 
     if (!child)
+    {
+        irq_restore(irq);
         return err;
+    }
 
-    klog("[proc] pid %u forked pid %u\n", self->pid, child->pid);
+    int pid = (int)child->pid;      /* the slot may be gone after the wait */
+
+    klog("[proc] pid %u %s pid %u\n", self->pid, vfork ? "vforked" : "forked", child->pid);
 
     scheduler_add(child);
+    vfork_wait(self);
+    irq_restore(irq);
 
-    return (int)child->pid;
+    return pid;
+}
+
+int process_fork(registers_t *frame)
+{
+    return fork_or_vfork(frame, 0);
+}
+
+int process_vfork(registers_t *frame)
+{
+    return fork_or_vfork(frame, 1);
 }
 
 /* A new thread in self's group, resuming from frame with eax = 0. */
@@ -309,7 +364,9 @@ int process_clone(registers_t *frame, uint32_t flags, uaddr_t stack,
 
     uint32_t irq = irq_save();
 
-    child = flags & CLONE_THREAD ? new_thread(self, frame, &err) : copy_process(self, frame, &err);
+    int vfork = !(flags & CLONE_THREAD) && (flags & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK);
+
+    child = flags & CLONE_THREAD ? new_thread(self, frame, &err) : copy_process(self, frame, vfork, &err);
 
     if (!child)
     {
@@ -358,6 +415,7 @@ int process_clone(registers_t *frame, uint32_t flags, uaddr_t stack,
     klog("[proc] pid %u: new %s %u\n", self->pid, flags & CLONE_THREAD ? "thread" : "process", tid);
 
     scheduler_add(child);
+    vfork_wait(self);
     irq_restore(irq);
 
     return (int)tid;
@@ -1533,6 +1591,7 @@ static void group_finish(process_t *leader)
     int code = leader->exit_code;
 
     fd_close_all(leader);
+    process_vfork_release(leader);
     leader->itimer_deadline = 0;
     leader->stopped = 0;
 

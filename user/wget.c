@@ -11,12 +11,13 @@
 #include <netdb.h>
 
 /*
- * wget [-q] [-O file] [-T secs] http://host[:port]/path
+ * wget [-q] [-O file] [-T secs] http[s]://host[:port]/path
  * HTTP/1.0 GET, saved under the last part of the path (index.html for a
  * directory), or to file; -O - writes to standard output. Follows up to
  * five redirects (301/302/303/307/308). Anything but 2xx is an error and
  * nothing is saved. -T: give up when nothing arrives for that long
- * (default 30 s). No https.
+ * (default 30 s). An https:// address, given or redirected to, is handed
+ * to busybox's wget: encrypted, but the server's certificate is not checked.
  */
 
 #define MAX_REDIRECTS 5
@@ -28,7 +29,7 @@ static int timeout_s = 30;
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: wget [-q] [-O file] [-T secs] http://host[:port]/path\n");
+    fprintf(stderr, "usage: wget [-q] [-O file] [-T secs] http[s]://host[:port]/path\n");
     return 2;
 }
 
@@ -122,6 +123,57 @@ static void default_name(const url_t *u, char *out, size_t size)
 
     memcpy(out, start, len);
     out[len] = 0;
+}
+
+static int is_https(const char *s)
+{
+    return strncasecmp(s, "https://", 8) == 0;
+}
+
+/* Runs busybox's wget, which has TLS, in our place. Returns (1) only if it cannot be started. */
+static int https_get(const char *address, const char *output)
+{
+    static url_t u;
+    static char plain[URL_MAX + 256];
+    char name[64], timeout[16];
+    char *args[9];
+    int n = 0;
+
+    /* Without -O the file is named by the address as usual. */
+    if (!output)
+    {
+        snprintf(plain, sizeof(plain), "http%s", address + 5);
+
+        if (parse_url(plain, &u) < 0)
+        {
+            fprintf(stderr, "wget: %s: bad address\n", address);
+            return 1;
+        }
+
+        default_name(&u, name, sizeof(name));
+        output = name;
+    }
+
+    snprintf(timeout, sizeof(timeout), "%d", timeout_s);
+
+    args[n++] = "wget";
+
+    if (quiet)
+        args[n++] = "-q";
+
+    args[n++] = "-T";
+    args[n++] = timeout;
+    args[n++] = "-O";
+    args[n++] = (char *)output;
+    args[n++] = (char *)address;
+    args[n] = 0;
+
+#ifdef __x86_64__
+    execv("/bin/busybox64", args);
+#endif
+    execv("/bin/busybox", args);
+    fprintf(stderr, "wget: https needs /bin/busybox: %s\n", strerror(errno));
+    return 1;
 }
 
 static int send_all(int fd, const char *buf, size_t len)
@@ -337,9 +389,12 @@ int main(int argc, char **argv)
     if (!url_arg)
         return usage();
 
+    if (is_https(url_arg))
+        return https_get(url_arg, output);
+
     if (parse_url(url_arg, &url) < 0)
     {
-        fprintf(stderr, "wget: %s: not an http:// URL\n", url_arg);
+        fprintf(stderr, "wget: %s: not an http:// or https:// URL\n", url_arg);
         return 1;
     }
 
@@ -415,6 +470,14 @@ int main(int argc, char **argv)
             {
                 fprintf(stderr, "wget: too many redirects\n");
                 return 1;
+            }
+
+            if (is_https(value))
+            {
+                if (!quiet)
+                    fprintf(stderr, "Location: %s [following]\n", value);
+
+                return https_get(value, output);
             }
 
             if (follow(&url, value) < 0)

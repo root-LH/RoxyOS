@@ -7,9 +7,9 @@
 typedef int pid_t;
 #ifndef _SSIZE_T_DEFINED
 #define _SSIZE_T_DEFINED
-typedef int ssize_t;
+typedef __PTRDIFF_TYPE__ ssize_t;    /* int on i386, long on x86-64 */
 #endif
-typedef int off_t;
+typedef __PTRDIFF_TYPE__ off_t;
 
 /* System calls (user/lib/syscall.S). -1 means failure. */
 ssize_t read(int fd, void *buf, size_t len);
@@ -66,7 +66,7 @@ pid_t getpid(void);
  * it by increment bytes and returns the old break, or (void *)-1 with
  * errno ENOMEM. brk sets it to addr: 0, or -1 with errno ENOMEM.
  */
-void *sbrk(int increment);
+void *sbrk(__PTRDIFF_TYPE__ increment);
 int brk(void *addr);
 
 /*

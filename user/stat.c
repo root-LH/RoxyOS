@@ -36,8 +36,8 @@ int main(int argc, char **argv)
                          : S_ISCHR(st.st_mode) ? "device" : S_ISFIFO(st.st_mode) ? "pipe"
                          : S_ISSOCK(st.st_mode) ? "socket" : "?";
 
-        printf("%s: %s, %lu bytes, inode %lu, %u link(s), mode %o, modified %s\n", argv[i],
-               type, st.st_size, st.st_ino, st.st_nlink, st.st_mode & 07777u, when);
+        printf("%s: %s, %lu bytes, inode %lu, %lu link(s), mode %o, modified %s\n", argv[i],
+               type, st.st_size, st.st_ino, (unsigned long)st.st_nlink, st.st_mode & 07777u, when);
     }
 
     return status;

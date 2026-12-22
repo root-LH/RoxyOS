@@ -4,11 +4,11 @@
 #include <errno.h>
 
 /* The brk system call (lib/syscall.S): the break after the call, which is addr if it moved. */
-unsigned int __brk(unsigned int addr);
+unsigned long __brk(unsigned long addr);
 
 int brk(void *addr)
 {
-    if (__brk((unsigned int)addr) != (unsigned int)addr)
+    if (__brk((unsigned long)addr) != (unsigned long)addr)
     {
         errno = ENOMEM;
         return -1;
@@ -17,10 +17,10 @@ int brk(void *addr)
     return 0;
 }
 
-void *sbrk(int increment)
+void *sbrk(__PTRDIFF_TYPE__ increment)
 {
-    unsigned int old = __brk(0);
-    unsigned int want = old + (unsigned int)increment;
+    unsigned long old = __brk(0);
+    unsigned long want = old + (unsigned long)increment;
 
     if (increment == 0)
         return (void *)old;
@@ -49,7 +49,7 @@ typedef struct block
     struct block *next;
 } block_t;
 
-#define ALIGN        8
+#define ALIGN        (2 * sizeof(size_t))    /* 8 on i386, 16 on x86-64 (long double, SSE) */
 #define HEADER       ((sizeof(block_t) + ALIGN - 1) & ~(ALIGN - 1))
 #define MIN_SPLIT    16
 #define GROW_MIN     4096
@@ -100,7 +100,7 @@ static block_t *grow(size_t size)
 
     bytes = (bytes + 4095) & ~(size_t)4095;
 
-    void *mem = sbrk((int)bytes);
+    void *mem = sbrk((__PTRDIFF_TYPE__)bytes);
 
     if (mem == (void *)-1)
         return NULL;

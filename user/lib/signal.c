@@ -120,6 +120,13 @@ int signal_number(const char *name)
 
 /* ---- sigaction and the signal mask (rt_* system calls, abi.h) ---- */
 
+#ifdef __x86_64__
+#include "sysnum64.h"
+#define NR(call) SYS64_##call
+#else
+#define NR(call) SYS_##call
+#endif
+
 long __syscall4(long nr, long a, long b, long c, long d);
 void __sig_restore(void);
 void __sig_restore_rt(void);
@@ -149,7 +156,7 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old)
         kact.mask[1] = act->sa_mask.__bits[1];
     }
 
-    if (result(__syscall4(SYS_RT_SIGACTION, sig, act ? (long)&kact : 0,
+    if (result(__syscall4(NR(RT_SIGACTION), sig, act ? (long)&kact : 0,
                           old ? (long)&kold : 0, KSIGSET_SIZE)) < 0)
         return -1;
 
@@ -179,17 +186,17 @@ sighandler_t signal(int sig, sighandler_t handler)
 
 int sigprocmask(int how, const sigset_t *set, sigset_t *old)
 {
-    return result(__syscall4(SYS_RT_SIGPROCMASK, how, (long)set, (long)old, KSIGSET_SIZE));
+    return result(__syscall4(NR(RT_SIGPROCMASK), how, (long)set, (long)old, KSIGSET_SIZE));
 }
 
 int sigsuspend(const sigset_t *mask)
 {
-    return result(__syscall4(SYS_RT_SIGSUSPEND, (long)mask, KSIGSET_SIZE, 0, 0));
+    return result(__syscall4(NR(RT_SIGSUSPEND), (long)mask, KSIGSET_SIZE, 0, 0));
 }
 
 int sigpending(sigset_t *set)
 {
-    return result(__syscall4(SYS_RT_SIGPENDING, (long)set, KSIGSET_SIZE, 0, 0));
+    return result(__syscall4(NR(RT_SIGPENDING), (long)set, KSIGSET_SIZE, 0, 0));
 }
 
 int sigemptyset(sigset_t *set)
@@ -200,7 +207,7 @@ int sigemptyset(sigset_t *set)
 
 int sigfillset(sigset_t *set)
 {
-    set->__bits[0] = set->__bits[1] = ~0ul;
+    set->__bits[0] = set->__bits[1] = ~0u;
     return 0;
 }
 
@@ -218,7 +225,7 @@ int sigaddset(sigset_t *set, int sig)
     if (bad_signal(sig))
         return -1;
 
-    set->__bits[(sig - 1) / 32] |= 1ul << ((sig - 1) % 32);
+    set->__bits[(sig - 1) / 32] |= 1u << ((sig - 1) % 32);
     return 0;
 }
 
@@ -227,7 +234,7 @@ int sigdelset(sigset_t *set, int sig)
     if (bad_signal(sig))
         return -1;
 
-    set->__bits[(sig - 1) / 32] &= ~(1ul << ((sig - 1) % 32));
+    set->__bits[(sig - 1) / 32] &= ~(1u << ((sig - 1) % 32));
     return 0;
 }
 

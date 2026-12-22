@@ -3,8 +3,10 @@
  * gcc -m32 calls these for 64-bit '/' and '%', and the shift helpers are
  * here for compilers that do not inline 64-bit shifts (TCC).
  *
- * Nothing in this file may use 64-bit '/' or '%' itself.
+ * Nothing in this file may use 64-bit '/' or '%' itself. x86-64 has
+ * instructions for all of this and calls none of it.
  */
+#ifdef __i386__
 
 typedef unsigned long long u64;
 typedef long long s64;
@@ -209,3 +211,5 @@ s64 __divmoddi4(s64 n, s64 d, s64 *rem)
 
     return q;
 }
+
+#endif

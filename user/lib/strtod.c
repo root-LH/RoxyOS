@@ -6,8 +6,9 @@
 
 /*
  * Decimal and hexadecimal floating point parsing. The digits are gathered
- * into a 64-bit integer and scaled once in long double (64-bit mantissa),
- * which gets doubles right in all but rare last-bit cases.
+ * into a 64-bit integer (and what does not fit into a second one) and scaled
+ * once in long double (64-bit mantissa), which gets doubles right in all
+ * but rare last-bit cases.
  */
 
 long double __pow10l(int n)
@@ -186,7 +187,8 @@ long double strtold(const char *str, char **end)
     }
 
     unsigned long long mant = 0;
-    int digits = 0;         /* significant digits kept in mant */
+    unsigned int low = 0;   /* the digits after those in mant */
+    int digits = 0;         /* significant digits kept in mant and low */
     long exp10 = 0;
     int any = 0, dot = 0;
 
@@ -210,9 +212,13 @@ long double strtold(const char *str, char **end)
             continue;
         }
 
-        if (digits < 19)
+        if (digits < 19 + 8)
         {
-            mant = mant * 10 + (unsigned)(*s - '0');
+            if (digits < 19)
+                mant = mant * 10 + (unsigned)(*s - '0');
+            else
+                low = low * 10 + (unsigned)(*s - '0');
+
             digits++;
 
             if (dot)
@@ -238,6 +244,12 @@ long double strtold(const char *str, char **end)
     s = parse_exponent(s, 'e', &exp);
     exp10 += exp;
 
+    long double m = mant;
+
+    /* 2^64 has 20 digits: without the last ones it would not come out exact. */
+    if (digits > 19)
+        m = m * __pow10l(digits - 19) + low;
+
     if (mant == 0)
         value = 0;
     else if (exp10 > 5000)
@@ -245,11 +257,11 @@ long double strtold(const char *str, char **end)
     else if (exp10 < -5000)
         value = 0;
     else if (exp10 >= 0)
-        value = (long double)mant * __pow10l((int)exp10);
+        value = m * __pow10l((int)exp10);
     else if (exp10 >= -4900)
-        value = (long double)mant / __pow10l((int)-exp10);
+        value = m / __pow10l((int)-exp10);
     else
-        value = (long double)mant / __pow10l(4900) / __pow10l((int)(-exp10 - 4900));
+        value = m / __pow10l(4900) / __pow10l((int)(-exp10 - 4900));
 
     if (mant != 0 && (value == 0 || value == HUGE_VAL))
         errno = ERANGE;

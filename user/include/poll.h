@@ -3,7 +3,7 @@
 
 #include "abi.h"    /* struct pollfd, POLLIN, POLLOUT, ... */
 
-typedef unsigned int nfds_t;
+typedef unsigned long nfds_t;
 
 /*
  * Waits until one of fds[0..nfds) is ready for what its events ask

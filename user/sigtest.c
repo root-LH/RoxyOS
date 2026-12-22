@@ -71,7 +71,7 @@ static void float_handler(int sig)
 }
 
 static jmp_buf jump;
-static volatile unsigned int bad_address = 16;
+static volatile unsigned long bad_address = 16;
 
 static void on_segv(int sig)
 {

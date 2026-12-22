@@ -18,7 +18,7 @@ typedef void (*sighandler_t)(int);
 /* Signals 1~64, bit n - 1 for signal n (the kernel's layout). */
 typedef struct
 {
-    unsigned long __bits[2];
+    unsigned int __bits[2];
 } sigset_t;
 
 struct sigaction

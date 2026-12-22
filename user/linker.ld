@@ -1,9 +1,12 @@
-/* User programs: loaded by kernel/elf_loader.c into their own address space. */
+/*
+ * User programs: loaded by kernel/elf_loader.c into their own address space.
+ * i386 ones at 0x08048000; x86-64 ones where the Makefile says (-Ttext-segment).
+ */
 ENTRY(_start)
 
 SECTIONS
 {
-    . = 0x08048000;
+    . = SEGMENT_START("text-segment", 0x08048000);
 
     .text : { *(.text.start) *(.text*) }
     .rodata : { *(.rodata*) }

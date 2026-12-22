@@ -1,18 +1,25 @@
 RoxyOS changes to tcc-0.9.27 (applied by the Makefile with patch -p1).
-Every change is under TCC_ROXYOS, which ports/tcc/config.h defines.
+Every change but the fixes in tccelf.c (the order) and x86_64-gen.c is under
+TCC_ROXYOS, which ports/tcc/config.h defines.
 
-- tcc.h:    never a native compiler. tcc is built with gcc -m32, so it
-            would see __i386__ and turn on -run, bound checking and
+- tcc.h:    never a native compiler. tcc is built for its own target, so it
+            would see __i386__ or __x86_64__ and turn on -run, bound checking and
             backtraces, which need mmap/mprotect/signals RoxyOS lacks.
 - libtcc.c: static linking by default (the ELF loader runs static
             executables only); start-up code is our crt0.o alone (no
             crt1.o/crti.o); predefine __roxyos__ instead of __linux__.
-- tccelf.c: no crtn.o.
+- tccelf.c: no crtn.o. x86-64: calls go straight to the function. tcc sends
+            them through a PLT, but fills in its addresses only when
+            linking dynamically. The GOT is filled in before the
+            relocations it comes from are dropped, not after.
+- x86_64-gen.c: converting to long double saves what is in st0 first (tcc
+            passed the register class for the register), so f((long double)x,
+            (long double)y) gets both arguments.
 - tcc.c:    tcc -v says RoxyOS.
 
 diff -ru a/libtcc.c b/libtcc.c
---- a/libtcc.c	2026-12-01 18:17:39.648912566 +0900
-+++ b/libtcc.c	2026-12-01 18:17:39.735533362 +0900
+--- a/libtcc.c	2017-12-17 17:27:05.000000000 +0900
++++ b/libtcc.c	2026-12-22 18:45:26.676340499 +0900
 @@ -735,6 +735,9 @@
  
      s->alacarte_link = 1;
@@ -49,8 +56,8 @@ diff -ru a/libtcc.c b/libtcc.c
  #endif
      return 0;
 diff -ru a/tcc.c b/tcc.c
---- a/tcc.c	2026-12-01 18:17:39.649212175 +0900
-+++ b/tcc.c	2026-12-01 18:17:39.735414046 +0900
+--- a/tcc.c	2017-12-17 17:27:05.000000000 +0900
++++ b/tcc.c	2026-12-22 18:45:26.676444535 +0900
 @@ -162,6 +162,8 @@
          " Darwin"
  #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__)
@@ -61,8 +68,8 @@ diff -ru a/tcc.c b/tcc.c
          " Linux"
  #endif
 diff -ru a/tcc.h b/tcc.h
---- a/tcc.h	2026-12-01 18:17:39.649231912 +0900
-+++ b/tcc.h	2026-12-01 18:17:39.734779962 +0900
+--- a/tcc.h	2017-12-17 17:27:05.000000000 +0900
++++ b/tcc.h	2026-12-22 18:45:26.676518385 +0900
 @@ -150,7 +150,8 @@
  #endif
  
@@ -74,9 +81,24 @@ diff -ru a/tcc.h b/tcc.h
  #  define TCC_IS_NATIVE
  # elif (defined __x86_64__ || defined _AMD64_) && defined TCC_TARGET_X86_64
 diff -ru a/tccelf.c b/tccelf.c
---- a/tccelf.c	2026-12-01 18:17:39.649354765 +0900
-+++ b/tccelf.c	2026-12-01 18:17:39.735325568 +0900
-@@ -1201,9 +1201,11 @@
+--- a/tccelf.c	2017-12-17 17:27:05.000000000 +0900
++++ b/tccelf.c	2026-12-22 18:45:26.676676304 +0900
+@@ -1079,6 +1079,14 @@
+             }
+ 
+ #ifdef TCC_TARGET_X86_64
++#ifdef TCC_ROXYOS
++            /* the static link fills in the GOT but not the PLT */
++            if ((type == R_X86_64_PLT32 || type == R_X86_64_PC32) &&
++                s1->static_link) {
++                rel->r_info = ELFW(R_INFO)(sym_index, R_X86_64_PC32);
++                continue;
++            }
++#endif
+             if ((type == R_X86_64_PLT32 || type == R_X86_64_PC32) &&
+                 (ELFW(ST_VISIBILITY)(sym->st_other) != STV_DEFAULT ||
+ 		 ELFW(ST_BIND)(sym->st_info) == STB_LOCAL)) {
+@@ -1201,9 +1209,11 @@
          }
  #endif
          tcc_add_support(s1, TCC_LIBTCC1);
@@ -88,3 +110,42 @@ diff -ru a/tccelf.c b/tccelf.c
      }
  }
  
+@@ -2212,13 +2222,16 @@
+         ret = final_sections_reloc(s1);
+         if (ret)
+             goto the_end;
+-	tidy_section_headers(s1, sec_order);
+ 
+         /* Perform relocation to GOT or PLT entries */
+         if (file_type == TCC_OUTPUT_EXE && s1->static_link)
+             fill_got(s1);
+         else if (s1->got)
+             fill_local_got_entries(s1);
++
++        /* TCC_ROXYOS: moved below fill_got, which reads the relocation
++           sections that this drops (without -g) */
++	tidy_section_headers(s1, sec_order);
+     }
+ 
+     /* Create the ELF file with name 'filename' */
+diff -ru a/x86_64-gen.c b/x86_64-gen.c
+--- a/x86_64-gen.c	2017-12-17 17:27:05.000000000 +0900
++++ b/x86_64-gen.c	2026-12-22 18:45:26.679636056 +0900
+@@ -2129,7 +2129,7 @@
+             o(0x5a0f); /* cvtps2pd */
+             o(0xc0 + REG_VALUE(vtop->r)*9);
+         } else if (tbt == VT_LDOUBLE) {
+-            save_reg(RC_ST0);
++            save_reg(TREG_ST0);
+             /* movss %xmm0,-0x10(%rsp) */
+             o(0x110ff3);
+             o(0x44 + REG_VALUE(vtop->r)*8);
+@@ -2145,7 +2145,7 @@
+             o(0x5a0f66); /* cvtpd2ps */
+             o(0xc0 + REG_VALUE(vtop->r)*9);
+         } else if (tbt == VT_LDOUBLE) {
+-            save_reg(RC_ST0);
++            save_reg(TREG_ST0);
+             /* movsd %xmm0,-0x10(%rsp) */
+             o(0x110ff2);
+             o(0x44 + REG_VALUE(vtop->r)*8);

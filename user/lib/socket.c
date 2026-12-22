@@ -1,9 +1,22 @@
 #include <sys/socket.h>
 
+ssize_t send(int fd, const void *buf, size_t len, int flags)
+{
+    return sendto(fd, buf, len, flags, 0, 0);
+}
+
+ssize_t recv(int fd, void *buf, size_t len, int flags)
+{
+    return recvfrom(fd, buf, len, flags, 0, 0);
+}
+
 /*
- * Socket calls. int 0x80 takes three arguments, so they all go through
- * socketcall(op, args) with the arguments in an array (as on Linux i386).
+ * i386: the socket calls all go through socketcall(op, args) with the
+ * arguments in an array of 32-bit words, as on Linux. On x86-64 each is a
+ * system call of its own (syscall.S).
  */
+#ifndef __x86_64__
+
 int socketcall(int op, unsigned int *args);     /* syscall.S */
 
 #define ARG(x) ((unsigned int)(x))
@@ -38,16 +51,6 @@ ssize_t recvfrom(int fd, void *buf, size_t len, int flags,
 {
     unsigned int a[6] = { ARG(fd), ARG(buf), ARG(len), ARG(flags), ARG(from), ARG(fromlen) };
     return socketcall(SOCKOP_RECVFROM, a);
-}
-
-ssize_t send(int fd, const void *buf, size_t len, int flags)
-{
-    return sendto(fd, buf, len, flags, 0, 0);
-}
-
-ssize_t recv(int fd, void *buf, size_t len, int flags)
-{
-    return recvfrom(fd, buf, len, flags, 0, 0);
 }
 
 int listen(int fd, int backlog)
@@ -91,3 +94,5 @@ int getsockopt(int fd, int level, int name, void *value, socklen_t *len)
     unsigned int a[5] = { ARG(fd), ARG(level), ARG(name), ARG(value), ARG(len) };
     return socketcall(SOCKOP_GETSOCKOPT, a);
 }
+
+#endif

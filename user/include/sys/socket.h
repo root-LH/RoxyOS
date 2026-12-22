@@ -12,7 +12,7 @@
 
 #ifndef _SSIZE_T_DEFINED
 #define _SSIZE_T_DEFINED
-typedef int ssize_t;
+typedef __PTRDIFF_TYPE__ ssize_t;
 #endif
 
 typedef unsigned int socklen_t;

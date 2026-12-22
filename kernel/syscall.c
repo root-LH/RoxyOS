@@ -4235,14 +4235,14 @@ static const syscall_fn roxy_syscall_table[SYSCALL_ROXY_COUNT] =
 static syscall_fn syscall_lookup(uint32_t nr, int native)
 {
 #ifdef __x86_64__
-    if (native)
-        return nr < SYSCALL_LINUX64_COUNT ? syscall64_table[nr] : 0;
-#else
-    (void)native;
+    if (native && nr < SYSCALL_LINUX64_COUNT)
+        return syscall64_table[nr];
 #endif
 
-    if (nr < SYSCALL_LINUX_COUNT)
+    if (!native && nr < SYSCALL_LINUX_COUNT)
         return syscall_table[nr];
+
+    /* The same numbers and structures in both ABIs (no longs or pointers in them). */
 
     if (nr - SYS_ROXY_BASE < SYSCALL_ROXY_COUNT)
         return roxy_syscall_table[nr - SYS_ROXY_BASE];
@@ -4263,6 +4263,7 @@ static int restartable(uint32_t nr, int native)
             case SYS64_POLL:
             case SYS64_RT_SIGSUSPEND:
             case SYS64_RT_SIGTIMEDWAIT:
+            case SYS_ROXY_SLEEP:
                 return 0;
             default:
                 return 1;

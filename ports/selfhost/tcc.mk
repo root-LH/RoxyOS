@@ -3,49 +3,61 @@
 # ports/tcc/config.h. tcc.c includes the rest (ONE_SOURCE).
 #
 #   make            tcc and libtcc1.a
-#   make install    /bin/tcc, /usr/lib/tcc/libtcc1.a and tcc's own headers
+#   make install    /bin/tcc, /usr/lib64/tcc/libtcc1.a and tcc's own headers
+#                   (i386: /usr/lib; on the x86-64 system also /bin32/tcc)
 #   make check      builds tcc again with the new tcc and compares the two:
 #                   a compiler that compiles itself to the same bytes
 #   make clean
 
-CC     = tcc
-AR     = tcc -ar
+include ../arch.mk
+
+CC     = $(BIN)/tcc
+AR     = $(BIN)/tcc -ar
 CFLAGS = -DONE_SOURCE=1 -I.
+O      = obj-$(ARCH)
+
+ifeq ($(ARCH),i386)
+ARCH_SRCS = i386-gen.c i386-link.c i386-asm.h
+ALLOCA    = alloca86.S
+else
+ARCH_SRCS = x86_64-gen.c x86_64-link.c x86_64-asm.h
+ALLOCA    = alloca86_64.S
+endif
 
 SRCS = tcc.c tcc.h config.h libtcc.c libtcc.h tccpp.c tccgen.c tccelf.c \
        tccasm.c tccrun.c tcctools.c tcctok.h elf.h stab.h stab.def \
-       i386-gen.c i386-link.c i386-asm.c i386-asm.h i386-tok.h
-
-HEADERS = float.h stdarg.h stdbool.h stddef.h varargs.h
+       i386-asm.c i386-tok.h $(ARCH_SRCS)
 
 .PHONY: all install check clean
 
-all: tcc libtcc1.a
+all: $(O)/tcc $(O)/libtcc1.a
 
-tcc: $(SRCS)
+$(O)/tcc: $(SRCS)
+	@mkdir -p $(O)
 	$(CC) $(CFLAGS) -o $@ tcc.c
 
-# alloca only: the 64-bit and float conversion helpers are in libc
-libtcc1.a: alloca86.o
+# alloca only: the conversion and variable argument helpers are in libc
+$(O)/libtcc1.a: $(O)/alloca.o
 	$(RM) $@
-	$(AR) rcs $@ alloca86.o
+	$(AR) rcs $@ $(O)/alloca.o
 
-alloca86.o: alloca86.S
-	$(CC) -c -o $@ alloca86.S
+$(O)/alloca.o: $(ALLOCA)
+	@mkdir -p $(O)
+	$(CC) -c -o $@ $(ALLOCA)
 
 install: all
-	cp tcc /bin/tcc
-	cp libtcc1.a /usr/lib/tcc/libtcc1.a
-	cp include/float.h /usr/lib/tcc/include/float.h
-	cp include/stdarg.h /usr/lib/tcc/include/stdarg.h
-	cp include/stdbool.h /usr/lib/tcc/include/stdbool.h
-	cp include/stddef.h /usr/lib/tcc/include/stddef.h
-	cp include/varargs.h /usr/lib/tcc/include/varargs.h
+	cp $(O)/tcc $(BIN)/tcc
+	cp $(O)/libtcc1.a $(LIB)/tcc/libtcc1.a
+	cp include/float.h $(LIB)/tcc/include/float.h
+	cp include/stdarg.h $(LIB)/tcc/include/stdarg.h
+	cp include/stdbool.h $(LIB)/tcc/include/stdbool.h
+	cp include/stddef.h $(LIB)/tcc/include/stddef.h
+	cp include/varargs.h $(LIB)/tcc/include/varargs.h
 
-check: tcc
-	./tcc $(CFLAGS) -o tcc2 tcc.c
-	cmp tcc tcc2
+check: $(O)/tcc
+	$(O)/tcc $(CFLAGS) -o $(O)/tcc2 tcc.c
+	cmp $(O)/tcc $(O)/tcc2
 	@echo tcc rebuilt itself: identical
 
 clean:
-	$(RM) tcc tcc2 alloca86.o libtcc1.a
+	$(RM) $(O)/tcc $(O)/tcc2 $(O)/alloca.o $(O)/libtcc1.a

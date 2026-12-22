@@ -1,8 +1,12 @@
 #ifndef _SETJMP_H
 #define _SETJMP_H
 
-/* ebx, esi, edi, ebp, esp, eip (user/lib/setjmp.S) */
+/* The callee-saved registers, stack pointer and return address (user/lib/setjmp.S). */
+#ifdef __x86_64__
+typedef long jmp_buf[8];
+#else
 typedef int jmp_buf[6];
+#endif
 
 /* 0 when called; the value given to longjmp when it returns through it. */
 int setjmp(jmp_buf env) __attribute__((returns_twice));

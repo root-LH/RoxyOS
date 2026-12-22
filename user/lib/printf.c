@@ -484,7 +484,6 @@ static int format(out_t *o, const char *fmt, va_list ap)
             }
         }
 
-        /* Size: int, long, size_t and ptrdiff_t are all 32 bits here. */
         int size = LEN_INT;
 
         for (;; fmt++)
@@ -503,7 +502,9 @@ static int format(out_t *o, const char *fmt, va_list ap)
                 break;
         }
 
-        int wide = size == LEN_LLONG || size == LEN_LDOUBLE;
+        /* 64 bits: long long, and on x86-64 also long, size_t and ptrdiff_t. */
+        int wide = size == LEN_LLONG || size == LEN_LDOUBLE ||
+                   (sizeof(long) == 8 && (size == LEN_LONG || size == LEN_SIZE));
 
         switch (*fmt)
         {

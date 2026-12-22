@@ -44,8 +44,8 @@ KERNEL_ENTRY := $(BUILD)/$(KERNEL_ARCH32)/entry.asm.o
 KERNEL_OBJS  := $(KERNEL_ENTRY) $(patsubst %,$(BUILD)/%.o,$(KERNEL_C) $(KERNEL_ASM))
 
 # ---- x86-64 kernel (ROADMAP 단계 12) ----
-# make run64로 qemu-system-x86_64에서 실행 (build/os64.img = os.img의 커널만 바꾼 것).
-# i386 프로그램은 compat 모드로(64-2), x86-64 프로그램은 syscall 명령으로(64-3) 실행
+# make run64로 qemu-system-x86_64에서 실행 (build/os64.img).
+# i386 프로그램은 compat 모드로(64-2), x86-64 프로그램은 syscall 명령으로(64-3) 실행. 유저 공간도 64비트(64-4)
 # -mcmodel=kernel: -2GB(0xFFFFFFFF80000000)에 링크. -mno-red-zone: 인터럽트가 스택 아래를 덮어쓰지 않도록
 KERNEL64_BUILD = $(BUILD)/x86_64
 KERNEL64_C    := $(sort $(shell find kernel -name '*.c' ! -path '$(KERNEL_ARCH32)/*'))
@@ -72,9 +72,19 @@ USER_LIBC       = $(USER_BUILD)/libc.a
 # -nostdinc: 호스트 glibc 헤더 대신 user/include만 사용 (stddef/stdarg/stdint는 gcc 내장 헤더)
 # -fno-tree-loop-distribute-patterns: -O2가 memset/memcpy 루프를 자기 자신 호출로 바꾸지 않도록
 GCC_INCLUDE    := $(shell $(CC) -print-file-name=include)
-USER_CFLAGS     = $(BASE_CFLAGS) -O2 -fno-tree-loop-distribute-patterns \
+USER_COMMON_CFLAGS = $(COMMON_CFLAGS) -O2 -fno-tree-loop-distribute-patterns \
                   -nostdinc -isystem $(GCC_INCLUDE) -Iuser/include -Ikernel/include/uapi
+USER_CFLAGS     = -m32 $(USER_COMMON_CFLAGS)
 USER_LDFLAGS    = -m elf_i386 -T user/linker.ld -s
+
+# x86-64판 (64-4): 같은 소스를 -m64로. os64.img에서는 이것이 /bin, 32비트판이 /bin32 (compat 시험용)
+USER64_BUILD     = $(BUILD)/user64
+USER64_ELFS      = $(USER_PROGS:%=$(USER64_BUILD)/%.elf)
+USER64_LIBC_OBJS = $(USER_LIBC_OBJS:$(USER_BUILD)/%=$(USER64_BUILD)/%)
+USER64_LIBC      = $(USER64_BUILD)/libc.a
+USER64_CFLAGS    = -m64 $(USER_COMMON_CFLAGS)
+USER64_LDFLAGS   = -m elf_x86_64 -z max-page-size=0x1000 -z noexecstack --no-warn-rwx-segments \
+                   -T user/linker.ld -Ttext-segment=0x400000 -s
 
 # gdb 포트. 이 PC에서는 기본값 1234가 열리지 않아서 26000을 씀 (make debug GDB_PORT=1234 처럼 변경 가능)
 GDB_PORT ?= 26000
@@ -111,7 +121,7 @@ else
 QEMU_FLAGS += -nic none
 endif
 
-.PHONY: all user tcc linux linux64 busybox run debug gdb run64 debug64 gdb64 clean
+.PHONY: all user user64 tcc linux linux64 busybox run debug gdb run64 debug64 gdb64 clean
 
 all: $(BUILD)/os.img $(BUILD)/os64.img
 
@@ -155,9 +165,31 @@ $(USER_LIBC): $(USER_LIBC_OBJS)
 $(USER_BUILD)/%.elf: $(USER_BUILD)/crt0.o $(USER_BUILD)/%.o $(USER_LIBC) user/linker.ld
 	$(LD) $(USER_LDFLAGS) -o $@ $(USER_BUILD)/crt0.o $(USER_BUILD)/$*.o $(USER_LIBC)
 
-.SECONDARY: $(USER_ELFS) $(USER_LIBC_OBJS) $(USER_BUILD)/crt0.o $(USER_PROGS:%=$(USER_BUILD)/%.o)
+$(USER64_BUILD)/%.o: user/%.c
+	@mkdir -p $(@D)
+	$(CC) $(USER64_CFLAGS) -c $< -o $@
 
-user: $(USER_ELFS)
+$(USER64_BUILD)/crt0.o: user/crt0.S
+	@mkdir -p $(@D)
+	$(CC) -m64 -MMD -MP -Ikernel/include/uapi -c $< -o $@
+
+$(USER64_BUILD)/lib/%.o: user/lib/%.S
+	@mkdir -p $(@D)
+	$(CC) -m64 -MMD -MP -Ikernel/include/uapi -c $< -o $@
+
+$(USER64_LIBC): $(USER64_LIBC_OBJS)
+	@rm -f $@
+	$(AR) rcs $@ $^
+
+$(USER64_BUILD)/%.elf: $(USER64_BUILD)/crt0.o $(USER64_BUILD)/%.o $(USER64_LIBC) user/linker.ld
+	$(LD) $(USER64_LDFLAGS) -o $@ $(USER64_BUILD)/crt0.o $(USER64_BUILD)/$*.o $(USER64_LIBC)
+
+.SECONDARY: $(USER_ELFS) $(USER_LIBC_OBJS) $(USER_BUILD)/crt0.o $(USER_PROGS:%=$(USER_BUILD)/%.o) \
+            $(USER64_ELFS) $(USER64_LIBC_OBJS) $(USER64_BUILD)/crt0.o $(USER_PROGS:%=$(USER64_BUILD)/%.o)
+
+user: $(USER_ELFS) user64
+
+user64: $(USER64_ELFS)
 
 # ---- TinyCC (OS 안에서 쓰는 C 컴파일러, ROADMAP 6.5 D) ----
 # 공식 릴리스를 받아서 ports/tcc/roxyos.patch를 적용하고, 우리 libc로 크로스 빌드 → /bin/tcc
@@ -169,7 +201,7 @@ TCC_SHA256  = de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c
 TCC_BUILD   = $(BUILD)/tcc
 TCC_SRC     = $(TCC_BUILD)/tcc-$(TCC_VERSION)
 # -w: TCC 소스의 경고는 우리 코드가 아니므로 끔. -fno-strict-aliasing: TCC가 타입 퍼닝을 씀
-TCC_CFLAGS  = $(USER_CFLAGS) -w -fno-strict-aliasing -Iports/tcc -I$(TCC_SRC) -DONE_SOURCE=1
+TCC_CFLAGS  = -w -fno-strict-aliasing -Iports/tcc -I$(TCC_SRC) -DONE_SOURCE=1
 # TCC 자체 헤더 (stddef.h, stdarg.h 등 컴파일러가 제공하는 것) → /usr/lib/tcc/include
 TCC_HEADERS = float.h stdarg.h stdbool.h stddef.h varargs.h
 
@@ -186,10 +218,10 @@ $(TCC_SRC)/.patched: $(TCC_BUILD)/$(TCC_TARBALL) ports/tcc/roxyos.patch
 	touch $@
 
 $(TCC_SRC)/include/%.h: $(TCC_SRC)/.patched ;
-$(TCC_SELFHOST_SRCS:%=$(TCC_SRC)/%) $(TCC_SRC)/lib/alloca86.S: $(TCC_SRC)/.patched ;
+$(TCC_SELFHOST_SRCS:%=$(TCC_SRC)/%) $(TCC_SRC)/lib/alloca86.S $(TCC_SRC)/lib/alloca86_64.S: $(TCC_SRC)/.patched ;
 
 $(TCC_BUILD)/tcc.o: $(TCC_SRC)/.patched ports/tcc/config.h
-	$(CC) $(TCC_CFLAGS) -c $(TCC_SRC)/tcc.c -o $@
+	$(CC) $(USER_CFLAGS) $(TCC_CFLAGS) -c $(TCC_SRC)/tcc.c -o $@
 
 $(USER_BUILD)/tcc.elf: $(USER_BUILD)/crt0.o $(TCC_BUILD)/tcc.o $(USER_LIBC) user/linker.ld
 	$(LD) $(USER_LDFLAGS) -o $@ $(USER_BUILD)/crt0.o $(TCC_BUILD)/tcc.o $(USER_LIBC)
@@ -200,7 +232,20 @@ $(TCC_BUILD)/libtcc1.a: $(TCC_SRC)/.patched
 	@rm -f $@
 	$(AR) rcs $@ $(TCC_BUILD)/alloca86.o
 
-tcc: $(USER_BUILD)/tcc.elf $(TCC_BUILD)/libtcc1.a
+# x86-64 프로그램을 만드는 x86-64 tcc (64-4). 대상은 config.h가 컴파일러의 아키텍처를 따라 고름
+$(TCC_BUILD)/tcc64.o: $(TCC_SRC)/.patched ports/tcc/config.h
+	$(CC) $(USER64_CFLAGS) $(TCC_CFLAGS) -c $(TCC_SRC)/tcc.c -o $@
+
+$(USER64_BUILD)/tcc.elf: $(USER64_BUILD)/crt0.o $(TCC_BUILD)/tcc64.o $(USER64_LIBC) user/linker.ld
+	$(LD) $(USER64_LDFLAGS) -o $@ $(USER64_BUILD)/crt0.o $(TCC_BUILD)/tcc64.o $(USER64_LIBC)
+
+$(TCC_BUILD)/lib64/libtcc1.a: $(TCC_SRC)/.patched
+	@mkdir -p $(@D)
+	$(CC) -m64 -c $(TCC_SRC)/lib/alloca86_64.S -o $(@D)/alloca86_64.o
+	@rm -f $@
+	$(AR) rcs $@ $(@D)/alloca86_64.o
+
+tcc: $(USER_BUILD)/tcc.elf $(TCC_BUILD)/libtcc1.a $(USER64_BUILD)/tcc.elf $(TCC_BUILD)/lib64/libtcc1.a
 
 # ---- Linux 프로그램 (ROADMAP 10): musl로 정적 빌드한 i386 ELF를 수정 없이 실행 ----
 # musl 공식 릴리스를 받아 호스트 gcc -m32로 libc.a를 만들고 build/musl/sysroot에 설치.
@@ -496,14 +541,16 @@ TCC_FILES = $(USER_BUILD)/tcc.elf $(TCC_BUILD)/libtcc1.a $(TCC_HEADERS:%=$(TCC_S
 # 각 디렉터리의 Makefile은 ports/selfhost/*.mk
 TCC_SELFHOST_SRCS = tcc.c tcc.h libtcc.c libtcc.h tccpp.c tccgen.c tccelf.c tccasm.c \
                     tccrun.c tcctools.c tcctok.h elf.h stab.h stab.def \
-                    i386-gen.c i386-link.c i386-asm.c i386-asm.h i386-tok.h
+                    i386-gen.c i386-link.c i386-asm.c i386-asm.h i386-tok.h \
+                    x86_64-gen.c x86_64-link.c x86_64-asm.h
 LIBC_SRC_FILES    = $(wildcard user/lib/*.c user/lib/*.S user/lib/*.h) user/crt0.S
-SRC_FILES = /usr/src/Makefile ports/selfhost/Makefile \
+SRC_FILES = /usr/src/Makefile ports/selfhost/Makefile /usr/src/arch.mk ports/selfhost/arch-i386.mk \
             /usr/src/libc/Makefile ports/selfhost/libc.mk \
             $(foreach f,$(LIBC_SRC_FILES),/usr/src/libc/$(notdir $(f)) $(f)) \
             /usr/src/tcc/Makefile ports/selfhost/tcc.mk \
             /usr/src/tcc/config.h ports/tcc/config.h \
             /usr/src/tcc/alloca86.S $(TCC_SRC)/lib/alloca86.S \
+            /usr/src/tcc/alloca86_64.S $(TCC_SRC)/lib/alloca86_64.S \
             $(foreach f,$(TCC_SELFHOST_SRCS),/usr/src/tcc/$(f) $(TCC_SRC)/$(f)) \
             $(foreach h,$(TCC_HEADERS),/usr/src/tcc/include/$(h) $(TCC_SRC)/include/$(h))
 SRC_DEPS  = $(filter-out /%,$(SRC_FILES))
@@ -543,10 +590,22 @@ $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel-boot.el
 	dd if=$(BUILD)/kernel-boot.elf of=$@ bs=512 seek=$(KERNEL_LBA) conv=notrunc
 	python3 tools/fsadd.py $@ $(IMG_FILES)
 
-# x86-64 커널로 부팅하는 이미지: os.img(같은 파일 시스템)에서 커널 자리만 바꿈
-$(BUILD)/os64.img: $(BUILD)/os.img $(KERNEL64_BUILD)/kernel-boot.elf
+# x86-64 시스템: os.img의 파일 시스템에서 커널과 유저 공간을 64비트로 바꾼 것 (64-4).
+#   /bin        x86-64 프로그램과 tcc (/bin/i386-tcc: `tcc -m32`가 부르는 것)
+#   /bin32      i386 프로그램과 tcc (compat 모드 시험용)
+#   /usr/lib64  x86-64 libc.a·crt0.o·tcc/ (i386 것은 os.img처럼 /usr/lib)
+#   /usr/src    둘 다 빌드: make, make ARCH=i386
+USER64_FILES = $(foreach p,$(USER_PROGS) tcc,/bin/$(p) $(USER64_BUILD)/$(p).elf /bin32/$(p) $(USER_BUILD)/$(p).elf) \
+               /bin/i386-tcc $(USER_BUILD)/tcc.elf \
+               /usr/lib64/libc.a $(USER64_LIBC) /usr/lib64/crt0.o $(USER64_BUILD)/crt0.o \
+               /usr/lib64/tcc/libtcc1.a $(TCC_BUILD)/lib64/libtcc1.a \
+               $(foreach h,$(TCC_HEADERS),/usr/lib64/tcc/include/$(h) $(TCC_SRC)/include/$(h)) \
+               /usr/src/arch.mk ports/selfhost/arch-x86_64.mk
+
+$(BUILD)/os64.img: $(BUILD)/os.img $(KERNEL64_BUILD)/kernel-boot.elf $(filter-out /%,$(USER64_FILES))
 	cp $(BUILD)/os.img $@
 	dd if=$(KERNEL64_BUILD)/kernel-boot.elf of=$@ bs=512 seek=$(KERNEL_LBA) conv=notrunc
+	python3 tools/fsadd.py $@ $(USER64_FILES)
 
 # ---- Run / debug ----
 

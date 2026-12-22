@@ -3,6 +3,8 @@
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <inttypes.h>
 #include <stdbool.h>
@@ -233,9 +235,9 @@ static void test_numbers(void)
     check("strtol base 36", strtol("zz", NULL, 36) == 1295);
     check("strtol \"0x\" alone", strtol("0xg", &end, 16) == 0 && *end == 'x');
     errno = 0;
-    check("strtol overflow", strtol("99999999999", NULL, 10) == LONG_MAX && errno == ERANGE);
+    check("strtol overflow", strtol("99999999999999999999", NULL, 10) == LONG_MAX && errno == ERANGE);
     errno = 0;
-    check("strtol underflow", strtol("-99999999999", NULL, 10) == LONG_MIN && errno == ERANGE);
+    check("strtol underflow", strtol("-99999999999999999999", NULL, 10) == LONG_MIN && errno == ERANGE);
     check("strtoul -1", strtoul("-1", NULL, 10) == ULONG_MAX);
     check("strtoul 0xFFFFFFFF", strtoul("0xFFFFFFFF", NULL, 16) == 0xFFFFFFFFul);
     check("strtoll", strtoll("-9223372036854775808", NULL, 10) == LLONG_MIN);
@@ -261,6 +263,10 @@ static void test_numbers(void)
     errno = 0;
     check("strtod overflow", strtod("1e999", NULL) == HUGE_VAL && errno == ERANGE);
     check("atof", atof("  42.25xyz") == 42.25);
+    check("strtold: more than 19 digits", strtold("18446744073709551616", NULL) == 4294967296.0L * 4294967296.0L &&
+                                          strtold("0.12500000000000000000000", NULL) == 0.125L &&
+                                          strtold("184467440737095516160000000000", NULL) ==
+                                          4294967296.0L * 4294967296.0L * 1e10L);
 
     /* 64-bit division runtime */
     volatile unsigned long long a = 0xFFFFFFFFFFFFFFFFULL, b = 10;
@@ -413,6 +419,101 @@ static void test_math(void)
     check("isnan/isinf/isfinite", isnan(NAN) && isinf(-HUGE_VAL) && isfinite(1.0) && !isfinite(NAN));
 }
 
+/*
+ * What differs between i386 and x86-64: the width of long and pointers, and
+ * arguments in registers. Compiled by gcc on the host and by tcc inside.
+ */
+typedef struct { long a, b, c; } big_t;
+typedef struct { double x; int n; } pair_t;
+
+/* fmt: i int, l long, L long long, d double, D long double, p pointer, B big_t, P pair_t. */
+static long double add_up(const char *fmt, ...)
+{
+    long double sum = 0;
+    va_list ap, copy;
+
+    va_start(ap, fmt);
+    va_copy(copy, ap);
+
+    for (int pass = 0; pass < 2; pass++)
+    {
+        va_list *from = pass ? &copy : &ap;
+
+        for (const char *f = fmt; *f; f++)
+        {
+            switch (*f)
+            {
+                case 'i': sum += va_arg(*from, int); break;
+                case 'l': sum += va_arg(*from, long); break;
+                case 'L': sum += va_arg(*from, long long); break;
+                case 'd': sum += va_arg(*from, double); break;
+                case 'D': sum += va_arg(*from, long double); break;
+                case 'p': sum += *va_arg(*from, int *); break;
+                case 'B': { big_t b = va_arg(*from, big_t); sum += b.a + b.b + b.c; break; }
+                case 'P': { pair_t p = va_arg(*from, pair_t); sum += p.x + p.n; break; }
+            }
+        }
+    }
+
+    va_end(copy);
+    va_end(ap);
+
+    return sum;
+}
+
+static void test_abi(void)
+{
+    int five = 5;
+    big_t big = { 100, 200, 300 };
+    pair_t pair = { 0.5, 7 };
+
+    check("sizes", sizeof(long) == sizeof(void *) && sizeof(size_t) == sizeof(long) &&
+                   sizeof(ssize_t) == sizeof(long) && sizeof(uintptr_t) == sizeof(void *) &&
+                   sizeof(int64_t) == 8 && sizeof(LONG_MAX) == sizeof(long));
+    check("varargs: more than fit in registers",
+          add_up("iiiiiiiiii", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == 110 &&
+          add_up("dddddddddd", 1., 2., 3., 4., 5., 6., 7., 8., 9., 10.) == 110);
+    check("varargs: kinds mixed",
+          add_up("idlDLpidDdld", 1, 0.5, 2l, 0.25L, 3ll, &five, -1, 1.5, 2.25L, 4.0, -7l, 8.0) == 39);
+    check("varargs: structs", add_up("iBdPi", 1, big, 0.25, pair, 2) == 1221.5L);
+
+    char buf[128];
+
+    snprintf(buf, sizeof(buf), "%d %s %ld %f %zu %Lg %c %lld %x %.1f", -1, "two", 3l, 4.5,
+             (size_t)5, 6.25L, '7', 8ll, 9u, 10.5);
+    check("printf: many arguments", strcmp(buf, "-1 two 3 4.500000 5 6.25 7 8 9 10.5") == 0);
+
+    check("printf %ld at the limits", fmt_is(sizeof(long) == 8 ? "9223372036854775807" : "2147483647", "%ld", LONG_MAX) &&
+                                      fmt_is(sizeof(long) == 8 ? "ffffffffffffffff" : "ffffffff", "%lx", ULONG_MAX) &&
+                                      fmt_is(sizeof(long) == 8 ? "18446744073709551615" : "4294967295", "%zu", SIZE_MAX));
+    check("PRId64, PRIuPTR", fmt_is("-5000000000 7", "%" PRId64 " %" PRIuPTR, (int64_t)-5000000000, (uintptr_t)7));
+
+    long back = 0, x = LONG_MIN + 5;
+    void *ptr = 0;
+
+    snprintf(buf, sizeof(buf), "%ld %p", x, (void *)&back);
+    check("long and pointer printed and read back", sscanf(buf, "%ld %p", &back, &ptr) == 2 && back == x &&
+                                                    ptr == &back);
+    check("strtol round trip", strtol(buf, NULL, 10) == x);
+
+    int aligned = 1;
+
+    for (int i = 1; i < 60; i++)
+        aligned &= (uintptr_t)malloc(i) % (2 * sizeof(void *)) == 0;
+
+    check("malloc alignment", aligned);
+
+    /* unsigned 64-bit <-> floating point, above 2^63 */
+    volatile unsigned long long u = 0xC000000000000000ull;
+    volatile double d = (double)u;
+    volatile float fl = (float)u;
+    volatile long double ld = u;
+
+    check("u64 to floating point", d == 13835058055282163712.0 && fl == d && ld == d);
+    check("floating point to u64", (unsigned long long)d == u && (unsigned long long)fl == u &&
+                                   (unsigned long long)ld == u);
+}
+
 int main(void)
 {
     test_errno();
@@ -424,6 +525,7 @@ int main(void)
     test_setjmp();
     test_env_misc();
     test_math();
+    test_abi();
 
     printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
 

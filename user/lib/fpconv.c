@@ -1,5 +1,5 @@
 /*
- * Floating point <-> 64-bit integer runtime for i386 (libgcc's names).
+ * Floating point <-> 64-bit integer runtime (libgcc's names).
  * gcc -m32 calls the unsigned ones; tcc calls all of them, for every
  * float -> integer conversion (also to int). They live in libc so
  * programs from either compiler link against the same copy (tcc's

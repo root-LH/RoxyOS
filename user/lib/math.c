@@ -192,13 +192,13 @@ double fmod(double x, double y)
     long double r, lx = x, ly = y;
 
     /* st0 = x, st1 = y. fprem reduces partially; repeat until C2
-       (-> PF after sahf) clears. */
+       (bit 10 of the status word) clears. */
     __asm__("fldt %2\n\t"
             "fldt %1\n\t"
             "1: fprem\n\t"
             "fnstsw %%ax\n\t"
-            "sahf\n\t"
-            "jp 1b\n\t"
+            "testl $0x400, %%eax\n\t"
+            "jnz 1b\n\t"
             "fstp %%st(1)\n\t"
             "fstpt %0"
             : "=m"(r) : "m"(lx), "m"(ly) : "eax", "cc");

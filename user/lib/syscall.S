@@ -1,21 +1,47 @@
 /*
- * int 0x80 wrappers (cdecl). eax = syscall number (kernel/include/uapi/sysnum.h:
- * Linux i386 numbers, RoxyOS-only calls from SYS_ROXY_BASE),
- * ebx/ecx/edx = arguments, result in eax. ebx is callee-saved in the i386
- * ABI, so it is saved around the trap (the arguments are then at 8(%esp)).
- * Every wrapper loads all three argument registers; the kernel ignores the
+ * System call wrappers. The numbers are Linux's: sysnum.h for i386,
+ * sysnum64.h for x86-64 (kernel/include/uapi); the RoxyOS-only calls, from
+ * SYS_ROXY_BASE, are the same in both.
+ *
+ * i386: int 0x80, eax = number, ebx/ecx/edx = arguments, result in eax.
+ * ebx is callee-saved in the C ABI, so it is saved around the trap (the
+ * arguments are then at 8(%esp)).
+ * x86-64: syscall, rax = number, rdi/rsi/rdx/r10/r8/r9 = arguments, result
+ * in rax; rcx and r11 are lost. That is where a C call has its arguments
+ * already, but for the fourth (rcx).
+ * Every wrapper loads all the argument registers; the kernel ignores the
  * ones a call does not take.
  *
  * The kernel reports failure as -errno (-4095..-1). SYSCALL turns that into
- * the C convention: errno = code, return -1. SYSCALL_RAW passes eax through
- * for calls that cannot fail and whose result may look negative (times).
+ * the C convention: errno = code, return -1. SYSCALL_RAW passes the result
+ * through for calls that cannot fail and whose result may look negative
+ * (times).
  *
  * GNU as syntax, run through the C preprocessor: gcc builds it on the host
- * and tcc inside RoxyOS (the self-hosted libc, /usr/src/libc; sysnum.h is
- * installed in /usr/include).
+ * and tcc inside RoxyOS (the self-hosted libc, /usr/src/libc; the headers
+ * are installed in /usr/include).
  */
 
 #include "sysnum.h"
+
+#ifdef __x86_64__
+
+#include "sysnum64.h"
+
+#define NR(call) SYS64_##call
+
+#define TRAP(nr) \
+    mov %rcx, %r10; \
+    mov $(nr), %eax; \
+    syscall
+
+#define CHECK_ERROR \
+    cmp $-4095, %rax; \
+    jae __syscall_error
+
+#else
+
+#define NR(call) SYS_##call
 
 #define TRAP(nr) \
     push %ebx; \
@@ -26,13 +52,18 @@
     int $0x80; \
     pop %ebx
 
+#define CHECK_ERROR \
+    cmp $-4095, %eax; \
+    jae __syscall_error
+
+#endif
+
 #define SYSCALL(name, nr) \
     .globl name; \
     .type name, @function; \
 name: \
     TRAP(nr); \
-    cmp $-4095, %eax; \
-    jae __syscall_error; \
+    CHECK_ERROR; \
     ret
 
 #define SYSCALL_RAW(name, nr) \
@@ -47,51 +78,98 @@ name: \
 /* eax = -errno: errno = code, return -1 */
 __syscall_error:
     neg %eax
+#ifdef __x86_64__
+    mov %eax, errno(%rip)
+    mov $-1, %rax
+#else
     mov %eax, errno
     mov $-1, %eax
+#endif
     ret
 
-/* Linux i386 calls */
-SYSCALL(write,       SYS_WRITE)      /* fd, buf, len */
-SYSCALL(open,        SYS_OPEN)       /* path, flags, mode */
-SYSCALL(read,        SYS_READ)       /* fd, buf, len */
-SYSCALL(close,       SYS_CLOSE)      /* fd */
-SYSCALL_RAW(_exit,   SYS_EXIT)       /* code (does not return) */
-SYSCALL(fork,        SYS_FORK)
-SYSCALL(execve,      SYS_EXECVE)     /* path, argv, envp */
-SYSCALL(waitpid,     SYS_WAITPID)    /* pid, &status, options */
-SYSCALL_RAW(getpid,  SYS_GETPID)
-SYSCALL_RAW(__brk,   SYS_BRK)        /* addr -> break after the call (lib/malloc.c sbrk) */
-SYSCALL(lseek,       SYS_LSEEK)      /* fd, offset, whence */
-SYSCALL(stat,        SYS_STAT)       /* path, &st */
-SYSCALL(fstat,       SYS_FSTAT)      /* fd, &st */
-SYSCALL(kill,        SYS_KILL)       /* pid, sig */
-SYSCALL(sched_yield, SYS_SCHED_YIELD)
-SYSCALL(mkdir,       SYS_MKDIR)      /* path, mode */
-SYSCALL(unlink,      SYS_UNLINK)     /* path */
-SYSCALL(rmdir,       SYS_RMDIR)      /* path */
-SYSCALL(rename,      SYS_RENAME)     /* old, new */
-SYSCALL(chdir,       SYS_CHDIR)      /* path */
-SYSCALL(__getcwd,    SYS_GETCWD)     /* buf, size -> length with the NUL */
-SYSCALL(getdents64,  SYS_GETDENTS64) /* fd, buf, size -> bytes, 0 at the end */
-SYSCALL(dup,         SYS_DUP)        /* fd */
-SYSCALL(dup2,        SYS_DUP2)       /* fd, newfd */
-SYSCALL(pipe,        SYS_PIPE)       /* int fds[2] */
-SYSCALL_RAW(__time,  SYS_TIME)       /* &t or 0 -> seconds since 1970 */
-SYSCALL(setpgid,     SYS_SETPGID)    /* pid, pgid (0 = self / own pid) */
-SYSCALL(getpgid,     SYS_GETPGID)    /* pid (0 = self) */
-SYSCALL(socketcall,  SYS_SOCKETCALL) /* SOCKOP_*, args[] (lib/socket.c) */
-SYSCALL(poll,        SYS_POLL)       /* fds, nfds, timeout_ms -> ready count */
-SYSCALL(fcntl,       SYS_FCNTL)      /* fd, F_*, arg */
-SYSCALL(ioctl,       SYS_IOCTL)      /* fd, request, arg */
-SYSCALL(pause,       SYS_PAUSE)      /* -> -1, errno EINTR after a handler */
-SYSCALL_RAW(alarm,   SYS_ALARM)      /* seconds -> seconds left on the old alarm */
+/* Linux calls */
+SYSCALL(write,       NR(WRITE))      /* fd, buf, len */
+SYSCALL(open,        NR(OPEN))       /* path, flags, mode */
+SYSCALL(read,        NR(READ))       /* fd, buf, len */
+SYSCALL(close,       NR(CLOSE))      /* fd */
+SYSCALL_RAW(_exit,   NR(EXIT))       /* code (does not return) */
+SYSCALL(fork,        NR(FORK))
+SYSCALL(execve,      NR(EXECVE))     /* path, argv, envp */
+SYSCALL_RAW(getpid,  NR(GETPID))
+SYSCALL_RAW(__brk,   NR(BRK))        /* addr -> break after the call (lib/malloc.c sbrk) */
+SYSCALL(lseek,       NR(LSEEK))      /* fd, offset, whence */
+SYSCALL(stat,        NR(STAT))       /* path, &st */
+SYSCALL(fstat,       NR(FSTAT))      /* fd, &st */
+SYSCALL(kill,        NR(KILL))       /* pid, sig */
+SYSCALL(sched_yield, NR(SCHED_YIELD))
+SYSCALL(mkdir,       NR(MKDIR))      /* path, mode */
+SYSCALL(unlink,      NR(UNLINK))     /* path */
+SYSCALL(rmdir,       NR(RMDIR))      /* path */
+SYSCALL(rename,      NR(RENAME))     /* old, new */
+SYSCALL(chdir,       NR(CHDIR))      /* path */
+SYSCALL(__getcwd,    NR(GETCWD))     /* buf, size -> length with the NUL */
+SYSCALL(getdents64,  NR(GETDENTS64)) /* fd, buf, size -> bytes, 0 at the end */
+SYSCALL(dup,         NR(DUP))        /* fd */
+SYSCALL(dup2,        NR(DUP2))       /* fd, newfd */
+SYSCALL(pipe,        NR(PIPE))       /* int fds[2] */
+SYSCALL_RAW(__time,  NR(TIME))       /* &t or 0 -> seconds since 1970 */
+SYSCALL(setpgid,     NR(SETPGID))    /* pid, pgid (0 = self / own pid) */
+SYSCALL(getpgid,     NR(GETPGID))    /* pid (0 = self) */
+SYSCALL(poll,        NR(POLL))       /* fds, nfds, timeout_ms -> ready count */
+SYSCALL(fcntl,       NR(FCNTL))      /* fd, F_*, arg */
+SYSCALL(ioctl,       NR(IOCTL))      /* fd, request, arg */
+SYSCALL(pause,       NR(PAUSE))      /* -> -1, errno EINTR after a handler */
+SYSCALL_RAW(alarm,   NR(ALARM))      /* seconds -> seconds left on the old alarm */
+
+#ifdef __x86_64__
+
+/* waitpid(pid, &status, options) = wait4(pid, &status, options, NULL) */
+    .globl waitpid
+    .type waitpid, @function
+waitpid:
+    xor %ecx, %ecx
+    TRAP(NR(WAIT4))
+    CHECK_ERROR
+    ret
+
+/* Sockets have calls of their own; i386 goes through socketcall (lib/socket.c). */
+SYSCALL(socket,      NR(SOCKET))
+SYSCALL(bind,        NR(BIND))
+SYSCALL(connect,     NR(CONNECT))
+SYSCALL(listen,      NR(LISTEN))
+SYSCALL(accept,      NR(ACCEPT))
+SYSCALL(sendto,      NR(SENDTO))
+SYSCALL(recvfrom,    NR(RECVFROM))
+SYSCALL(shutdown,    NR(SHUTDOWN))
+SYSCALL(getsockname, NR(GETSOCKNAME))
+SYSCALL(getpeername, NR(GETPEERNAME))
+SYSCALL(setsockopt,  NR(SETSOCKOPT))
+SYSCALL(getsockopt,  NR(GETSOCKOPT))
+
+#else
+
+SYSCALL(waitpid,     NR(WAITPID))    /* pid, &status, options */
+SYSCALL(socketcall,  NR(SOCKETCALL)) /* SOCKOP_*, args[] (lib/socket.c) */
+
+#endif
 
 /*
- * __syscall4(nr, a, b, c, d): a call with four arguments (ebx, ecx, edx,
- * esi), the result as the kernel gives it (-errno on failure). Used by
- * lib/signal.c for rt_sigaction and friends.
+ * __syscall4(nr, a, b, c, d): a call with four arguments, the result as
+ * the kernel gives it (-errno on failure). Used by lib/signal.c for
+ * rt_sigaction and friends.
  */
+#ifdef __x86_64__
+    .globl __syscall4
+    .type __syscall4, @function
+__syscall4:
+    mov %rdi, %rax
+    mov %rsi, %rdi
+    mov %rdx, %rsi
+    mov %rcx, %rdx
+    mov %r8, %r10
+    syscall
+    ret
+#else
     .globl __syscall4
     .type __syscall4, @function
 __syscall4:
@@ -106,12 +184,24 @@ __syscall4:
     pop %esi
     pop %ebx
     ret
+#endif
 
 /*
  * Where a signal handler returns to (sa_restorer, set by sigaction): the
  * kernel's signal frame is just above. Without SA_SIGINFO the signal
- * number is still on the stack.
+ * number is still on the stack. x86-64 has rt frames only, so there the
+ * two are the same.
  */
+#ifdef __x86_64__
+    .globl __sig_restore
+    .type __sig_restore, @function
+    .globl __sig_restore_rt
+    .type __sig_restore_rt, @function
+__sig_restore:
+__sig_restore_rt:
+    mov $NR(RT_SIGRETURN), %eax
+    syscall
+#else
     .globl __sig_restore
     .type __sig_restore, @function
 __sig_restore:
@@ -124,6 +214,7 @@ __sig_restore:
 __sig_restore_rt:
     mov $SYS_RT_SIGRETURN, %eax
     int $0x80
+#endif
 
 /* RoxyOS-only calls */
 SYSCALL(sys_sleep,   SYS_ROXY_SLEEP)      /* milliseconds */

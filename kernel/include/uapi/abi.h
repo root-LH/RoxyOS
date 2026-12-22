@@ -5,23 +5,25 @@
  * Kernel <-> user ABI, shared by the kernel and user/ (libc).
  * Plain C types only: this header is compiled on both sides.
  *
- * System calls: int 0x80, eax = number (sysnum.h), args in ebx, ecx, edx.
- * The result comes back in eax. Numbers, structures and flag values
- * follow Linux i386, so static Linux programs can run (ROADMAP 10). On failure it is -errno (one of the E*
- * codes below, -4095..-1); the libc wrappers turn that into -1 and set
- * errno, so user code still checks for -1.
+ * System calls of i386 programs: int 0x80, eax = number (sysnum.h), args in
+ * ebx, ecx, edx, esi, edi, ebp, the result in eax. Of x86-64 programs: the
+ * syscall instruction, rax = number (sysnum64.h), args in rdi, rsi, rdx,
+ * r10, r8, r9, the result in rax. Numbers, structures and flag values
+ * follow Linux, so its programs can run (ROADMAP 10). On failure the
+ * result is -errno (one of the E* codes below, -4095..-1); the libc
+ * wrappers turn that into -1 and set errno, so user code still checks for -1.
  */
 
 #include "sysnum.h"   /* SYS_* numbers (Linux i386 where Linux has the call) */
 
 /*
- * Fields whose width is the ABI's, not the compiler's. User programs are
- * i386: long and pointers are 32 bits, and they see these as plain long,
- * unsigned long and pointer types. The x86-64 kernel (__KERNEL__) builds
- * the same structures with those ia32 widths, because what an ia32
- * process reads and writes is the only user ABI it serves so far (ROADMAP
- * 64-2); a pointer is then a 32-bit user address. 64-3 adds the x86-64
- * layouts beside these.
+ * Fields whose width is the ABI's, not the compiler's. User programs see
+ * these as plain long, unsigned long and pointer types: 32 bits in an i386
+ * program, 64 in an x86-64 one, which with the x86-64 cases below gives
+ * each its own Linux layout. In the x86-64 kernel (__KERNEL__) this header
+ * describes the ia32 side, so it builds the same structures with ia32
+ * widths (a pointer is then a 32-bit user address); the x86-64 layouts it
+ * converts from and to are in abi64.h.
  */
 #if defined(__KERNEL__) && defined(__x86_64__)
 typedef int             __abi_long;
@@ -190,7 +192,7 @@ struct pollfd
 #define WCONT_STATUS       0xFFFF  /* WCONTINUED: the child was continued */
 
 /*
- * stat(): Linux i386 struct stat (the one of system calls 106/108). The
+ * stat(): Linux's struct stat (i386: the one of system calls 106/108). The
  * type is in st_mode & S_IFMT. There are no owners or permissions: uid
  * and gid are 0 and the permission bits are fixed per type (0755 for
  * files and directories, 0666 for devices, 0600 for pipes and sockets).
@@ -209,6 +211,30 @@ struct pollfd
 #define S_ISFIFO(m) (((m) & S_IFMT) == S_IFIFO)
 #define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
 
+#if defined(__x86_64__) && !defined(__KERNEL__)
+/* Linux x86-64's (struct stat_n64 in the kernel's abi64.h): the same fields in another order. */
+struct stat
+{
+    unsigned long  st_dev;
+    unsigned long  st_ino;
+    unsigned long  st_nlink;
+    unsigned int   st_mode;
+    unsigned int   st_uid;
+    unsigned int   st_gid;
+    unsigned int   __pad0;
+    unsigned long  st_rdev;
+    unsigned long  st_size;
+    unsigned long  st_blksize;
+    unsigned long  st_blocks;
+    long           st_atime;
+    unsigned long  st_atime_nsec;
+    long           st_mtime;
+    unsigned long  st_mtime_nsec;
+    long           st_ctime;
+    unsigned long  st_ctime_nsec;
+    long           __unused[3];
+};
+#else
 struct stat
 {
     __abi_ulong    st_dev;          /* which mounted file system (0 = pipe, socket) */
@@ -230,6 +256,7 @@ struct stat
     __abi_ulong    __unused4;
     __abi_ulong    __unused5;
 };
+#endif
 
 /*
  * stat64/lstat64/fstat64/fstatat64 (195/196/197/300): Linux i386 struct
@@ -333,7 +360,7 @@ struct linux_timeval
 #define UTIME_NOW   0x3fffffff
 #define UTIME_OMIT  0x3ffffffe
 
-/* sysinfo(): Linux i386 layout (64 bytes). Sizes in mem_unit bytes. */
+/* sysinfo(): Linux layout (64 bytes, 112 on x86-64). Sizes in mem_unit bytes. */
 struct linux_sysinfo
 {
     __abi_long uptime;                /* seconds since boot */
@@ -349,7 +376,7 @@ struct linux_sysinfo
     __abi_ulong totalhigh;
     __abi_ulong freehigh;
     unsigned int mem_unit;
-    char reserved[8];
+    char reserved[20 - 2 * sizeof(__abi_long) - sizeof(int)];    /* 8 bytes, none on x86-64 */
 };
 
 /* setitimer(): the time left and the period (0 = once), 1 ms steps. */
@@ -437,7 +464,7 @@ struct linux_dirent64
 struct iovec
 {
     __abi_uptr iov_base;
-    unsigned int iov_len;
+    __abi_ulong iov_len;
 };
 
 #define IOV_MAX 1024
@@ -803,7 +830,7 @@ typedef struct
     int si_code;
     union
     {
-        int _pad[29];
+        int _pad[sizeof(__abi_long) == 8 ? 28 : 29];     /* x86-64: the union starts at 16, not 12 */
         struct { int pid; unsigned int uid; } _kill;
         struct { int pid; unsigned int uid; union { int sival_int; __abi_uptr sival_ptr; } value; } _rt;
         struct { int pid; unsigned int uid; int status; __abi_long utime, stime; } _chld;
@@ -819,9 +846,21 @@ typedef struct
 
 /*
  * The registers when the signal came, in the signal frame (Linux i386
- * struct sigcontext). sigreturn takes them back from here: a handler may
- * change them (eip, eax, ...); segment registers must stay user ones.
+ * or x86-64 struct sigcontext). sigreturn takes them back from here: a
+ * handler may change them (eip, eax, ...); segment registers must stay
+ * user ones.
  */
+#if defined(__x86_64__) && !defined(__KERNEL__)
+struct sigcontext
+{
+    unsigned long r8, r9, r10, r11, r12, r13, r14, r15;
+    unsigned long rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, eflags;
+    unsigned short cs, gs, fs, ss;
+    unsigned long err, trapno, oldmask, cr2;
+    unsigned long fpstate;  /* address of the saved FPU state (fxsave image), 0 = none */
+    unsigned long reserved[8];
+};
+#else
 struct sigcontext
 {
     unsigned int gs, fs, es, ds;
@@ -831,6 +870,7 @@ struct sigcontext
     unsigned int oldmask;   /* signals 1~32 blocked before the handler */
     unsigned int cr2;       /* faulting address (page fault) */
 };
+#endif
 
 /*
  * sigaltstack(186): a stack for handlers set with SA_ONSTACK, per thread.
@@ -844,7 +884,7 @@ typedef struct
 {
     __abi_uptr ss_sp;
     int ss_flags;           /* SS_ONSTACK (read only), SS_DISABLE */
-    unsigned int ss_size;
+    __abi_ulong ss_size;
 } stack_t;
 
 #define SS_ONSTACK    1
@@ -853,7 +893,7 @@ typedef struct
 #define MINSIGSTKSZ   2048
 #define SIGSTKSZ      8192
 
-/* The third argument of a SA_SIGINFO handler (Linux i386 struct ucontext). */
+/* The third argument of a SA_SIGINFO handler (Linux struct ucontext). */
 struct ucontext_k
 {
     __abi_ulong uc_flags;

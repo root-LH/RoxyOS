@@ -41,4 +41,19 @@ static inline uint32_t inl(uint16_t port)
     return value;
 }
 
+/*
+ * count 16-bit words from / to one port with a single instruction. Under
+ * KVM each port instruction leaves the virtual machine, so a disk sector
+ * read word by word costs 256 exits instead of one.
+ */
+static inline void insw(uint16_t port, void *buf, size_t count)
+{
+    asm volatile("cld; rep insw" : "+D"(buf), "+c"(count) : "d"(port) : "memory", "cc");
+}
+
+static inline void outsw(uint16_t port, const void *buf, size_t count)
+{
+    asm volatile("cld; rep outsw" : "+S"(buf), "+c"(count) : "d"(port) : "memory", "cc");
+}
+
 #endif

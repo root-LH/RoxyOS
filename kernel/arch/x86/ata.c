@@ -162,8 +162,7 @@ static void ata_identify(void)
     if (inb(ATA_STATUS) == 0 || ata_wait_drq() != 0)
         return;
 
-    for (int i = 0; i < 256; i++)
-        id[i] = inw(ATA_DATA);
+    insw(ATA_DATA, id, 256);
 
     /* Words 60-61: total user-addressable sectors (LBA28). */
     ata_sectors = id[60] | ((uint32_t)id[61] << 16);
@@ -240,8 +239,8 @@ int ata_read_sectors(uint32_t lba, uint32_t count, void *buffer)
         if (ata_wait_irq() != 0 || ata_wait_drq() != 0)
             goto out;
 
-        for (int i = 0; i < 256; i++)
-            *buf++ = inw(ATA_DATA);
+        insw(ATA_DATA, buf, 256);
+        buf += 256;
 
         /* Give the status register 400 ns to show the next sector's state. */
         ata_delay();
@@ -282,8 +281,8 @@ int ata_write_sectors(uint32_t lba, uint32_t count, const void *buffer)
         if (ata_wait_drq() != 0)
             goto out;
 
-        for (int i = 0; i < 256; i++)
-            outw(ATA_DATA, *buf++);
+        outsw(ATA_DATA, buf, 256);
+        buf += 256;
 
         ata_delay();
 

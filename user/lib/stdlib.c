@@ -640,11 +640,15 @@ unsigned int sleep(unsigned int seconds)
     if (sys_sleep((int)(seconds * 1000)) == 0)
         return 0;
 
-    /* Cut short by a signal handler: the seconds left, rounded up. */
+    /*
+     * Cut short by a signal handler: the seconds left, to the nearest one.
+     * Rounding up (or down) would turn a millisecond more (or less) than
+     * whole seconds into a second of difference.
+     */
     unsigned int slept = uptime_ms() - start;
     unsigned int total = seconds * 1000;
 
-    return slept >= total ? 0 : (total - slept + 999) / 1000;
+    return slept >= total ? 0 : (total - slept + 500) / 1000;
 }
 
 int msleep(unsigned int ms)

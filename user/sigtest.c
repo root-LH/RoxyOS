@@ -145,6 +145,11 @@ int main(void)
     alarm(1);
     check("sleep(3) cut short: 2 s left", sleep(3) == 2);
 
+    /* The alarm need not be a whole number of seconds into the sleep: 2.05 s left is 2. */
+    alarm(1);
+    msleep(50);
+    check("sleep(3) cut short: 2.05 s left -> 2", sleep(3) == 2);
+
     /* SIGCHLD with the child's exit code. */
     hits = 0;
     memset(&sa, 0, sizeof(sa));

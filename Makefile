@@ -124,7 +124,7 @@ else
 QEMU_FLAGS += -nic none
 endif
 
-.PHONY: all user user64 tcc linux linux64 busybox run debug gdb run64 debug64 gdb64 clean
+.PHONY: all user user64 tcc linux linux64 busybox run debug gdb run64 debug64 gdb64 clean distclean
 
 all: $(BUILD)/os.img $(BUILD)/os64.img
 
@@ -194,9 +194,19 @@ user: $(USER_ELFS) user64
 
 user64: $(USER64_ELFS)
 
+# ---- 외부 소스 (tcc, musl, busybox) ----
+# 받은 파일과 빌드 결과는 make clean이 남김 (지우는 것은 make distclean). musl과 busybox는 호스트의
+# 임시 디렉터리에서 병렬로 빌드하고 결과만 build/로 가져옴: WSL에서 /mnt/d에 작은 파일 수천 개를
+# 쓰는 것보다 5배 넘게 빠름. 하위 make는 이 make의 플래그(-n, -j)를 물려받지 않음
+PORT_JOBS ?= $(shell nproc)
+PORT_MAKE  = env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL make -j$(PORT_JOBS)
+FETCH      = curl -fsSL --retry 3
+# 임시 디렉터리 $$T (끝나면 지움)
+PORT_TMP   = set -e; T=$$(mktemp -d); trap 'rm -rf -- "$${T:?}"' EXIT; trap 'exit 1' INT TERM
+
 # ---- TinyCC (OS 안에서 쓰는 C 컴파일러, ROADMAP 6.5 D) ----
 # 공식 릴리스를 받아서 ports/tcc/roxyos.patch를 적용하고, 우리 libc로 크로스 빌드 → /bin/tcc
-# 설정은 ports/tcc/config.h (./configure 대신). 받은 파일은 build/tcc에 있음 (make clean이면 다시 받음)
+# 설정은 ports/tcc/config.h (./configure 대신). 받은 파일은 build/tcc에 있음 (make distclean이면 다시 받음)
 TCC_VERSION = 0.9.27
 TCC_TARBALL = tcc-$(TCC_VERSION).tar.bz2
 TCC_URL     = https://download.savannah.gnu.org/releases/tinycc/$(TCC_TARBALL)
@@ -216,7 +226,7 @@ TCC_SELFHOST_SRCS = tcc.c tcc.h libtcc.c libtcc.h tccpp.c tccgen.c tccelf.c tcca
 
 $(TCC_BUILD)/$(TCC_TARBALL):
 	@mkdir -p $(@D)
-	curl -fsSL -o $@.part $(TCC_URL)
+	$(FETCH) -o $@.part $(TCC_URL)
 	echo "$(TCC_SHA256)  $@.part" | sha256sum -c --quiet
 	mv $@.part $@
 
@@ -226,8 +236,11 @@ $(TCC_SRC)/.patched: $(TCC_BUILD)/$(TCC_TARBALL) ports/tcc/roxyos.patch
 	patch -s -d $(TCC_SRC) -p1 < ports/tcc/roxyos.patch
 	touch $@
 
-$(TCC_SRC)/include/%.h: $(TCC_SRC)/.patched ;
-$(TCC_SELFHOST_SRCS:%=$(TCC_SRC)/%) $(TCC_SRC)/lib/alloca86.S $(TCC_SRC)/lib/alloca86_64.S: $(TCC_SRC)/.patched ;
+# touch: 압축에서 나온 옛 시각 그대로면 매번 다시 만들 것으로 보임
+$(TCC_SRC)/include/%.h: $(TCC_SRC)/.patched
+	@touch $@
+$(TCC_SELFHOST_SRCS:%=$(TCC_SRC)/%) $(TCC_SRC)/lib/alloca86.S $(TCC_SRC)/lib/alloca86_64.S: $(TCC_SRC)/.patched
+	@touch $@
 
 $(TCC_BUILD)/tcc.o: $(TCC_SRC)/.patched ports/tcc/config.h
 	$(CC) $(USER_CFLAGS) $(TCC_CFLAGS) -c $(TCC_SRC)/tcc.c -o $@
@@ -266,7 +279,6 @@ MUSL_TARBALL = musl-$(MUSL_VERSION).tar.gz
 MUSL_URL     = https://musl.libc.org/releases/$(MUSL_TARBALL)
 MUSL_SHA256  = a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
 MUSL_BUILD   = $(BUILD)/musl
-MUSL_SRC     = $(MUSL_BUILD)/musl-$(MUSL_VERSION)
 MUSL_ROOT    = $(MUSL_BUILD)/sysroot
 MUSL_LIBC    = $(MUSL_ROOT)/lib/libc.a
 MUSL_SO      = $(MUSL_ROOT)/lib/libc.so
@@ -283,7 +295,7 @@ LINUX_CFLAGS = -m32 -O2 -Wall -Wextra -fno-pie -fno-stack-protector -U_FORTIFY_S
 
 $(MUSL_BUILD)/$(MUSL_TARBALL):
 	@mkdir -p $(@D)
-	curl -fsSL -o $@.part $(MUSL_URL)
+	$(FETCH) -o $@.part $(MUSL_URL)
 	echo "$(MUSL_SHA256)  $@.part" | sha256sum -c --quiet
 	mv $@.part $@
 
@@ -302,14 +314,22 @@ $(MUSL_BUILD)/rt/%.o: linux/rt/%.c
 # 정적 libc.a와 공유 libc.so (= 동적 링커 /lib/ld-musl-i386.so.1). CROSS_COMPILE은 configure가
 # 무시하므로 AR/RANLIB을 make에 직접 넘김. LIBCC: libc.so가 쓰는 64비트 나눗셈 등.
 # syslibdir: 호스트 /lib에 ld-musl 링크를 설치하지 않도록 sysroot 안으로
-$(MUSL_SO): $(MUSL_BUILD)/$(MUSL_TARBALL) $(MUSL_RT)
-	rm -rf $(MUSL_SRC) $(MUSL_ROOT)
-	tar -xzf $< -C $(MUSL_BUILD)
-	cd $(MUSL_SRC) && ./configure --target=i386 --prefix=$(abspath $(MUSL_ROOT)) \
-	    --syslibdir=$(abspath $(MUSL_ROOT))/lib --disable-wrapper CC="$(CC) -m32" > /dev/null
-	$(MAKE) -C $(MUSL_SRC) AR=$(AR) RANLIB=ranlib LIBCC="$(abspath $(MUSL_RT))" install \
-	    > $(MUSL_BUILD)/build.log 2>&1 || (tail -20 $(MUSL_BUILD)/build.log; false)
+# $(call build_musl,작업 디렉터리,i386 또는 x86_64,-m32 또는 -m64,LIBCC)
+define build_musl
+	rm -rf $(1)/sysroot
+	mkdir -p $(1)
+	@echo "musl $(MUSL_VERSION) ($(2)): $(1)/build.log"
+	@$(PORT_TMP); LOG=$(abspath $(1))/build.log; \
+	tar -xzf $(MUSL_BUILD)/$(MUSL_TARBALL) -C $$T; cd $$T/musl-$(MUSL_VERSION); \
+	{ ./configure --target=$(2) --prefix=$(abspath $(1))/sysroot \
+	      --syslibdir=$(abspath $(1))/sysroot/lib --disable-wrapper CC="$(CC) $(3)" && \
+	  $(PORT_MAKE) AR=$(AR) RANLIB=ranlib LIBCC="$(4)" install; } > $$LOG 2>&1 || \
+	    { tail -20 $$LOG; exit 1; }
 	touch $@
+endef
+
+$(MUSL_SO): $(MUSL_BUILD)/$(MUSL_TARBALL) $(MUSL_RT)
+	$(call build_musl,$(MUSL_BUILD),i386,-m32,$(abspath $(MUSL_RT)))
 
 $(MUSL_LIBC): $(MUSL_SO)
 	@test -f $@ && touch $@
@@ -375,7 +395,6 @@ linux: $(LINUX_ELFS) $(DYN_ELFS) $(DYN_SOS) linux64
 # linux/x86_64/*.c는 64비트에만 있는 것. x86-64 커널에서만 실행됨 (i386 커널에서는 ENOEXEC).
 # 64비트 libgcc는 호스트 gcc에 있으므로 int64·fpconv 대용이 필요 없음
 MUSL64_BUILD   = $(BUILD)/musl64
-MUSL64_SRC     = $(MUSL64_BUILD)/musl-$(MUSL_VERSION)
 MUSL64_ROOT    = $(MUSL64_BUILD)/sysroot
 MUSL64_LIBC    = $(MUSL64_ROOT)/lib/libc.a
 MUSL64_SO      = $(MUSL64_ROOT)/lib/libc.so
@@ -398,14 +417,7 @@ LINUX64_CFLAGS = -m64 -O2 -Wall -Wextra -fno-pie -fno-stack-protector -U_FORTIFY
 LINUX64_LD     = $(LD) -m elf_x86_64 -z noexecstack -s
 
 $(MUSL64_SO): $(MUSL_BUILD)/$(MUSL_TARBALL)
-	rm -rf $(MUSL64_SRC) $(MUSL64_ROOT)
-	mkdir -p $(MUSL64_BUILD)
-	tar -xzf $< -C $(MUSL64_BUILD)
-	cd $(MUSL64_SRC) && ./configure --target=x86_64 --prefix=$(abspath $(MUSL64_ROOT)) \
-	    --syslibdir=$(abspath $(MUSL64_ROOT))/lib --disable-wrapper CC="$(CC) -m64" > /dev/null
-	$(MAKE) -C $(MUSL64_SRC) AR=$(AR) RANLIB=ranlib LIBCC="$(LIBGCC64)" install \
-	    > $(MUSL64_BUILD)/build.log 2>&1 || (tail -20 $(MUSL64_BUILD)/build.log; false)
-	touch $@
+	$(call build_musl,$(MUSL64_BUILD),x86_64,-m64,$(LIBGCC64))
 
 # ld.so가 라이브러리를 찾는 곳. etc/에 두면 Windows 체크아웃에서 CRLF가 붙어 musl이 못 읽으므로 생성
 $(LINUX64_PATH): Makefile
@@ -499,37 +511,37 @@ BUSYBOX64_BUILD = $(BUILD)/busybox64
 BUSYBOX64_BIN   = $(BUSYBOX64_BUILD)/busybox
 # <작업 디렉터리>/uapi: linux/·asm/·asm-generic/·mtd/ 헤더. asm은 호스트(x86_64) 것이지만 __i386__이면 32비트 정의를 고름
 HOST_ASM_DIR   := /usr/include/$(shell $(CC) -dumpmachine)/asm
-# busybox만 따로 병렬 빌드 (최상위 make가 -j 없이 돌아도 수백 개 파일을 한 번에 하나씩 하지 않도록)
-BUSYBOX_JOBS   ?= $(shell nproc)
 
 $(BUSYBOX_BUILD)/$(BUSYBOX_TARBALL):
 	@mkdir -p $(@D)
-	curl -fsSL -o $@.part $(BUSYBOX_URL)
+	$(FETCH) -o $@.part $(BUSYBOX_URL)
 	echo "$(BUSYBOX_SHA256)  $@.part" | sha256sum -c --quiet
 	mv $@.part $@
 
 # $(call build_busybox,작업 디렉터리,-m32 또는 -m64,musl sysroot,libgcc 대용)
 define build_busybox
-	rm -rf $(1)/busybox-$(BUSYBOX_VERSION) $(1)/uapi
-	mkdir -p $(1) $(1)/uapi
-	tar -xjf $(BUSYBOX_BUILD)/$(BUSYBOX_TARBALL) -C $(1)
-	ln -s /usr/include/linux $(1)/uapi/linux
-	ln -s /usr/include/asm-generic $(1)/uapi/asm-generic
-	ln -s /usr/include/mtd $(1)/uapi/mtd
-	ln -s $(HOST_ASM_DIR) $(1)/uapi/asm
-	install -m 755 tools/musl-cc $(1)/musl-cc
-	$(MAKE) -C $(1)/busybox-$(BUSYBOX_VERSION) defconfig > $(1)/build.log 2>&1
-	python3 tools/kconfig.py $(1)/busybox-$(BUSYBOX_VERSION)/.config ports/busybox/config
-	yes '' | $(MAKE) -C $(1)/busybox-$(BUSYBOX_VERSION) oldconfig >> $(1)/build.log 2>&1
-	MUSL_ARCH=$(2) MUSL_ROOT=$(abspath $(3)) MUSL_UAPI=$(abspath $(1)/uapi) MUSL_RT="$(abspath $(4))" \
-	    $(MAKE) -j$(BUSYBOX_JOBS) -C $(1)/busybox-$(BUSYBOX_VERSION) CC=$(abspath $(1))/musl-cc HOSTCC=$(CC) busybox \
-	    >> $(1)/build.log 2>&1 || (tail -30 $(1)/build.log; false)
-	cp $(1)/busybox-$(BUSYBOX_VERSION)/busybox $@
+	@mkdir -p $(1)
+	@echo "busybox $(BUSYBOX_VERSION) ($(2)): $(1)/build.log"
+	@$(PORT_TMP); LOG=$(abspath $(1))/build.log; SRC=$$T/busybox-$(BUSYBOX_VERSION); \
+	tar -xjf $(BUSYBOX_BUILD)/$(BUSYBOX_TARBALL) -C $$T; \
+	mkdir $$T/uapi; \
+	ln -s /usr/include/linux /usr/include/asm-generic /usr/include/mtd $(HOST_ASM_DIR) $$T/uapi/; \
+	install -m 755 tools/musl-cc $$T/musl-cc; \
+	export MUSL_ARCH=$(2) MUSL_ROOT=$(abspath $(3)) MUSL_UAPI=$$T/uapi MUSL_RT="$(abspath $(4))"; \
+	{ $(PORT_MAKE) -C $$SRC defconfig && \
+	  python3 tools/kconfig.py $$SRC/.config ports/busybox/config && \
+	  yes '' | $(PORT_MAKE) -C $$SRC oldconfig && \
+	  $(PORT_MAKE) -C $$SRC CC=$$T/musl-cc HOSTCC=$(CC) busybox; } > $$LOG 2>&1 || \
+	    { tail -30 $$LOG; exit 1; }; \
+	cp $$SRC/busybox $@
 endef
 
+# int64·fpconv는 build/user가 아니라 musl용 것을 씀: make clean 뒤에 다시 빌드되지 않도록
+BUSYBOX_RT = $(MUSL_BUILD)/rt/int64.o $(MUSL_BUILD)/rt/fpconv.o
+
 $(BUSYBOX_BIN): $(BUSYBOX_BUILD)/$(BUSYBOX_TARBALL) ports/busybox/config tools/musl-cc tools/kconfig.py \
-                $(MUSL_LIBC) $(LINUX_RT)
-	$(call build_busybox,$(BUSYBOX_BUILD),-m32,$(MUSL_ROOT),$(LINUX_RT))
+                $(MUSL_LIBC) $(BUSYBOX_RT)
+	$(call build_busybox,$(BUSYBOX_BUILD),-m32,$(MUSL_ROOT),$(BUSYBOX_RT))
 
 # x86-64 busybox (64-3) → /bin/busybox64
 $(BUSYBOX64_BIN): $(BUSYBOX_BUILD)/$(BUSYBOX_TARBALL) ports/busybox/config tools/musl-cc tools/kconfig.py \
@@ -686,7 +698,14 @@ gdb64:
 	-ex "break kernel_main" \
 	-ex "continue"
 
+# 우리 코드의 빌드 결과와 이미지. 외부 소스와 그 빌드 결과(PORT_DIRS)는 남김
+PORT_DIRS = tcc musl musl64 busybox busybox64
+
 clean:
+	@test ! -d $(BUILD) || find $(BUILD) -mindepth 1 -maxdepth 1 $(PORT_DIRS:%=! -name %) -exec rm -rf {} +
+	rm -rf $(TCC_BUILD)/*.o $(TCC_BUILD)/*.a $(TCC_BUILD)/lib64
+
+distclean:
 	rm -rf $(BUILD)
 
 # busybox 소스 트리(build/busybox, build/busybox64)에는 init.d 같은 디렉터리가 있어서 제외

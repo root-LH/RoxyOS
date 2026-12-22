@@ -1,3 +1,6 @@
+# 내장 규칙은 쓰지 않음: 끄면 규칙을 찾느라 파일을 뒤지는 시간이 줄어듦 (/mnt/d에서 약 2초)
+MAKEFLAGS += -r
+
 QEMU    = qemu-system-i386
 GDB     = gdb
 
@@ -204,6 +207,12 @@ TCC_SRC     = $(TCC_BUILD)/tcc-$(TCC_VERSION)
 TCC_CFLAGS  = -w -fno-strict-aliasing -Iports/tcc -I$(TCC_SRC) -DONE_SOURCE=1
 # TCC 자체 헤더 (stddef.h, stdarg.h 등 컴파일러가 제공하는 것) → /usr/lib/tcc/include
 TCC_HEADERS = float.h stdarg.h stdbool.h stddef.h varargs.h
+
+# OS 안의 /usr/src/tcc에 넣는 소스 (아래 규칙의 대상이라 규칙보다 먼저 정의해야 함)
+TCC_SELFHOST_SRCS = tcc.c tcc.h libtcc.c libtcc.h tccpp.c tccgen.c tccelf.c tccasm.c \
+                    tccrun.c tcctools.c tcctok.h elf.h stab.h stab.def \
+                    i386-gen.c i386-link.c i386-asm.c i386-asm.h i386-tok.h \
+                    x86_64-gen.c x86_64-link.c x86_64-asm.h
 
 $(TCC_BUILD)/$(TCC_TARBALL):
 	@mkdir -p $(@D)
@@ -568,10 +577,6 @@ TCC_FILES = $(USER_BUILD)/tcc.elf $(TCC_BUILD)/libtcc1.a $(TCC_HEADERS:%=$(TCC_S
 # 셀프 호스팅용 소스 (ROADMAP 6.5 F): OS 안에서 `cd /usr/src; make`로 libc와 tcc를 다시 빌드
 # /usr/src/Makefile, /usr/src/libc (user/lib + crt0.S), /usr/src/tcc (패치된 tcc 소스 + config.h)
 # 각 디렉터리의 Makefile은 ports/selfhost/*.mk
-TCC_SELFHOST_SRCS = tcc.c tcc.h libtcc.c libtcc.h tccpp.c tccgen.c tccelf.c tccasm.c \
-                    tccrun.c tcctools.c tcctok.h elf.h stab.h stab.def \
-                    i386-gen.c i386-link.c i386-asm.c i386-asm.h i386-tok.h \
-                    x86_64-gen.c x86_64-link.c x86_64-asm.h
 LIBC_SRC_FILES    = $(wildcard user/lib/*.c user/lib/*.S user/lib/*.h) user/crt0.S
 SRC_FILES = /usr/src/Makefile ports/selfhost/Makefile /usr/src/arch.mk ports/selfhost/arch-i386.mk \
             /usr/src/libc/Makefile ports/selfhost/libc.mk \

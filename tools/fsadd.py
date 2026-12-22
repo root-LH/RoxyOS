@@ -17,6 +17,7 @@ everything is written back.
 """
 
 import calendar
+import io
 import os
 import struct
 import sys
@@ -411,7 +412,10 @@ def main():
 
     img_path = sys.argv[1]
 
-    with open(img_path, "r+b") as img:
+    # Work on a copy in memory: the image is accessed in some 200,000 small
+    # pieces, each of them slow when it lies on a Windows drive (WSL).
+    with open(img_path, "r+b") as disk:
+        img = io.BytesIO(disk.read())
         img.seek(0, 2)
         sectors = img.tell() // BLOCK - START_SECTOR
         if sectors < 256:
@@ -424,6 +428,8 @@ def main():
             mtime = calendar.timegm(time.localtime(os.path.getmtime(host_path)))
             inode = fs.install(fs_path, payload, mtime)
             print(f"fsadd: {fs_path} ({len(payload)} bytes) -> inode {inode.ino}")
+        disk.seek(0)
+        disk.write(img.getbuffer())
 
 
 if __name__ == "__main__":

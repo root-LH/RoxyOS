@@ -58,6 +58,9 @@ typedef struct inode
 
     /* File-system specific: rxfs block pointers, devfs device number. */
     uint32_t data[14];
+
+    int unlinked;           /* deleted while in use: goes from the disk with the last reference */
+    struct vm_object *object;   /* its pages in the page cache, 0 = not looked up yet */
 } inode_t;
 
 typedef struct
@@ -87,8 +90,15 @@ typedef struct fs_ops
     /* Data. read returns 0 at the end of the file. */
     int (*read)(inode_t *inode, uint32_t offset, void *buf, uint32_t len);
     int (*write)(inode_t *inode, uint32_t offset, const void *buf, uint32_t len);
-    /* Drops every data block (O_TRUNC). */
+    /*
+     * New size: more reads as zeros, less frees the blocks. Its presence
+     * means files are kept on a disk, and their data goes through the page
+     * cache (pagecache.h). Others have truncate, for O_TRUNC.
+     */
+    int (*resize)(inode_t *inode, uint32_t size);
     int (*truncate)(inode_t *inode);
+    /* Frees a file that was removed while in use (inode->unlinked). */
+    void (*evict)(inode_t *inode);
 
     int (*statfs)(struct fs *fs, statfs_t *out);
 
@@ -107,7 +117,7 @@ typedef struct fs
 
 /* ---- Inode cache (fs implementations) ---------------------------- */
 
-#define INODE_CACHE_SIZE 64
+#define INODE_CACHE_SIZE 256
 
 /*
  * Returns the cached inode (fs, ino) with one more reference, or a fresh
@@ -125,6 +135,9 @@ inode_t *inode_dup(inode_t *inode);
  * descriptors are closed from the fault path too).
  */
 void inode_put(inode_t *inode);
+
+/* Frees the files that were deleted while in use and no longer are. Sleeps. */
+void inode_evict_unlinked(void);
 
 /* ---- Mounting ----------------------------------------------------- */
 
@@ -176,6 +189,9 @@ int vfs_inode_dtype(int type);
 
 /* Working directory of the calling process. */
 int vfs_chdir(const char *path);
+
+/* truncate() / ftruncate(). -ETXTBSY for a running program. */
+int vfs_resize(inode_t *inode, uint32_t size);
 
 /* Sets inode's mtime (ctime becomes now) and writes it back. Returns 0 or -errno. */
 int vfs_set_mtime(inode_t *inode, uint32_t mtime);

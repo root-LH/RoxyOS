@@ -4,17 +4,20 @@
 #include "../include/printk.h"
 #include "../include/cpu.h"
 #include "../include/string.h"
+#include "../include/page.h"
+#include "../include/pagecache.h"
 
 /* ------------------------------------------------------------------ */
 /* Physical Memory Manager                                             */
 /* ------------------------------------------------------------------ */
 
 /*
- * The PMM only hands out frames that P2V() can reach: below 128MB on i386,
- * below 4GB on x86-64 (where the direct map is sized from the E820 map).
+ * Every frame up to the end of RAM has a page_t (page.h) in pmm_pages,
+ * and P2V() reaches all of them: up to 128MB on i386, PHYS_MEMORY_LIMIT on
+ * x86-64 (where the direct map is sized from the E820 map). Free frames are
+ * on one of two lists: the ones below 4GB, which devices can reach by DMA,
+ * and those above. Ordinary allocations take the high ones first.
  */
-#define MAX_FRAMES (PHYS_MEMORY_LIMIT / PAGE_SIZE)
-
 #ifdef __x86_64__
 phys_addr_t kernel_phys_map_size;
 #endif
@@ -22,34 +25,93 @@ phys_addr_t kernel_phys_map_size;
 /* Low memory (BIOS data, boot code, E820, kernel image, VGA, EBDA). */
 #define LOW_RESERVED_END 0x100000
 
+/* What the boot page tables map: pmm_pages is used before paging_init. */
+#ifdef __x86_64__
+#define BOOT_MAPPED (1024UL * 1024 * 1024)
+#else
+#define BOOT_MAPPED (4UL * 1024 * 1024)
+#endif
+
+#define DMA_FRAMES 0x100000u        /* frames below 4GB */
+
+enum { ZONE_LOW, ZONE_HIGH, ZONES };
+
 extern uint8_t _kernel_end[];
 
-static uint32_t pmm_bitmap[MAX_FRAMES / 32];
-static uint32_t total_frames = 0;
+page_t *pmm_pages;
+
+static uint32_t frame_limit;        /* descriptors in pmm_pages */
+static uint32_t managed_frames;     /* frames of usable RAM */
+static uint32_t free_frames;
+static uint32_t free_head[ZONES];
 
 static struct e820_entry e820_map[E820_MAX_ENTRIES];
 static uint32_t e820_count = 0;
 
-static void *frame_addr(uint32_t frame)
+static int zone_of(uint32_t frame)
 {
-    return (void *)((uintptr_t)frame * PAGE_SIZE);    /* frame 0x100000 is 4GB: not 32-bit */
+    return frame < DMA_FRAMES ? ZONE_LOW : ZONE_HIGH;
 }
 
-static uint32_t frame_of(void *addr)
+static void list_add(uint32_t frame)
 {
-    return (uint32_t)((uintptr_t)addr / PAGE_SIZE);
+    uint32_t *head = &free_head[zone_of(frame)];
+    page_t *page = &pmm_pages[frame];
+
+    page->refs = 0;
+    page->flags = 0;
+    page->owner = 0;
+    page->index = 0;
+    page->next = *head;
+
+    if (*head)
+        pmm_pages[*head].index = frame;
+
+    *head = frame;
+    free_frames++;
 }
 
-static void bitmap_set(uint32_t frame) {
-    pmm_bitmap[frame / 32] |= (1u << (frame % 32));
+static void list_remove(uint32_t frame)
+{
+    page_t *page = &pmm_pages[frame];
+
+    if (page->index)
+        pmm_pages[page->index].next = page->next;
+    else
+        free_head[zone_of(frame)] = page->next;
+
+    if (page->next)
+        pmm_pages[page->next].index = page->index;
+
+    page->next = page->index = 0;
+    page->refs = 1;
+    free_frames--;
 }
 
-static void bitmap_clear(uint32_t frame) {
-    pmm_bitmap[frame / 32] &= ~(1u << (frame % 32));
+static int is_free(uint32_t frame)
+{
+    return pmm_pages[frame].refs == 0 && !(pmm_pages[frame].flags & PG_RESERVED);
 }
 
-static int bitmap_test(uint32_t frame) {
-    return (pmm_bitmap[frame / 32] & (1u << (frame % 32))) != 0;
+/* Usable RAM of entry i as whole frames [*first, *last) below limit. Returns 0 if none. */
+static int usable_frames(uint32_t i, uint64_t limit, uint32_t *first, uint32_t *last)
+{
+    uint64_t base = e820_map[i].base_addr;
+    uint64_t end = base + e820_map[i].length;
+
+    if (e820_map[i].type != E820_USABLE)
+        return 0;
+
+    if (end > limit)
+        end = limit;
+
+    if (base >= end)
+        return 0;
+
+    *first = (uint32_t)((base + PAGE_SIZE - 1) >> 12);
+    *last = (uint32_t)(end >> 12);
+
+    return *first < *last;
 }
 
 void pmm_init(void)
@@ -72,97 +134,139 @@ void pmm_init(void)
 
     e820_count = count;
 
-    for (uint32_t i = 0; i < MAX_FRAMES / 32; i++)
-        pmm_bitmap[i] = 0xFFFFFFFF;
+    uint32_t first, last;
+    uint32_t image_end = (uint32_t)PAGE_ALIGN_UP(V2P(_kernel_end));
+    uint64_t room = 0;      /* after the kernel image, in the same region and mapped */
 
-    /* Free every whole frame inside a usable region, up to the P2V limit. */
-    uint32_t top_frame = 0;
+    if (image_end < LOW_RESERVED_END)
+        image_end = LOW_RESERVED_END;
 
     for (uint32_t i = 0; i < e820_count; i++)
     {
-        if (e820_map[i].type != E820_USABLE)
+        if (!usable_frames(i, PHYS_MEMORY_LIMIT, &first, &last))
             continue;
 
-        uint64_t base = e820_map[i].base_addr;
-        uint64_t end  = base + e820_map[i].length;
+        if (last > frame_limit)
+            frame_limit = last;
 
-        if (end > PHYS_MEMORY_LIMIT)
-            end = PHYS_MEMORY_LIMIT;
+        if (first <= image_end / PAGE_SIZE && last > image_end / PAGE_SIZE)
+        {
+            uint64_t end = (uint64_t)last * PAGE_SIZE;
 
-        if (base >= end)
+            room = (end < BOOT_MAPPED ? end : BOOT_MAPPED) - image_end;
+        }
+    }
+
+    /* The descriptors go right behind the kernel; leave half the room for the first page tables. */
+    if ((uint64_t)frame_limit * sizeof(page_t) > room / 2)
+        frame_limit = (uint32_t)(room / 2) / (uint32_t)sizeof(page_t);
+
+    if (!frame_limit)
+        panic("pmm: no memory behind the kernel image");
+
+    pmm_pages = (page_t *)P2V((uintptr_t)image_end);
+
+    uint32_t reserved = (uint32_t)(PAGE_ALIGN_UP(image_end + (uintptr_t)frame_limit * sizeof(page_t)) / PAGE_SIZE);
+
+    memset(pmm_pages, 0, (size_t)frame_limit * sizeof(page_t));
+
+    for (uint32_t f = 0; f < frame_limit; f++)
+        pmm_pages[f].flags = PG_RESERVED;
+
+    /*
+     * Every whole frame inside a usable region, last first: allocations
+     * then start at the lowest ones, which the boot page tables map.
+     */
+    for (uint32_t i = 0; i < e820_count; i++)
+    {
+        if (!usable_frames(i, (uint64_t)frame_limit * PAGE_SIZE, &first, &last))
             continue;
 
-        uint32_t first = (uint32_t)((base + PAGE_SIZE - 1) >> 12);
-        uint32_t last  = (uint32_t)(end >> 12);     /* exclusive */
+        managed_frames += last - first;
 
         for (uint32_t f = first; f < last; f++)
-            bitmap_clear(f);
-
-        if (last > top_frame)
-            top_frame = last;
+            pmm_pages[f].flags = 0;
     }
 
-    total_frames = top_frame;
+    for (uint32_t f = frame_limit; f-- > 0; )
+    {
+        if (f < reserved)
+            pmm_pages[f].flags = PG_RESERVED;
+        else if (!(pmm_pages[f].flags & PG_RESERVED))
+            list_add(f);
+    }
 
 #ifdef __x86_64__
-    /* paging_init maps physical memory up to the last usable frame (2MB aligned). */
-    kernel_phys_map_size = ((phys_addr_t)top_frame * PAGE_SIZE + 0x1FFFFF) & ~(phys_addr_t)0x1FFFFF;
+    /* paging_init maps physical memory up to the last frame (2MB pages). */
+    kernel_phys_map_size = ((phys_addr_t)frame_limit * PAGE_SIZE + 0x1FFFFF) & ~(phys_addr_t)0x1FFFFF;
 #endif
 
-    /* Keep low memory and the kernel image (incl. BSS) reserved. */
-    uint32_t reserved_end = (uint32_t)V2P(_kernel_end);
-
-    if (reserved_end < LOW_RESERVED_END)
-        reserved_end = LOW_RESERVED_END;
-
-    for (uint32_t f = 0; f < (reserved_end + PAGE_SIZE - 1) / PAGE_SIZE; f++)
-        bitmap_set(f);
-
     klog("[pmm] %u E820 entries, %u MB managed, %u KB free\n",
-         e820_count, total_frames / 256, pmm_free_frame_count() * 4);
+         e820_count, managed_frames / 256, free_frames * 4);
 }
 
-static void *pmm_alloc_frame_unlocked(void) {
-    for (uint32_t f = 0; f < total_frames; f++) {
-        /* a word of 32 used frames at once */
-        if (f % 32 == 0 && pmm_bitmap[f / 32] == 0xFFFFFFFF) {
-            f += 31;
-            continue;
-        }
-        if (!bitmap_test(f)) {
-            bitmap_set(f);
-            return frame_addr(f);
-        }
-    }
-    return 0;
-}
+/* The next free frame, a low one if low is set (or none is left above). 0 if there is none. */
+static uint32_t take_frame(int low)
+{
+    uint32_t frame = !low && free_head[ZONE_HIGH] ? free_head[ZONE_HIGH] : free_head[ZONE_LOW];
 
-static void pmm_free_frame_unlocked(void* addr) {
-    uint32_t frame = frame_of(addr);
-    if (frame < total_frames) {
-        bitmap_clear(frame);
-    }
+    if (frame)
+        list_remove(frame);
+
+    return frame;
 }
 
 /*
  * The PMM and the heap are used from preemptible kernel threads, from
  * system calls and from the IRQ path (process reaping), so every entry
- * point runs with interrupts disabled.
+ * point runs with interrupts disabled. When nothing is free, clean pages
+ * of the page cache are given up.
  */
 void *pmm_alloc_frame(void)
 {
     uint32_t flags = irq_save();
-    void *frame = pmm_alloc_frame_unlocked();
+    int low = !paging_ready();      /* early page tables: only low memory is mapped */
+    uint32_t frame = take_frame(low);
+
+    if (!frame && pagecache_reclaim(64) > 0)
+        frame = take_frame(low);
+
     irq_restore(flags);
 
-    return frame;
+    return (void *)((uintptr_t)frame * PAGE_SIZE);
 }
 
 void pmm_free_frame(void *frame_addr)
 {
+    uint32_t frame = (uint32_t)((uintptr_t)frame_addr / PAGE_SIZE);
     uint32_t flags = irq_save();
-    pmm_free_frame_unlocked(frame_addr);
+
+    if (frame && frame < frame_limit && !(pmm_pages[frame].flags & PG_RESERVED))
+    {
+        if (pmm_pages[frame].refs == 0)
+            panic("pmm: frame %p freed twice", frame_addr);
+
+        if (--pmm_pages[frame].refs == 0)
+            list_add(frame);
+    }
+
     irq_restore(flags);
+}
+
+static uint32_t find_contig(uint32_t count)
+{
+    uint32_t end = frame_limit < DMA_FRAMES ? frame_limit : DMA_FRAMES;
+    uint32_t run = 0;
+
+    for (uint32_t f = 1; f < end; f++)
+    {
+        run = is_free(f) ? run + 1 : 0;
+
+        if (run == count)
+            return f + 1 - count;
+    }
+
+    return 0;
 }
 
 void *pmm_alloc_contig(uint32_t count)
@@ -171,40 +275,23 @@ void *pmm_alloc_contig(uint32_t count)
         return 0;
 
     uint32_t flags = irq_save();
-    uint32_t run = 0;
+    uint32_t first = find_contig(count);
 
-    for (uint32_t f = 0; f < total_frames; f++)
-    {
-        if (bitmap_test(f))
-        {
-            run = 0;
-            continue;
-        }
+    if (!first && pagecache_reclaim(~0u) > 0)
+        first = find_contig(count);
 
-        if (++run < count)
-            continue;
-
-        uint32_t first = f + 1 - count;
-
-        for (uint32_t i = first; i <= f; i++)
-            bitmap_set(i);
-
-        irq_restore(flags);
-        return frame_addr(first);
-    }
+    for (uint32_t i = 0; first && i < count; i++)
+        list_remove(first + i);
 
     irq_restore(flags);
-    return 0;
+
+    return (void *)((uintptr_t)first * PAGE_SIZE);
 }
 
 void pmm_free_contig(void *first_frame, uint32_t count)
 {
-    uint32_t flags = irq_save();
-
     for (uint32_t i = 0; i < count; i++)
-        pmm_free_frame_unlocked((uint8_t *)first_frame + i * PAGE_SIZE);
-
-    irq_restore(flags);
+        pmm_free_frame((uint8_t *)first_frame + i * PAGE_SIZE);
 }
 
 void *dma_alloc(uint32_t size, uint32_t *phys)
@@ -215,12 +302,11 @@ void *dma_alloc(uint32_t size, uint32_t *phys)
     if (!first)
         return 0;
 
-    /* The PMM never manages more than the physical map (MAX_FRAMES). */
     void *virt = (void *)P2V(first);
 
     memset(virt, 0, pages * PAGE_SIZE);
 
-    /* Devices get 32-bit DMA addresses: every frame is below PHYS_MEMORY_LIMIT (<= 4GB). */
+    /* Devices get 32-bit DMA addresses: contiguous frames come from below 4GB. */
     *phys = (uint32_t)first;
 
     return virt;
@@ -234,22 +320,24 @@ void dma_free(void *virt, uint32_t size)
     pmm_free_contig((void *)V2P(virt), (size + PAGE_SIZE - 1) / PAGE_SIZE);
 }
 
+uint32_t pmm_frame_limit(void)
+{
+    return frame_limit;
+}
+
 uint32_t pmm_total_frame_count(void)
 {
-    return total_frames;
+    return managed_frames;
 }
 
 uint32_t pmm_free_frame_count(void)
 {
-    uint32_t count = 0;
+    return free_frames;
+}
 
-    for (uint32_t f = 0; f < total_frames; f++)
-    {
-        if (!bitmap_test(f))
-            count++;
-    }
-
-    return count;
+uint32_t pmm_available_frame_count(void)
+{
+    return free_frames + pagecache_page_count();
 }
 
 const struct e820_entry *pmm_memory_map(uint32_t *count)
@@ -328,7 +416,7 @@ void *kbrk(size_t increment)
             return NULL;
         }
 
-        map_page((uintptr_t)old + off, frame, PAGE_WRITABLE);
+        map_page((uintptr_t)old + off, frame, PAGE_WRITABLE | PAGE_NX);
     }
 
     heap_brk = old + size;

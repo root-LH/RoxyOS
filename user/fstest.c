@@ -73,9 +73,10 @@ static void big_file(void)
     }
 
     check("read it back intact", ok);
-    check("unlink while open fails", unlink("big") == -1);
+    check("unlink while open", unlink("big") == 0 && access("big", F_OK) == -1);
+    lseek(fd, BIG_SIZE - CHUNK, SEEK_SET);
+    check("the open file can still be read", read(fd, buf, CHUNK) == CHUNK && buf[0] == pattern(BIG_SIZE - CHUNK));
     close(fd);
-    check("unlink after close", unlink("big") == 0);
 }
 
 static void sparse_file(void)

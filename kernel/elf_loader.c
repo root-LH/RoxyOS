@@ -11,24 +11,25 @@
 #include "include/printk.h"
 #include "include/file.h"
 #include "include/pit.h"
+#include "include/vm.h"
 
-#ifndef PF_W
-#define PF_W 0x2
-#endif
+/* The most program headers a file may have. */
+#define MAX_PHDRS 128
 
 #define PAGE_MASK (~(uaddr_t)(PAGE_SIZE - 1))
 
-/* An ELF file in memory, i386 or x86-64: what the loader needs from its header. */
+/* An open ELF file, i386 or x86-64: what the loader needs from its header. */
 typedef struct
 {
-    const uint8_t *image;
-    uint32_t size;
+    inode_t *inode;
+    char path[PATH_MAX];    /* absolute */
     int native;             /* ELFCLASS64: an x86-64 program */
     uint16_t type;          /* ET_EXEC or ET_DYN */
     uaddr_t entry;
-    uint32_t phoff;
+    uint64_t phoff;
     uint32_t phnum;
     uint32_t phentsize;
+    uint8_t *phdrs;         /* the program headers as they are in the file (kmalloc) */
 } elf_file_t;
 
 /* One program header of either class. */
@@ -38,73 +39,112 @@ typedef struct
     uint64_t offset, vaddr, filesz, memsz;
 } segment_t;
 
-/* Checks the header of the size bytes at image and fills in *elf. Returns 0, or -1. */
-static int elf_open(const uint8_t *image, uint32_t size, elf_file_t *elf)
+static void elf_close(elf_file_t *elf)
 {
-    const Elf32_Ehdr *e32 = (const Elf32_Ehdr *)image;
-    uint32_t version;
-    uint64_t phoff;
+    kfree(elf->phdrs);
+    inode_put(elf->inode);
+    elf->phdrs = 0;
+    elf->inode = 0;
+}
 
-    if (size < sizeof(Elf32_Ehdr))
-        return -1;
+/* Reads len bytes at offset, all of them. Returns 0 or -errno. */
+static int elf_read(const elf_file_t *elf, uint64_t offset, void *buf, uint32_t len)
+{
+    if (offset > elf->inode->size)
+        return -ENOEXEC;
 
-    if (image[0] != ELFMAG0 || image[1] != ELFMAG1 ||
-        image[2] != ELFMAG2 || image[3] != ELFMAG3 || image[5] != ELFDATA2LSB)
-        return -1;
+    int n = pagecache_read(elf->inode, (uint32_t)offset, buf, len);
 
-    memset(elf, 0, sizeof(*elf));
-    elf->image = image;
-    elf->size = size;
+    return n < 0 ? n : (uint32_t)n == len ? 0 : -ENOEXEC;
+}
 
-    if (image[4] == ELFCLASS32 && e32->e_machine == EM_386)
+/* Fills in *elf from the header. Returns 0 or -errno. */
+static int read_header(elf_file_t *elf)
+{
+    union
     {
-        version = e32->e_version;
-        elf->type = e32->e_type;
-        elf->entry = e32->e_entry;
-        elf->phnum = e32->e_phnum;
-        elf->phentsize = e32->e_phentsize;
-        phoff = e32->e_phoff;
+        uint8_t ident[16];
+        Elf32_Ehdr e32;
+#ifdef __x86_64__
+        Elf64_Ehdr e64;
+#endif
+    } h;
+    uint32_t version;
+    int r;
+
+    if ((r = elf_read(elf, 0, &h, sizeof(h.e32))) != 0)
+        return r;
+
+    if (h.ident[0] != ELFMAG0 || h.ident[1] != ELFMAG1 ||
+        h.ident[2] != ELFMAG2 || h.ident[3] != ELFMAG3 || h.ident[5] != ELFDATA2LSB)
+        return -ENOEXEC;
+
+    if (h.ident[4] == ELFCLASS32 && h.e32.e_machine == EM_386)
+    {
+        version = h.e32.e_version;
+        elf->type = h.e32.e_type;
+        elf->entry = h.e32.e_entry;
+        elf->phnum = h.e32.e_phnum;
+        elf->phentsize = h.e32.e_phentsize;
+        elf->phoff = h.e32.e_phoff;
 
         if (elf->phentsize != sizeof(Elf32_Phdr))
-            return -1;
+            return -ENOEXEC;
     }
 #ifdef __x86_64__
-    else if (image[4] == ELFCLASS64 && size >= sizeof(Elf64_Ehdr) &&
-             ((const Elf64_Ehdr *)image)->e_machine == EM_X86_64)
+    else if (h.ident[4] == ELFCLASS64 && h.e64.e_machine == EM_X86_64)
     {
-        const Elf64_Ehdr *e64 = (const Elf64_Ehdr *)image;
+        if ((r = elf_read(elf, 0, &h, sizeof(h.e64))) != 0)
+            return r;
 
         elf->native = 1;
-        version = e64->e_version;
-        elf->type = e64->e_type;
-        elf->entry = e64->e_entry;
-        elf->phnum = e64->e_phnum;
-        elf->phentsize = e64->e_phentsize;
-        phoff = e64->e_phoff;
+        version = h.e64.e_version;
+        elf->type = h.e64.e_type;
+        elf->entry = h.e64.e_entry;
+        elf->phnum = h.e64.e_phnum;
+        elf->phentsize = h.e64.e_phentsize;
+        elf->phoff = h.e64.e_phoff;
 
         if (elf->phentsize != sizeof(Elf64_Phdr))
-            return -1;
+            return -ENOEXEC;
     }
 #endif
     else
     {
-        return -1;
+        return -ENOEXEC;
     }
 
-    if (version != EV_CURRENT || (elf->type != ET_EXEC && elf->type != ET_DYN))
-        return -1;
+    if (version != EV_CURRENT || (elf->type != ET_EXEC && elf->type != ET_DYN) ||
+        elf->phnum == 0 || elf->phnum > MAX_PHDRS)
+        return -ENOEXEC;
 
-    if (phoff > size || elf->phnum * elf->phentsize > size - phoff)
-        return -1;
+    if (!(elf->phdrs = kmalloc(elf->phnum * elf->phentsize)))
+        return -ENOMEM;
 
-    elf->phoff = (uint32_t)phoff;
+    return elf_read(elf, elf->phoff, elf->phdrs, elf->phnum * elf->phentsize);
+}
 
-    return 0;
+/* Opens path; elf_close it after success. Returns 0 or -errno. */
+static int elf_open(const char *path, elf_file_t *elf)
+{
+    int r;
+
+    memset(elf, 0, sizeof(*elf));
+
+    if ((r = vfs_abspath(vfs_getcwd(), path, elf->path)) != 0 || (r = vfs_lookup(path, &elf->inode)) != 0)
+        return r;
+
+    r = elf->inode->type == INODE_DIR ? -EISDIR : elf->inode->type != INODE_FILE ? -EACCES : read_header(elf);
+
+    if (r != 0)
+        elf_close(elf);
+
+    return r;
 }
 
 static segment_t get_segment(const elf_file_t *elf, uint32_t i)
 {
-    const uint8_t *at = elf->image + elf->phoff + i * elf->phentsize;
+    const uint8_t *at = elf->phdrs + i * elf->phentsize;
 
     if (elf->native)
     {
@@ -121,7 +161,9 @@ static segment_t get_segment(const elf_file_t *elf, uint32_t i)
 /* Is the segment's data inside the file? */
 static int in_file(const elf_file_t *elf, const segment_t *seg)
 {
-    return seg->offset <= elf->size && seg->filesz <= elf->size - seg->offset;
+    uint32_t size = elf->inode->size;
+
+    return seg->offset <= size && seg->filesz <= size - seg->offset;
 }
 
 static int user_range_valid(uaddr_t start, size_t len, uaddr_t limit)
@@ -129,76 +171,6 @@ static int user_range_valid(uaddr_t start, size_t len, uaddr_t limit)
     uaddr_t end = start + len;
 
     return end >= start && start >= USER_SPACE_START && end <= limit;
-}
-
-/*
- * Makes sure the user page containing virt is mapped in pd and returns its
- * kernel-visible address. Pages shared by two segments are reused, and
- * their rights only ever widen.
- */
-static uint8_t *ensure_user_page(pte_t *pd, uaddr_t virt, uint32_t flags)
-{
-    uaddr_t page = virt & PAGE_MASK;
-    pte_t pte = vmm_get_pte(pd, page);
-
-    if (pte)
-    {
-        if ((pte & flags) != flags)
-            vmm_map(pd, page, PTE_ADDR(pte), (pte & 0xFFF) | flags);
-
-        return (uint8_t *)P2V(PTE_ADDR(pte));
-    }
-
-    phys_addr_t frame = (phys_addr_t)pmm_alloc_frame();
-
-    if (!frame)
-        return 0;
-
-    uint8_t *kva = (uint8_t *)P2V(frame);
-    memset(kva, 0, PAGE_SIZE);
-
-    if (vmm_map(pd, page, frame, flags) != 0)
-    {
-        pmm_free_frame((void *)frame);
-        return 0;
-    }
-
-    return kva;
-}
-
-/* Copies (or zero-fills when src == 0) len bytes into the user address space. */
-static int copy_to_user_space(pte_t *pd, uaddr_t dst, const uint8_t *src,
-                              size_t len, uint32_t flags)
-{
-    while (len > 0)
-    {
-        uint8_t *page = ensure_user_page(pd, dst, flags);
-
-        if (!page)
-            return -1;
-
-        size_t offset = dst & (PAGE_SIZE - 1);
-        size_t chunk = PAGE_SIZE - offset;
-
-        if (chunk > len)
-            chunk = len;
-
-        if (src)
-        {
-            memcpy(page + offset, src, chunk);
-            src += chunk;
-        }
-        /* fresh frames are already zeroed; shared ones get explicit zeros */
-        else
-        {
-            memset(page + offset, 0, chunk);
-        }
-
-        dst += chunk;
-        len -= chunk;
-    }
-
-    return 0;
 }
 
 /*
@@ -238,13 +210,80 @@ static int load_span(const elf_file_t *elf, uaddr_t *lo, uaddr_t *hi)
     return *hi > *lo ? 0 : -1;
 }
 
+static uint32_t segment_prot(const segment_t *seg, int all_executable)
+{
+    return PROT_READ | (seg->flags & PF_W ? PROT_WRITE : 0) |
+           ((seg->flags & PF_X) || all_executable ? PROT_EXEC : 0);
+}
+
+/* A mapping of the file itself: its pages come from the page cache when they are touched. */
+static int map_file(pte_t *pd, const elf_file_t *elf, uaddr_t start, uaddr_t end, uint32_t prot,
+                    uint32_t pgoff)
+{
+    vm_object_t *obj = object_for_inode(elf->inode, elf->path);
+
+    if (!obj)
+        return -ENOMEM;
+
+    int r = vm_map(pd, start, end - start, prot, 0, obj, pgoff);
+
+    if (r != 0)
+        object_put(obj);
+
+    return r;
+}
+
+/*
+ * A segment that cannot be mapped (its place in the file and in memory
+ * differ within a page, or it shares a page with an earlier one): copied.
+ * Shared pages end up with the rights of both segments.
+ */
+static int copy_segment(pte_t *pd, const elf_file_t *elf, const segment_t *seg, uaddr_t vaddr,
+                        uint32_t prot)
+{
+    uaddr_t end = PAGE_ALIGN_UP(vaddr + (uaddr_t)seg->memsz);
+    int r = 0;
+
+    for (uaddr_t page = vaddr & PAGE_MASK; page < end && r == 0; page += PAGE_SIZE)
+    {
+        const vma_t *there = vm_find(pd, page);
+
+        r = there && there->start <= page
+            ? vm_protect(pd, page, PAGE_SIZE, there->prot | prot)
+            : vm_map(pd, page, PAGE_SIZE, prot, 0, 0, 0);
+    }
+
+    uint8_t *buf = kmalloc(PAGE_SIZE);
+
+    if (!buf)
+        return -ENOMEM;
+
+    for (uint32_t done = 0; r == 0 && done < seg->filesz; )
+    {
+        uint32_t chunk = (uint32_t)seg->filesz - done;
+
+        if (chunk > PAGE_SIZE)
+            chunk = PAGE_SIZE;
+
+        if ((r = elf_read(elf, seg->offset + done, buf, chunk)) == 0)
+            r = vm_poke(pd, vaddr + done, buf, chunk);
+
+        done += chunk;
+    }
+
+    kfree(buf);
+
+    return r ? r : vm_poke(pd, vaddr + (uaddr_t)seg->filesz, 0, (size_t)(seg->memsz - seg->filesz));
+}
+
 /*
  * Maps every PT_LOAD segment, moved by bias (0 for a fixed-address
- * program); *image_end is the end of the highest one.
+ * program); *image_end is the end of the highest one. Returns 0 or -errno.
  */
 static int load_segments(pte_t *pd, const elf_file_t *elf, uaddr_t bias, uaddr_t *image_end)
 {
-    int loaded = 0;
+    int all_executable = vm_of(pd)->read_implies_exec;
+    int loaded = 0, r;
 
     *image_end = USER_SPACE_START;
 
@@ -256,28 +295,44 @@ static int load_segments(pte_t *pd, const elf_file_t *elf, uaddr_t bias, uaddr_t
             continue;
 
         if (seg.filesz > seg.memsz || !in_file(elf, &seg))
-            return -1;
+            return -ENOEXEC;
 
         uaddr_t vaddr = (uaddr_t)seg.vaddr + bias;
-        size_t filesz = (size_t)seg.filesz, memsz = (size_t)seg.memsz;
+        size_t memsz = (size_t)seg.memsz;
 
         /* Segments must stay in user space, below the stack. */
         if (!user_range_valid(vaddr, memsz, vmm_layout(pd)->stack_bottom))
         {
             kprintf("elf: segment %p+%p outside user space\n", (void *)vaddr, (void *)memsz);
-            return -1;
+            return -ENOEXEC;
         }
 
-        uint32_t flags = PAGE_PRESENT | PAGE_USER;
+        uint32_t prot = segment_prot(&seg, all_executable);
+        uaddr_t start = vaddr & PAGE_MASK;
+        uaddr_t file_end = vaddr + (uaddr_t)seg.filesz;
+        uaddr_t file_pages = seg.filesz ? PAGE_ALIGN_UP(file_end) : start;
+        uaddr_t end = PAGE_ALIGN_UP(vaddr + memsz);
 
-        if (seg.flags & PF_W)
-            flags |= PAGE_WRITABLE;
+        if (((vaddr ^ seg.offset) & (PAGE_SIZE - 1)) != 0 ||
+            vm_find_free(pd, start, end, end - start) != start)
+        {
+            r = copy_segment(pd, elf, &seg, vaddr, prot);
+        }
+        else
+        {
+            r = file_pages > start
+                ? map_file(pd, elf, start, file_pages, prot, (uint32_t)(seg.offset / PAGE_SIZE)) : 0;
 
-        if (copy_to_user_space(pd, vaddr, elf->image + seg.offset, filesz, flags) != 0)
-            return -1;
+            /* Memory past the file's part is zero, from the middle of its last page on. */
+            if (r == 0 && end > file_pages)
+                r = vm_map(pd, file_pages, end - file_pages, prot, 0, 0, 0);
 
-        if (copy_to_user_space(pd, vaddr + filesz, 0, memsz - filesz, flags) != 0)
-            return -1;
+            if (r == 0 && memsz > seg.filesz && file_pages > file_end)
+                r = vm_poke(pd, file_end, 0, file_pages - file_end);
+        }
+
+        if (r != 0)
+            return r;
 
         if (vaddr + memsz > *image_end)
             *image_end = vaddr + memsz;
@@ -285,21 +340,34 @@ static int load_segments(pte_t *pd, const elf_file_t *elf, uaddr_t bias, uaddr_t
         loaded++;
     }
 
-    return loaded > 0 ? 0 : -1;
+    return loaded > 0 ? 0 : -ENOEXEC;
 }
 
-static int map_user_stack(pte_t *pd)
+/*
+ * What PT_GNU_STACK says about executable memory. An i386 file without it
+ * dates from when everything readable could be executed (tcc still makes
+ * them), and gets that; an x86-64 one is not expected to need it.
+ */
+static int map_user_stack(pte_t *pd, const elf_file_t *elf)
 {
-    uaddr_t top = vmm_layout(pd)->end;
+    const user_layout_t *layout = vmm_layout(pd);
+    int exec = !elf->native, marked = 0;
 
-    /* The rest of the stack area is mapped when it is first touched. */
-    for (uaddr_t va = top - USER_STACK_PAGES * PAGE_SIZE; va < top; va += PAGE_SIZE)
+    for (uint32_t i = 0; i < elf->phnum; i++)
     {
-        if (!ensure_user_page(pd, va, PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER))
-            return -1;
+        segment_t seg = get_segment(elf, i);
+
+        if (seg.type == PT_GNU_STACK)
+        {
+            marked = 1;
+            exec = (seg.flags & PF_X) != 0;
+        }
     }
 
-    return 0;
+    vm_of(pd)->read_implies_exec = exec && !marked;
+
+    return vm_map(pd, layout->stack_bottom, layout->end - layout->stack_bottom,
+                  PROT_READ | PROT_WRITE | (exec ? PROT_EXEC : 0), VMA_STACK, 0, 0);
 }
 
 /* Copies len bytes below *sp; returns the user address of the copy, 0 on failure. */
@@ -361,8 +429,7 @@ static void put_word(void *words, int native, uint32_t i, uaddr_t value)
  *                     argv[0..argc-1], NULL
  *   esp / rsp      -> argc                 (16-byte aligned)
  *
- * crt0 finds argv in the word after argc and envp after argv's NULL. Pages below the
- * mapped top of the stack are grown by copy_to_user as needed.
+ * crt0 finds argv in the word after argc and envp after argv's NULL.
  */
 static int push_args(pte_t *pd, const exec_args_t *args, const start_info_t *info,
                      uaddr_t *esp, uaddr_t *arg_start, uaddr_t *arg_end)
@@ -434,8 +501,7 @@ static int push_args(pte_t *pd, const exec_args_t *args, const start_info_t *inf
     uaddr_t phdr = info->phdr;
 
     if (!phdr)
-        phdr = push_bytes(pd, &sp, info->elf->image + info->elf->phoff,
-                          info->elf->phnum * info->elf->phentsize);
+        phdr = push_bytes(pd, &sp, info->elf->phdrs, info->elf->phnum * info->elf->phentsize);
 
     if (!execfn || !platform || !random_at || !phdr)
         goto out;
@@ -508,13 +574,11 @@ static int find_interp(const elf_file_t *elf, char *out)
         if (seg.filesz < 2 || seg.filesz > PATH_MAX || !in_file(elf, &seg))
             return -1;
 
-        const char *name = (const char *)elf->image + seg.offset;
         uint32_t len = (uint32_t)seg.filesz;
 
-        if (name[len - 1] != '\0' || strlen(name) != len - 1)
+        if (elf_read(elf, seg.offset, out, len) != 0 || out[len - 1] != '\0' || strlen(out) != len - 1)
             return -1;
 
-        memcpy(out, name, len);
         return 1;
     }
 
@@ -559,21 +623,19 @@ static int load_interp(pte_t *pd, const char *path, int native, uaddr_t *base, u
 {
     const user_layout_t *layout = vmm_layout(pd);
     elf_file_t elf;
-    uint8_t *image;
-    uint32_t size;
     uaddr_t lo, hi, end;
     char nested[PATH_MAX];
     int result;
 
-    if ((result = vfs_read_all(path, &image, &size)) != 0)
+    if ((result = elf_open(path, &elf)) != 0)
     {
-        kprintf("elf: interpreter %s: not found\n", path);
+        kprintf("elf: interpreter %s: %s\n", path, result == -ENOEXEC ? "not an ELF file" : "not found");
         return result;
     }
 
     result = -ENOEXEC;
 
-    if (elf_open(image, size, &elf) != 0 || elf.native != native || elf.type != ET_DYN ||
+    if (elf.native != native || elf.type != ET_DYN ||
         find_interp(&elf, nested) != 0 || load_span(&elf, &lo, &hi) != 0)
     {
         kprintf("elf: interpreter %s is not a shared object of the program's kind\n", path);
@@ -582,14 +644,14 @@ static int load_interp(pte_t *pd, const char *path, int native, uaddr_t *base, u
 
     result = -ENOMEM;
 
-    uaddr_t start = vmm_find_free(pd, layout->mmap_base, layout->mmap_end, hi - lo);
+    uaddr_t start = vm_find_free(pd, layout->mmap_base, layout->mmap_end, hi - lo);
 
     if (!start)
         goto out;
 
     uaddr_t bias = start - lo;
 
-    if (load_segments(pd, &elf, bias, &end) != 0)
+    if ((result = load_segments(pd, &elf, bias, &end)) != 0)
         goto out;
 
     result = -ENOEXEC;
@@ -602,7 +664,7 @@ static int load_interp(pte_t *pd, const char *path, int native, uaddr_t *base, u
     result = 0;
 
 out:
-    kfree(image);
+    elf_close(&elf);
     return result;
 }
 
@@ -636,27 +698,24 @@ static int resolve_program(const char *path, char *out)
 static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
 {
     char path[PATH_MAX];
-    uint8_t *image;
-    uint32_t size;
     int result;
 
     if (resolve_program(name, path) != 0)
         return -ENAMETOOLONG;
 
-    if ((result = vfs_read_all(path, &image, &size)) != 0)
-        return result;
-
     elf_file_t elf;
     pte_t *pd = 0;
     uaddr_t image_end;
 
-    result = -ENOEXEC;
-
-    if (elf_open(image, size, &elf) != 0)
+    if ((result = elf_open(path, &elf)) != 0)
     {
-        kprintf("elf: %s is not an ELF executable for this machine\n", path);
-        goto out;
+        if (result == -ENOEXEC)
+            kprintf("elf: %s is not an ELF executable for this machine\n", path);
+
+        return result;
     }
+
+    result = -ENOEXEC;
 
     char interp[PATH_MAX];
     int dynamic = find_interp(&elf, interp);
@@ -696,8 +755,22 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
         info.phdr += bias;
 
     /* Bad segments, or no memory for them. */
-    if (load_segments(pd, &elf, bias, &image_end) != 0 || map_user_stack(pd) != 0)
+    if ((result = map_user_stack(pd, &elf)) != 0 ||
+        (result = load_segments(pd, &elf, bias, &image_end)) != 0 ||
+        (!elf.native && (result = vm_map_sigpage(pd)) != 0))
         goto out;
+
+    /* Nobody may write the file while it runs. */
+    vm_object_t *exe = object_for_inode(elf.inode, elf.path);
+
+    if (!exe)
+    {
+        result = -ENOMEM;
+        goto out;
+    }
+
+    exe->deny_write++;
+    vm_of(pd)->exe = exe;
 
     /* Dynamically linked: ld.so starts first and finds the program through the auxv. */
     uaddr_t start = entry;
@@ -738,7 +811,7 @@ out:
     if (pd)
         vmm_destroy_address_space(pd);
 
-    kfree(image);
+    elf_close(&elf);
 
     return result;
 }

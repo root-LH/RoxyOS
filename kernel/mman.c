@@ -1,72 +1,58 @@
 #include "include/mman.h"
-#include "include/paging.h"
+#include "include/vm.h"
 #include "include/memory.h"
-#include "include/string.h"
-#include "include/printk.h"
 #include "include/file.h"
 #include "include/vfs.h"
 
 /*
- * mmap2/munmap/mprotect. There is no list of mappings: the page tables
- * are the record, which is enough while every mapping is private and
- * filled up front: zeros, or a copy of the file's bytes (fork copies the
- * pages like any others, exec drops the whole address space).
- *
- * Protection maps to the page bits: PROT_WRITE -> writable, PROT_NONE ->
- * present but not user-accessible (so the range stays taken and faults).
- * Without NX, PROT_READ and PROT_EXEC mean the same.
+ * mmap and its relatives: what the caller may ask for, turned into
+ * operations on the address space (vm.h).
  */
+
+#define PROT_ALL (PROT_READ | PROT_WRITE | PROT_EXEC)
 
 static int user_range(const user_layout_t *layout, uaddr_t start, size_t len)
 {
     uaddr_t end = start + len;
 
-    return end > start && start >= USER_SPACE_START && end <= layout->stack_bottom;
+    return end > start && start >= USER_SPACE_START && end <= layout->end;
 }
 
-static uint32_t prot_flags(uint32_t prot)
+/* Programs from before PT_GNU_STACK take readable memory to be executable. */
+static uint32_t implied(pte_t *pd, uint32_t prot)
 {
-    if (prot == PROT_NONE)
-        return PAGE_PRESENT;
-
-    return PAGE_PRESENT | PAGE_USER | (prot & PROT_WRITE ? PAGE_WRITABLE : 0);
+    return (prot & PROT_READ) && vm_of(pd)->read_implies_exec ? prot | PROT_EXEC : prot;
 }
 
 /*
- * Maps fresh pages over [start, start + len): zeros, then (inode != 0)
- * the file's bytes from offset on; past its end stays zero. On failure
- * none stay mapped.
+ * The object of a file mapping: *obj (used once more), or an error.
+ * *flags gets VMA_NOWRITE for a shared mapping of a file that is only
+ * open for reading.
  */
-static int map_pages(pte_t *pd, uaddr_t start, size_t len, uint32_t flags,
-                     inode_t *inode, uint32_t offset)
+static int file_mapping(process_t *proc, int fd, uint32_t prot, uint32_t *flags, vm_object_t **obj)
 {
-    for (size_t off = 0; off < len; off += PAGE_SIZE)
+    file_t *file = fd_get(proc, fd);
+
+    if (!file)
+        return -EBADF;
+
+    if ((file->flags & O_ACCMODE) == O_WRONLY)
+        return -EACCES;
+
+    if (file->type != FILE_INODE || !pagecache_handles(file->inode))
+        return -ENODEV;
+
+    if ((*flags & VMA_SHARED) && (file->flags & O_ACCMODE) != O_RDWR)
     {
-        phys_addr_t frame = (phys_addr_t)pmm_alloc_frame();
+        if (prot & PROT_WRITE)
+            return -EACCES;
 
-        if (frame)
-        {
-            memset((void *)P2V(frame), 0, PAGE_SIZE);
-
-            if (inode && offset + off < inode->size &&
-                inode->fs->ops->read(inode, offset + off, (void *)P2V(frame), PAGE_SIZE) < 0)
-            {
-                pmm_free_frame((void *)frame);
-                vmm_unmap_range(pd, start, off);
-                return -EIO;
-            }
-
-            if (vmm_map(pd, start + off, frame, flags) == 0)
-                continue;
-
-            pmm_free_frame((void *)frame);
-        }
-
-        vmm_unmap_range(pd, start, off);
-        return -ENOMEM;
+        *flags |= VMA_NOWRITE;
     }
 
-    return 0;
+    *obj = object_for_inode(file->inode, file->path);
+
+    return *obj ? 0 : -ENOMEM;
 }
 
 long process_mmap(process_t *proc, uaddr_t addr, size_t len, uint32_t prot,
@@ -74,9 +60,9 @@ long process_mmap(process_t *proc, uaddr_t addr, size_t len, uint32_t prot,
 {
     pte_t *pd = proc->page_directory;
     const user_layout_t *layout = vmm_layout(pd);
-    inode_t *inode = 0;
+    uint32_t type = flags & MAP_TYPE;
 
-    if (len == 0 || (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)))
+    if (len == 0 || (prot & ~PROT_ALL) || (type != MAP_SHARED && type != MAP_PRIVATE))
         return -EINVAL;
 
     len = PAGE_ALIGN_UP(len);
@@ -84,53 +70,54 @@ long process_mmap(process_t *proc, uaddr_t addr, size_t len, uint32_t prot,
     if (len == 0)
         return -ENOMEM;     /* rounded past the top */
 
-    uint32_t type = flags & (MAP_SHARED | MAP_PRIVATE);
-
-    if (type != MAP_SHARED && type != MAP_PRIVATE)
-        return -EINVAL;
-
-    /*
-     * Shared and writable would need writes to reach the file (or the
-     * other process): not possible with copied pages. Shared read-only is
-     * a copy too, and only misses later changes to the file.
-     */
-    if (type == MAP_SHARED && (prot & PROT_WRITE))
-    {
-        klog("[mmap] pid %u: MAP_SHARED with PROT_WRITE is not supported\n", proc->pid);
-        return -EINVAL;
-    }
+    uint32_t vma_flags = type == MAP_SHARED ? VMA_SHARED : 0;
+    vm_object_t *obj = 0;
+    int err = 0;
 
     if (!(flags & MAP_ANONYMOUS))
     {
-        file_t *file = fd_get(proc, fd);
-
-        if (!file)
-            return -EBADF;
-
-        if ((file->flags & O_ACCMODE) == O_WRONLY)
-            return -EACCES;
-
-        if (file->type != FILE_INODE || file->inode->type != INODE_FILE)
-            return -ENODEV;
-
         if (pgoff > 0xFFFFFu)
             return -EINVAL;     /* offsets past 4 GB */
 
-        inode = file->inode;
+        err = file_mapping(proc, fd, prot, &vma_flags, &obj);
+    }
+    else
+    {
+        pgoff = 0;
+
+        if (type == MAP_SHARED && !(obj = object_anonymous()))
+            err = -ENOMEM;
     }
 
-    if (len / PAGE_SIZE > pmm_free_frame_count())
-        return -ENOMEM;
+    if (err != 0)
+        return err;
+
+    /*
+     * Memory is only taken when it is touched, but a request that cannot
+     * be met at all fails now, where the program can handle it.
+     */
+    err = -ENOMEM;
+
+    int own_memory = (flags & MAP_ANONYMOUS) || (type == MAP_PRIVATE && (prot & PROT_WRITE));
+
+    if (own_memory && prot != PROT_NONE && !(flags & MAP_NORESERVE) &&
+        len / PAGE_SIZE > pmm_available_frame_count())
+        goto fail;
 
     uaddr_t start;
 
-    if (flags & MAP_FIXED)
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE))
     {
-        if ((addr & (PAGE_SIZE - 1)) || !user_range(layout, addr, len))
-            return -EINVAL;
+        err = -EINVAL;
 
-        /* Whatever was there goes, as on Linux. */
-        vmm_unmap_range(pd, addr, len);
+        if ((addr & (PAGE_SIZE - 1)) || !user_range(layout, addr, len))
+            goto fail;
+
+        err = -EEXIST;
+
+        if ((flags & MAP_FIXED_NOREPLACE) && vm_find_free(pd, addr, addr + len, len) != addr)
+            goto fail;
+
         start = addr;
     }
     else
@@ -142,61 +129,145 @@ long process_mmap(process_t *proc, uaddr_t addr, size_t len, uint32_t prot,
          * area's end (ld.so asks for a program's fixed address this way).
          */
         if (addr >= USER_SPACE_START && addr <= layout->mmap_end && layout->mmap_end - addr >= len &&
-            vmm_find_free(pd, addr, addr + len, len) == addr)
+            vm_find_free(pd, addr, addr + len, len) == addr)
             start = addr;
         else
-            start = vmm_find_free(pd, layout->mmap_base, layout->mmap_end, len);
+            start = vm_find_free(pd, layout->mmap_base, layout->mmap_end, len);
 
         if (!start)
-            return -ENOMEM;
+            goto fail;
     }
 
-    int err = map_pages(pd, start, len, prot_flags(prot), inode, pgoff * PAGE_SIZE);
+    if ((err = vm_map(pd, start, len, implied(pd, prot), vma_flags, obj, pgoff)) == 0)
+        return (long)start;
 
-    return err ? err : (long)start;
+fail:
+    if (obj)
+        object_put(obj);
+
+    return err;
+}
+
+/* The page range of a call on existing memory: its rounded length, 0, or -errno. */
+static long page_range(process_t *proc, uaddr_t addr, size_t len, int outside)
+{
+    if (addr & (PAGE_SIZE - 1))
+        return -EINVAL;
+
+    if (len == 0)
+        return 0;
+
+    len = PAGE_ALIGN_UP(len);
+
+    return len && user_range(vmm_layout(proc->page_directory), addr, len) ? (long)len : outside;
 }
 
 long process_mprotect(process_t *proc, uaddr_t addr, size_t len, uint32_t prot)
 {
     pte_t *pd = proc->page_directory;
 
-    if ((addr & (PAGE_SIZE - 1)) || (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)))
+    if (prot & ~PROT_ALL)
         return -EINVAL;
 
-    len = PAGE_ALIGN_UP(len);
+    long size = page_range(proc, addr, len, -ENOMEM);
 
-    if (len == 0)
-        return 0;
+    /* A long may be negative for more than 2GB of an i386 program's memory. */
+    if (size == 0 || (size < 0 && size >= -4095))
+        return size;
 
-    if (!user_range(vmm_layout(pd), addr, len))
-        return -ENOMEM;
-
-    /* All or nothing: every page must be mapped. */
-    for (size_t off = 0; off < len; off += PAGE_SIZE)
-        if (!vmm_get_pte(pd, addr + off))
-            return -ENOMEM;
-
-    for (size_t off = 0; off < len; off += PAGE_SIZE)
-    {
-        pte_t pte = vmm_get_pte(pd, addr + off);
-
-        vmm_map(pd, addr + off, PTE_ADDR(pte), prot_flags(prot));
-    }
-
-    return 0;
+    return vm_protect(pd, addr, (size_t)size, implied(pd, prot));
 }
 
 long process_munmap(process_t *proc, uaddr_t addr, size_t len)
 {
-    if ((addr & (PAGE_SIZE - 1)) || len == 0)
+    long size = len ? page_range(proc, addr, len, -EINVAL) : -EINVAL;
+
+    if (size < 0 && size >= -4095)
+        return size;
+
+    return vm_unmap(proc->page_directory, addr, (size_t)size);
+}
+
+long process_madvise(process_t *proc, uaddr_t addr, size_t len, int advice)
+{
+    long size = page_range(proc, addr, len, -ENOMEM);
+
+    if (size == 0 || (size < 0 && size >= -4095))
+        return size;
+
+    switch (advice)
+    {
+        case MADV_DONTNEED:
+            return vm_discard(proc->page_directory, addr, (size_t)size);
+
+        /* Hints about future use: nothing to do for them. */
+        case MADV_NORMAL:
+        case MADV_RANDOM:
+        case MADV_SEQUENTIAL:
+        case MADV_WILLNEED:
+        case MADV_HUGEPAGE:
+        case MADV_NOHUGEPAGE:
+        case MADV_DONTDUMP:
+        case MADV_DODUMP:
+            return 0;
+
+        /* MADV_FREE too: callers fall back to MADV_DONTNEED. */
+        default:
+            return -EINVAL;
+    }
+}
+
+long process_mremap(process_t *proc, uaddr_t addr, size_t old_len, size_t new_len, int flags)
+{
+    pte_t *pd = proc->page_directory;
+    const user_layout_t *layout = vmm_layout(pd);
+
+    old_len = PAGE_ALIGN_UP(old_len);
+    new_len = PAGE_ALIGN_UP(new_len);
+
+    if ((addr & (PAGE_SIZE - 1)) || !old_len || !new_len || (flags & ~MREMAP_MAYMOVE))
         return -EINVAL;
 
-    len = PAGE_ALIGN_UP(len);
+    if (!user_range(layout, addr, old_len))
+        return -EFAULT;
 
-    if (!user_range(vmm_layout(proc->page_directory), addr, len))
+    if (new_len <= old_len)
+    {
+        int err = new_len < old_len ? vm_unmap(pd, addr + new_len, old_len - new_len) : 0;
+
+        return err ? err : (long)addr;
+    }
+
+    size_t more = new_len - old_len;
+
+    if (more / PAGE_SIZE > pmm_available_frame_count())
+        return -ENOMEM;
+
+    uaddr_t to = addr;
+
+    if (!user_range(layout, addr, new_len) ||
+        vm_find_free(pd, addr + old_len, addr + new_len, more) != addr + old_len)
+    {
+        if (!(flags & MREMAP_MAYMOVE) ||
+            !(to = vm_find_free(pd, layout->mmap_base, layout->mmap_end, new_len)))
+            return -ENOMEM;
+    }
+
+    int err = vm_extend(pd, addr, old_len, to, new_len);
+
+    return err ? err : (long)to;
+}
+
+long process_msync(process_t *proc, uaddr_t addr, size_t len, int flags)
+{
+    if ((flags & ~(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) || (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC))
         return -EINVAL;
 
-    vmm_unmap_range(proc->page_directory, addr, len);
+    long size = page_range(proc, addr, len, -ENOMEM);
 
-    return 0;
+    if (size == 0 || (size < 0 && size >= -4095))
+        return size;
+
+    /* MS_ASYNC: the flusher thread writes it soon anyway. */
+    return vm_sync(proc->page_directory, addr, (size_t)size, flags & MS_SYNC);
 }

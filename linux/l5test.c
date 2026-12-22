@@ -20,8 +20,7 @@
 
 /*
  * L5a: /dev/urandom and getrandom, /proc/self/exe, mprotect and the
- * protection bits of mmap, file mappings (MAP_PRIVATE, read-only
- * MAP_SHARED).
+ * protection bits of mmap, file mappings (l9test has the shared ones).
  */
 
 static int failures;
@@ -79,7 +78,7 @@ static void proc_tests(const char *argv0)
           n == SELF_LEN && memcmp(buf, SELF, SELF_LEN) == 0);
 
     n = readlink("/proc/self/exe", buf, 6);
-    check("... truncated to the buffer, no NUL", n == 6 && memcmp(buf, "/linux", 6) == 0);
+    check("... truncated to the buffer, no NUL", n == 6 && memcmp(buf, SELF, 6) == 0);
 
     chdir("/proc/self");
     n = readlink("exe", buf, sizeof(buf));
@@ -280,9 +279,12 @@ static void file_tests(void)
     check("MAP_SHARED read-only", m != MAP_FAILED && m[100] == data[100]);
     munmap(m, 4096);
 
+    close(fd);
+
+    fd = open(path, O_RDONLY);
     errno = 0;
-    check("MAP_SHARED + PROT_WRITE -> EINVAL",
-          mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED && errno == EINVAL);
+    check("MAP_SHARED + PROT_WRITE, read-only fd -> EACCES",
+          mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED && errno == EACCES);
     close(fd);
 
     fd = open(path, O_WRONLY);

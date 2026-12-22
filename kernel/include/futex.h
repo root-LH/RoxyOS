@@ -6,7 +6,8 @@
 
 /*
  * Futexes (Linux futex(2)): threads sleep on a 32-bit word of user
- * memory, named by (address space, address). Waiters hang on one of a
+ * memory, named by (address space, address), or in shared memory by its
+ * place in the shared object (vm_futex_key). Waiters hang on one of a
  * few hashed wait queues and are told apart by their key.
  */
 

@@ -4,6 +4,7 @@
 #include "../include/string.h"
 #include "../include/printk.h"
 #include "../include/rtc.h"
+#include "../include/pagecache.h"
 
 typedef struct
 {
@@ -347,6 +348,89 @@ static int free_blocks(rxfs_t *rx, inode_t *inode)
     inode->mtime = inode->ctime = rtc_now();
 
     return inode_store(inode);
+}
+
+/*
+ * Frees the file blocks from keep on that hang below index block (depth
+ * as for free_index), which covers the file from block first. Returns 1 if
+ * the index block itself went too.
+ */
+static int trim_index(rxfs_t *rx, uint32_t block, int depth, uint32_t first, uint32_t keep)
+{
+    uint32_t ptrs[RXFS_PTRS];
+    uint32_t span = depth > 1 ? RXFS_PTRS : 1;
+    int changed = 0;
+
+    if (first >= keep)
+    {
+        free_index(rx, block, depth);
+        return 1;
+    }
+
+    if (blk_read(rx, block, ptrs) != 0)
+        return 0;
+
+    for (uint32_t i = 0; i < RXFS_PTRS; i++)
+    {
+        uint32_t at = first + i * span;
+
+        if (!ptrs[i] || at + span <= keep)
+            continue;
+
+        if (depth > 1 && !trim_index(rx, ptrs[i], depth - 1, at, keep))
+            continue;
+
+        if (depth == 1)
+            bfree(rx, ptrs[i]);
+
+        ptrs[i] = 0;
+        changed = 1;
+    }
+
+    if (changed)
+        blk_write(rx, block, ptrs);
+
+    return 0;
+}
+
+/* Frees what a file shortened to size bytes (> 0) no longer needs. */
+static int trim_blocks(rxfs_t *rx, inode_t *inode, uint32_t size)
+{
+    uint32_t keep = (size + RXFS_BLOCK_SIZE - 1) / RXFS_BLOCK_SIZE;
+    uint32_t tail = size % RXFS_BLOCK_SIZE;
+    uint32_t last = tail ? bmap(rx, inode, keep - 1, 0) : 0;
+
+    /* The rest of the last block must read as zeros if the file grows again. */
+    if (last)
+    {
+        uint8_t block[RXFS_BLOCK_SIZE];
+
+        if (blk_read(rx, last, block) != 0)
+            return -1;
+
+        memset(block + tail, 0, RXFS_BLOCK_SIZE - tail);
+
+        if (blk_write(rx, last, block) != 0)
+            return -1;
+    }
+
+    for (uint32_t i = keep; i < RXFS_DIRECT; i++)
+    {
+        if (inode->data[i])
+            bfree(rx, inode->data[i]);
+
+        inode->data[i] = 0;
+    }
+
+    if (inode->data[RXFS_INDIRECT] &&
+        trim_index(rx, inode->data[RXFS_INDIRECT], 1, RXFS_DIRECT, keep))
+        inode->data[RXFS_INDIRECT] = 0;
+
+    if (inode->data[RXFS_DINDIRECT] &&
+        trim_index(rx, inode->data[RXFS_DINDIRECT], 2, RXFS_DIRECT + RXFS_PTRS, keep))
+        inode->data[RXFS_DINDIRECT] = 0;
+
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -712,6 +796,37 @@ out:
     return r;
 }
 
+/*
+ * The last name of inode (which we hold a reference to) is gone. A file
+ * that is open or mapped stays, without a name, until the last user lets go
+ * (rx_evict); its link count of 0 has mount free it if we never get there.
+ */
+static void drop_inode(rxfs_t *rx, inode_t *inode)
+{
+    if (inode->refcount > 1)
+    {
+        inode->unlinked = 1;
+        inode->nlink = 0;
+        inode_store(inode);
+        return;
+    }
+
+    pagecache_forget(&rx->fs, inode->ino);
+    free_blocks(rx, inode);
+    ifree(rx, inode->ino);
+}
+
+static void rx_evict(inode_t *inode)
+{
+    rxfs_t *rx = RX(inode->fs);
+
+    kmutex_lock(&rx->lock);
+    pagecache_forget(&rx->fs, inode->ino);
+    free_blocks(rx, inode);
+    ifree(rx, inode->ino);
+    kmutex_unlock(&rx->lock);
+}
+
 static int rx_remove(inode_t *dir, const char *name, int dir_only)
 {
     rxfs_t *rx = RX(dir->fs);
@@ -731,16 +846,12 @@ static int rx_remove(inode_t *dir, const char *name, int dir_only)
 
     int is_dir = inode->type == INODE_DIR;
 
-    /*
-     * Open files (and directories being walked) cannot be removed: the
-     * inode cache never does I/O, so there is nobody to free them later.
-     */
     if (is_dir && !dir_only)
         r = -EISDIR;
     else if (!is_dir && dir_only)
         r = -ENOTDIR;
-    else if (inode->refcount > 1)
-        r = -EBUSY;
+    else if (is_dir && inode->refcount > 1)
+        r = -EBUSY;     /* being listed */
     else if (is_dir && !dir_empty(rx, inode))
         r = -ENOTEMPTY;
     else if (dir_set(rx, dir, offset, 0, 0) != 0)
@@ -754,8 +865,7 @@ static int rx_remove(inode_t *dir, const char *name, int dir_only)
         goto out;
     }
 
-    free_blocks(rx, inode);
-    ifree(rx, ino);
+    drop_inode(rx, inode);
     inode_put(inode);
 
     if (is_dir)
@@ -799,7 +909,7 @@ static int rx_rename(inode_t *old_dir, const char *old_name,
             goto out;
         }
 
-        /* Replace an existing file that nobody has open; never a directory. */
+        /* Replace an existing file; never a directory. */
         inode_t *victim;
 
         r = -ENFILE;
@@ -811,8 +921,6 @@ static int rx_rename(inode_t *old_dir, const char *old_name,
             r = inode->type == INODE_DIR ? -ENOTEMPTY : -EISDIR;
         else if (inode->type == INODE_DIR)
             r = -ENOTDIR;
-        else if (victim->refcount > 1)
-            r = -EBUSY;
         else if (dir_set(rx, new_dir, target_offset, ino, new_name) != 0)
             r = -EIO;
         else
@@ -820,8 +928,7 @@ static int rx_rename(inode_t *old_dir, const char *old_name,
 
         if (r == 0)
         {
-            free_blocks(rx, victim);
-            ifree(rx, target);
+            drop_inode(rx, victim);
             inode_put(victim);
 
             r = dir_set(rx, old_dir, offset, 0, 0) == 0 ? 0 : -EIO;
@@ -928,12 +1035,34 @@ static int rx_write(inode_t *inode, uint32_t offset, const void *buf, uint32_t l
     return r;
 }
 
-static int rx_truncate(inode_t *inode)
+static int rx_resize(inode_t *inode, uint32_t size)
 {
     rxfs_t *rx = RX(inode->fs);
+    int r = 0;
+
+    if (size > RXFS_MAX_FILE_SIZE)
+        return -EFBIG;
 
     kmutex_lock(&rx->lock);
-    int r = free_blocks(rx, inode);
+
+    if (size == 0)
+    {
+        r = free_blocks(rx, inode);
+    }
+    else
+    {
+        /* Grown: blocks that are not there read as zeros. */
+        if (size < inode->size)
+            r = trim_blocks(rx, inode, size);
+
+        if (r == 0)
+        {
+            inode->size = size;
+            inode->mtime = inode->ctime = rtc_now();
+            r = inode_store(inode);
+        }
+    }
+
     kmutex_unlock(&rx->lock);
 
     return r < 0 ? -EIO : r;
@@ -1002,7 +1131,8 @@ static const fs_ops_t rxfs_ops =
     .readdir  = rx_readdir,
     .read     = rx_read,
     .write    = rx_write,
-    .truncate = rx_truncate,
+    .resize   = rx_resize,
+    .evict    = rx_evict,
     .statfs   = rx_statfs,
     .store    = rx_store,
 };
@@ -1145,6 +1275,35 @@ int rxfs_format(uint32_t start_lba, uint32_t sectors)
     return 0;
 }
 
+/* Files deleted while in use when the machine went down: no names (link count 0), but not freed. */
+static void free_orphans(rxfs_t *rx)
+{
+    uint8_t buf[RXFS_BLOCK_SIZE];
+
+    for (uint32_t b = 0; b < rx->sb.inode_blocks; b++)
+    {
+        if (blk_read(rx, rx->sb.inode_start + b, buf) != 0)
+            return;
+
+        const rxfs_dinode_t *table = (const rxfs_dinode_t *)buf;
+
+        for (uint32_t i = 0; i < RXFS_INODES_PER_BLOCK; i++)
+        {
+            uint32_t ino = b * RXFS_INODES_PER_BLOCK + i;
+            inode_t *inode;
+
+            if (ino <= RXFS_ROOT_INO || table[i].type != INODE_FILE || table[i].nlink != 0 ||
+                iget(rx, ino, &inode) != 0)
+                continue;
+
+            free_blocks(rx, inode);
+            ifree(rx, ino);
+            inode_put(inode);
+            klog("[rxfs] freed deleted file %u\n", ino);
+        }
+    }
+}
+
 fs_t *rxfs_mount(uint32_t start_lba, uint32_t sectors)
 {
     rxfs_t *rx = &rxfs;
@@ -1182,6 +1341,8 @@ fs_t *rxfs_mount(uint32_t start_lba, uint32_t sectors)
 
     /* The file system keeps this reference for as long as it is mounted. */
     rx->fs.root = root;
+
+    free_orphans(rx);
 
     klog("[rxfs] mounted: %u blocks (%u KB), %u inodes\n",
          rx->sb.block_count, rx->sb.block_count / 2, rx->sb.inode_count);

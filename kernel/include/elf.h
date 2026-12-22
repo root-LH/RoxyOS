@@ -31,10 +31,16 @@
 #define EV_CURRENT 1
 
 /* Program Header Type */
+/* Segment rights */
+#define PF_X 0x1
+#define PF_W 0x2
+#define PF_R 0x4
+
 #define PT_NULL   0
 #define PT_LOAD   1
 #define PT_INTERP 3     /* dynamically linked: names its interpreter */
 #define PT_PHDR   6     /* where the program headers are in memory */
+#define PT_GNU_STACK 0x6474e551     /* flags: whether the stack is executable */
 #define PT_TLS    7
 
 typedef struct

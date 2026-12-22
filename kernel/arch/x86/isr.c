@@ -3,7 +3,7 @@
 #include "../../include/printk.h"
 #include "../../include/process.h"
 #include "../../include/scheduler.h"
-#include "../../include/paging.h"
+#include "../../include/vm.h"
 
 #define EXC_DEVICE_NOT_AVAILABLE 7
 #define EXC_PAGE_FAULT 14
@@ -130,6 +130,25 @@ static registers_t *user_fault(registers_t *r, int sig, int code, uaddr_t addr)
     return next;
 }
 
+/*
+ * The faulting page is there now. Waiting for the disk took time: a
+ * process that was killed or told to stop meanwhile does so first.
+ */
+static registers_t *fault_done(process_t *proc, registers_t *r)
+{
+    proc->trapframe = r;
+
+    if (!proc->killed && !proc->sig_stop)
+        return r;
+
+    process_syscall_exit(proc, r, 0, 0);
+
+    registers_t *next = process_reschedule_from_trap(r);
+    scheduler_clear_resched();
+
+    return next;
+}
+
 static registers_t *page_fault_handler(registers_t *r)
 {
     uaddr_t addr = read_cr2();
@@ -141,20 +160,36 @@ static registers_t *page_fault_handler(registers_t *r)
 
     process_t *proc = process_current();
 
-    /* First touch of a stack page below the mapped part: map it and retry. */
-    if (from_user_mode(r) && proc && proc->type == PROCESS_USER &&
-        !(err & PF_PRESENT) && vmm_grow_stack(proc->page_directory, addr) > 0)
-        return r;
-
     if (from_user_mode(r) && proc && proc->type == PROCESS_USER)
     {
-        if (!catches(proc, SIGSEGV))
+        int sig = SIGSEGV, code = SEGV_MAPERR;
+
+        proc->trapframe = r;
+
+        int why = (err & PF_RSVD) ? -EFAULT :
+                  vm_fault(proc->page_directory, addr,
+                           (err & PF_IFETCH) ? PROT_EXEC : (err & PF_WRITE) ? PROT_WRITE : PROT_READ);
+
+        if (why == 0 || proc->killed)
+            return fault_done(proc, r);
+
+        switch (why)
+        {
+            case -EACCES: code = SEGV_ACCERR; break;
+            case -ENXIO:
+            case -EIO:    sig = SIGBUS; code = BUS_ADRERR; break;
+            case -ENOMEM: sig = SIGKILL; code = SI_KERNEL; break;
+        }
+
+        if (sig == SIGKILL)
+            kprintf("\n[page fault] pid %u: out of memory\n", proc->pid);
+        else if (!catches(proc, sig))
             kprintf("\n[page fault] pid %u: %s %s at %p (%s%s), eip=%p\n",
                     proc->pid, mode, access, (void *)addr, cause,
                     (err & PF_RSVD) ? ", reserved bit" : "",
                     (void *)frame_ip(r));
 
-        return user_fault(r, SIGSEGV, (err & PF_PRESENT) ? SEGV_ACCERR : SEGV_MAPERR, addr);
+        return user_fault(r, sig, code, addr);
     }
 
     panic_regs(r, "Page Fault: %s %s at %p (%s%s)\npid=%u",

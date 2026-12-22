@@ -8,6 +8,7 @@
 #define PAGE_USER       0x4
 #define PAGE_PWT        0x8     /* write-through */
 #define PAGE_PCD        0x10    /* cache disabled (device registers) */
+#define PAGE_LARGE      0x80    /* in a table one level up: a 2MB page (x86-64's direct map) */
 
 /*
  * Page tables are walked level by level (PT_LEVELS, PT_ENTRIES per table,
@@ -19,6 +20,10 @@
 #ifdef __x86_64__
 
 typedef uint64_t pte_t;
+
+/* Not executable: bit 63, or 0 on a CPU without it. */
+extern pte_t vmm_nx;
+#define PAGE_NX vmm_nx
 
 #define PT_LEVELS   4
 #define PT_ENTRIES  512
@@ -43,8 +48,11 @@ typedef uint64_t pte_t;
 /* The kernel half: root entries 256~511, shared by every address space. */
 #define KERNEL_SPACE_START  PHYS_MAP_BASE
 
-/* The PMM manages physical memory below this (ROADMAP 64-5 goes past 4GB). */
-#define PHYS_MEMORY_LIMIT   0x100000000UL
+/*
+ * The PMM manages physical memory below this: 64GB, whose page_t array
+ * still fits behind the kernel in the 1GB that boot/stage2.asm maps.
+ */
+#define PHYS_MEMORY_LIMIT   0x1000000000UL
 
 /* How much the direct map covers: up to the end of RAM below the limit (pmm_init). */
 extern phys_addr_t kernel_phys_map_size;
@@ -53,6 +61,9 @@ extern phys_addr_t kernel_phys_map_size;
 #else
 
 typedef uint32_t pte_t;
+
+/* Two-level tables have no such bit: what is readable is executable. */
+#define PAGE_NX 0
 
 #define PT_LEVELS   2
 #define PT_ENTRIES  1024
@@ -83,13 +94,11 @@ typedef uint32_t pte_t;
  * 0~4MB is left unmapped so NULL pointer accesses fault.
  * Kernel half: KERNEL_SPACE_START~ physical map, KERNEL_HEAP_START (memory.h) heap.
  *
- * Only the top USER_STACK_PAGES of the stack are mapped by exec. The rest
- * of the area is mapped a zeroed page at a time when first touched: by a
- * page fault in user mode, or by the kernel copying to/from it.
+ * Pages get their memory when they are first touched, by the program or by
+ * the kernel copying to or from them (vm.h).
  */
 #define USER_SPACE_START   0x00400000
 #define USER_STACK_MAX     (8 * 1024 * 1024)
-#define USER_STACK_PAGES   4
 
 /*
  * The rest depends on the ABI of the program: an i386 one ends at 3GB on
@@ -112,11 +121,14 @@ typedef struct
 
 void paging_init(void);
 
+/* Whether the kernel runs on its own page tables yet (P2V then reaches every frame). */
+int paging_ready(void);
+
 /*
  * Kernel-half helpers (shared by every process). map_page panics on failure.
  * unmap_page returns the frame that was mapped (0 if none); it does not free it.
  */
-void map_page(uintptr_t virt, phys_addr_t phys, uint32_t flags);
+void map_page(uintptr_t virt, phys_addr_t phys, pte_t flags);
 phys_addr_t unmap_page(uintptr_t virt);
 
 /* Translates virt in the active address space. Returns 0 and sets *phys, or -1. */
@@ -127,22 +139,27 @@ pte_t *vmm_kernel_directory(void);
 pte_t *vmm_current_directory(void);
 
 /*
- * New address space: kernel half shared with the kernel's, user half empty.
- * native: laid out for an x86-64 program (x86-64 kernel only).
+ * New address space (vm.c): kernel half shared with the kernel's, user half
+ * empty. native: laid out for an x86-64 program (x86-64 kernel only).
  */
 pte_t *vmm_create_address_space(int native);
 
+/* Only its root table, and freeing that with all user page tables and the pages' references. */
+pte_t *vmm_create_root(int native);
+void vmm_free_root(pte_t *pd);
+
 /* The user half's layout, set when pd was created. */
 const user_layout_t *vmm_layout(const pte_t *pd);
+int vmm_is_native(const pte_t *pd);
 
-/* New address space whose user half is a private copy of src's (for fork). */
+/* New address space with src's mappings, for fork: private pages are copied when either side writes. */
 pte_t *vmm_clone_address_space(pte_t *src);
 
-/* Frees every user page, user page table and the root itself. */
+/* Drops every mapping, user page table and the root itself. */
 void vmm_destroy_address_space(pte_t *pd);
 
 /* Maps virt -> phys in pd. Returns 0 on success, -1 if out of memory. */
-int vmm_map(pte_t *pd, uintptr_t virt, phys_addr_t phys, uint32_t flags);
+int vmm_map(pte_t *pd, uintptr_t virt, phys_addr_t phys, pte_t flags);
 
 /*
  * Removes the mapping for virt and returns the frame it pointed to (0 if it
@@ -157,49 +174,38 @@ int vmm_get_physaddr(pte_t *pd, uintptr_t virt, phys_addr_t *phys);
 pte_t vmm_get_pte(pte_t *pd, uintptr_t virt);
 
 /*
- * Highest start address of len (page-aligned) unmapped bytes inside
- * [lo, hi) of pd, or 0 if there is no such gap. Page tables that are
- * not there are skipped whole, so a mostly empty area is quick.
+ * The first present page entry at or after *va and below end; *va is
+ * moved to its address. Missing tables are skipped whole. 0 if none.
  */
-uaddr_t vmm_find_free(pte_t *pd, uaddr_t lo, uaddr_t hi, size_t len);
+pte_t *vmm_next_page(pte_t *pd, uintptr_t *va, uintptr_t end);
+
+/* After changing entries directly: forgets what the TLB holds of pd, or of one page. */
+void vmm_flush(pte_t *pd);
+void vmm_flush_page(pte_t *pd, uintptr_t virt);
 
 /*
  * Unmaps every page of [start, start + len) (page-aligned) in pd and
- * frees the frames. Unmapped pages are skipped.
+ * drops their references to the frames. Unmapped pages are skipped.
  */
 void vmm_unmap_range(pte_t *pd, uaddr_t start, size_t len);
 
-/* Pages mapped in the user half of pd (all of them are in memory: no swap). */
+/* Pages of the user half of pd that are in memory now. */
 size_t vmm_user_page_count(pte_t *pd);
-
-/*
- * /proc/<pid>/maps: the first run of mapped user pages at or after
- * *start with the same PAGE_USER / PAGE_WRITABLE bits: [*start, *end)
- * and those bits (with PAGE_PRESENT) in *flags. Returns 0 if none.
- */
-int vmm_next_region(pte_t *pd, uaddr_t *start, uaddr_t *end, uint32_t *flags);
 
 /* Loads pd into CR3 if it is not already active. */
 void vmm_switch(pte_t *pd);
 
 /*
- * Checks that [addr, addr+len) lies in user space and every page is mapped
- * user-accessible (and writable when write != 0). Returns 1 if OK.
+ * Checks that a user program could read (or write) all of [addr, addr+len),
+ * bringing its pages in. Returns 1 if OK.
  */
 int vmm_user_range_ok(pte_t *pd, uaddr_t addr, size_t len, int write);
 
 /*
- * Grows the user stack of pd to cover addr: maps a zeroed, writable page
- * there if addr is in the stack area and not mapped yet. Returns 1 if a
- * page was mapped, 0 if addr is not a missing stack page, -1 if out of memory.
- */
-int vmm_grow_stack(pte_t *pd, uaddr_t addr);
-
-/*
  * Copy between the kernel and the user half of pd (which need not be the
- * active address space). Every user page must be mapped user-accessible,
- * and writable for copy_to_user (missing stack pages are grown on the
- * way). Return 0, or -1 if any page is not.
+ * active address space), with the program's own rights; missing pages are
+ * brought in on the way, which may sleep. Return 0, or -1 if a page is not
+ * accessible (some bytes may have been copied).
  */
 int copy_from_user(pte_t *pd, void *dst, uaddr_t src, size_t len);
 int copy_to_user(pte_t *pd, uaddr_t dst, const void *src, size_t len);

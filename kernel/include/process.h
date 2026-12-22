@@ -249,7 +249,7 @@ typedef struct process
     uaddr_t clear_child_tid;
 
     /* futex wait (kernel/futex.c): what this thread sleeps on, and FUTEX_WAIT_BITSET's bits. */
-    pte_t *futex_pd;
+    const void *futex_space;
     uaddr_t futex_addr;
     uint32_t futex_bitset;
 
@@ -346,6 +346,9 @@ int process_send_thread_signal(int tgid, int tid, int sig);
  * waiting.
  */
 int process_waitpid(int pid, int *status, int options);
+
+/* For waitid(), with WNOWAIT: children that ended do not count. */
+#define WAIT_NOT_EXITED 0x100
 
 /*
  * process_waitpid() on one child: returns its exit code (0~255, 128 + n

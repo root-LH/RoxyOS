@@ -445,7 +445,36 @@ $(LINUX64_BUILD)/dyn/%: $(LINUX64_BUILD)/dyn/%.o $(MUSL64_SO) $(DYN64_LINKED)
 
 .SECONDARY: $(LINUX64_ELFS:%=%.o) $(DYN64_ELFS:%=%.o) $(DYN64_SOS:%.so=%.o)
 
-linux64: $(LINUX64_ELFS) $(DYN64_ELFS) $(DYN64_SOS)
+linux64: $(LINUX64_ELFS) $(DYN64_ELFS) $(DYN64_SOS) $(GLIBC_ELFS)
+
+# ---- glibc (64-5): 호스트 배포판의 gcc가 평소처럼 만드는 동적 x86-64 프로그램 → /glibc/ ----
+# linux/의 시험 프로그램(musl용과 같은 소스)과 linux/glibc/*. 로더와 라이브러리는 호스트의 파일을
+# 그대로 이미지에 넣음 (/lib64, /lib/x86_64-linux-gnu). C++ 시험은 g++가 있을 때만
+GLIBC_BUILD  = $(BUILD)/glibc
+GLIBC_SHARED = hello l1test l3test l5test l6test l8test l9test threadtest
+GLIBC_ONLY  := $(basename $(notdir $(wildcard linux/glibc/*.c)))
+GLIBC_CXX   := $(if $(shell command -v g++),$(basename $(notdir $(wildcard linux/glibc/*.cc))))
+GLIBC_PROGS  = $(GLIBC_SHARED) $(GLIBC_ONLY) $(GLIBC_CXX)
+GLIBC_ELFS   = $(GLIBC_PROGS:%=$(GLIBC_BUILD)/%)
+GLIBC_LIBS   = libc.so.6 libm.so.6 libgcc_s.so.1 $(if $(GLIBC_CXX),libstdc++.so.6)
+GLIBC_LDSO   = ld-linux-x86-64.so.2
+GLIBC_CFLAGS = -m64 -O2 -Wall -Wextra -MMD -MP -DLINUX_DIR='"/glibc"'
+glibc_file   = $(realpath $(shell $(CC) -m64 -print-file-name=$(1)))
+GLIBC_FILES := $(foreach p,$(GLIBC_PROGS),/glibc/$(p) $(GLIBC_BUILD)/$(p)) \
+               /lib64/$(GLIBC_LDSO) $(call glibc_file,$(GLIBC_LDSO)) \
+               $(foreach l,$(GLIBC_LIBS),/lib/x86_64-linux-gnu/$(l) $(call glibc_file,$(l)))
+
+$(GLIBC_BUILD)/%: linux/%.c
+	@mkdir -p $(@D)
+	$(CC) $(GLIBC_CFLAGS) -o $@ $<
+
+$(GLIBC_BUILD)/%: linux/glibc/%.c
+	@mkdir -p $(@D)
+	$(CC) $(GLIBC_CFLAGS) -o $@ $<
+
+$(GLIBC_BUILD)/%: linux/glibc/%.cc
+	@mkdir -p $(@D)
+	g++ $(GLIBC_CFLAGS) -o $@ $<
 
 # ---- busybox (L6): 정적 i386 busybox → /bin/busybox ----
 # musl과 같이 릴리스를 받아(SHA-256 확인) defconfig + ports/busybox/config로 설정하고, tools/musl-cc
@@ -595,12 +624,14 @@ $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel-boot.el
 #   /bin32      i386 프로그램과 tcc (compat 모드 시험용)
 #   /usr/lib64  x86-64 libc.a·crt0.o·tcc/ (i386 것은 os.img처럼 /usr/lib)
 #   /usr/src    둘 다 빌드: make, make ARCH=i386
+#   /glibc      glibc에 동적 링크된 시험 프로그램
 USER64_FILES = $(foreach p,$(USER_PROGS) tcc,/bin/$(p) $(USER64_BUILD)/$(p).elf /bin32/$(p) $(USER_BUILD)/$(p).elf) \
                /bin/i386-tcc $(USER_BUILD)/tcc.elf \
                /usr/lib64/libc.a $(USER64_LIBC) /usr/lib64/crt0.o $(USER64_BUILD)/crt0.o \
                /usr/lib64/tcc/libtcc1.a $(TCC_BUILD)/lib64/libtcc1.a \
                $(foreach h,$(TCC_HEADERS),/usr/lib64/tcc/include/$(h) $(TCC_SRC)/include/$(h)) \
-               /usr/src/arch.mk ports/selfhost/arch-x86_64.mk
+               /usr/src/arch.mk ports/selfhost/arch-x86_64.mk \
+               $(GLIBC_FILES)
 
 $(BUILD)/os64.img: $(BUILD)/os.img $(KERNEL64_BUILD)/kernel-boot.elf $(filter-out /%,$(USER64_FILES))
 	cp $(BUILD)/os.img $@

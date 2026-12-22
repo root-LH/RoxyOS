@@ -14,10 +14,17 @@ SECTIONS
         *(.text .text.*)
     }
 
+    /* 경계는 페이지 단위: 코드는 읽기·실행, .rodata는 읽기, 나머지는 읽기·쓰기 (paging_init) */
+    . = ALIGN(4096);
+    _text_end = .;
+
     .rodata : AT(ADDR(.rodata) - KERNEL_VMA)
     {
         *(.rodata .rodata.*)
     }
+
+    . = ALIGN(4096);
+    _rodata_end = .;
 
     .data : AT(ADDR(.data) - KERNEL_VMA)
     {

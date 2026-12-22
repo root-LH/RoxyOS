@@ -1,5 +1,6 @@
 #include "include/file.h"
 #include "include/process.h"
+#include "include/pagecache.h"
 #include "include/vfs.h"
 #include "include/string.h"
 #include "include/cpu.h"
@@ -273,7 +274,7 @@ int file_read(file_t *file, void *buf, uint32_t len)
     if (devfs_is_tty(inode))
         return tty_read(buf, len, nonblocking(file));
 
-    int n = inode->fs->ops->read(inode, file->offset, buf, len);
+    int n = pagecache_read(inode, file->offset, buf, len);
 
     if (n > 0 && inode->type == INODE_FILE)
         file->offset += n;
@@ -292,7 +293,7 @@ int file_read_at(file_t *file, void *buf, uint32_t len, uint32_t pos)
     if (len == 0)
         return 0;
 
-    return file->inode->fs->ops->read(file->inode, pos, buf, len);
+    return pagecache_read(file->inode, pos, buf, len);
 }
 
 int file_write(file_t *file, const void *buf, uint32_t len)
@@ -317,7 +318,7 @@ int file_write(file_t *file, const void *buf, uint32_t len)
     if (inode->type == INODE_FILE && (file->flags & O_APPEND))
         file->offset = inode->size;
 
-    int n = inode->fs->ops->write(inode, file->offset, buf, len);
+    int n = pagecache_write(inode, file->offset, buf, len);
 
     if (n > 0 && inode->type == INODE_FILE)
         file->offset += n;
@@ -342,7 +343,21 @@ int file_write_at(file_t *file, const void *buf, uint32_t len, uint32_t pos)
     if (file->flags & O_APPEND)
         pos = inode->size;
 
-    return inode->fs->ops->write(inode, pos, buf, len);
+    return pagecache_write(inode, pos, buf, len);
+}
+
+int file_resize(file_t *file, uint32_t size)
+{
+    if (!writable(file) || file->type != FILE_INODE)
+        return -EINVAL;
+
+    return vfs_resize(file->inode, size);
+}
+
+int file_sync(file_t *file)
+{
+    /* Everything but what shared mappings changed is on the disk already. */
+    return file->type == FILE_INODE ? pagecache_sync(file->inode) : -EINVAL;
 }
 
 int file_poll(file_t *file)

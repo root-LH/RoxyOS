@@ -1,3 +1,4 @@
+#include "include/pagecache.h"
 #include "include/printk.h"
 #include "include/vga.h"
 #include "include/idt.h"
@@ -83,6 +84,8 @@ void kernel_main(void)
     tss_set_kernel_stack((uintptr_t)&stack_top);
 
     scheduler_init();
+
+    pagecache_init();
 
     /* Network: loopback + the netd thread (needs the scheduler) */
     net_init();

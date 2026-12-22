@@ -2575,8 +2575,9 @@ int main(int argc, char **argv)
     setenv("HOME", "/", 0);
     setenv("SHELL", "/bin/sh", 0);
 
+    /* "--" ends the options: glibc's system() and popen() run sh -c -- command. */
     if (argc > 2 && strcmp(argv[1], "-c") == 0)
-        return run_line(argv[2]);
+        return run_line(argc > 3 && strcmp(argv[2], "--") == 0 ? argv[3] : argv[2]);
 
     /* -i: prompt for lines on standard input even though it is not the console. */
     if (argc == 2 && strcmp(argv[1], "-i") == 0)

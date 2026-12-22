@@ -53,10 +53,14 @@ void heap_get_stats(heap_stats_t *stats);
 
 /* Physical Memory Manager: sized from the E820 map */
 void pmm_init(void);
+/*
+ * A frame with one user (page.h), or 0. pmm_free_frame drops one user and
+ * frees the frame with the last.
+ */
 void* pmm_alloc_frame(void);
 void pmm_free_frame(void* frame_addr);
 /*
- * `count` physically contiguous frames (for device DMA). Returns the
+ * `count` physically contiguous frames below 4GB (for device DMA). Returns the
  * physical address of the first, or 0. Free with pmm_free_contig.
  */
 void *pmm_alloc_contig(uint32_t count);
@@ -72,6 +76,8 @@ void dma_free(void *virt, uint32_t size);
 
 uint32_t pmm_total_frame_count(void);
 uint32_t pmm_free_frame_count(void);
+/* Free frames and those the page cache would give up (some of them only once unmapped). */
+uint32_t pmm_available_frame_count(void);
 const struct e820_entry *pmm_memory_map(uint32_t *count);
 
 #endif

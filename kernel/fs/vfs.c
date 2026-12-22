@@ -10,6 +10,7 @@
 #include "../include/printk.h"
 #include "../include/panic.h"
 #include "../include/cpu.h"
+#include "../include/pagecache.h"
 
 /* Sectors before the file system: boot code and kernel (boot/stage1.asm). */
 #define FS_START_SECTOR 2048
@@ -33,7 +34,7 @@ inode_t *inode_get(fs_t *fs, uint32_t ino, int *is_new)
 
         if (inode->refcount == 0)
         {
-            if (!free_slot)
+            if (!free_slot && !inode->unlinked)
                 free_slot = inode;
             continue;
         }
@@ -48,6 +49,7 @@ inode_t *inode_get(fs_t *fs, uint32_t ino, int *is_new)
 
     if (free_slot)
     {
+        pagecache_detach(free_slot);
         memset(free_slot, 0, sizeof(inode_t));
         free_slot->fs = fs;
         free_slot->ino = ino;
@@ -94,10 +96,32 @@ void inode_put(inode_t *inode)
     uint32_t flags = irq_save();
 
     /* Metadata is written through on every change, so nothing to flush. */
-    if (inode->refcount > 0)
-        inode->refcount--;
+    if (inode->refcount > 0 && --inode->refcount == 0 && inode->unlinked)
+        pagecache_kick();
 
     irq_restore(flags);
+}
+
+void inode_evict_unlinked(void)
+{
+    for (int i = 0; i < INODE_CACHE_SIZE; i++)
+    {
+        inode_t *inode = &inode_cache[i];
+        uint32_t flags = irq_save();
+        int gone = inode->refcount == 0 && inode->unlinked;
+
+        if (gone)
+            inode->refcount = 1;
+
+        irq_restore(flags);
+
+        if (gone)
+        {
+            inode->fs->ops->evict(inode);
+            inode->unlinked = 0;
+            inode_put(inode);
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -359,6 +383,23 @@ int vfs_lookup(const char *path, inode_t **out)
     return r != 0 ? r : walk(abs, out);
 }
 
+/* A running program: its pages come from the file, which must stay as it is. */
+static int runs(const inode_t *inode)
+{
+    return inode->object && inode->object->deny_write > 0;
+}
+
+int vfs_resize(inode_t *inode, uint32_t size)
+{
+    if (inode->type == INODE_DIR)
+        return -EISDIR;
+
+    if (!pagecache_handles(inode))
+        return -EINVAL;
+
+    return runs(inode) ? -ETXTBSY : pagecache_resize(inode, size);
+}
+
 int vfs_open(const char *path, int flags, inode_t **out)
 {
     int writing = (flags & O_ACCMODE) != O_RDONLY;
@@ -403,9 +444,16 @@ int vfs_open(const char *path, int flags, inode_t **out)
         inode_put(inode);
         return -EISDIR;
     }
+    else if (writing && runs(inode))
+    {
+        inode_put(inode);
+        return -ETXTBSY;
+    }
     else if ((flags & O_TRUNC) && writing && inode->type == INODE_FILE)
     {
-        if ((r = inode->fs->ops->truncate(inode)) != 0)
+        r = pagecache_handles(inode) ? pagecache_resize(inode, 0) : inode->fs->ops->truncate(inode);
+
+        if (r != 0)
         {
             inode_put(inode);
             return r;
@@ -612,7 +660,7 @@ int vfs_read_all(const char *path, uint8_t **data, uint32_t *size)
     result = -EIO;
 
     if (inode->size > 0 &&
-        inode->fs->ops->read(inode, 0, buf, inode->size) != (int)inode->size)
+        pagecache_read(inode, 0, buf, inode->size) != (int)inode->size)
         goto out;
 
     *data = buf;
@@ -699,6 +747,9 @@ void vfs_init(void)
 
 int vfs_format(void)
 {
+    pagecache_sync_all();
+    inode_evict_unlinked();
+
     /* Open files would point at inodes that no longer exist. */
     for (int i = 0; i < INODE_CACHE_SIZE; i++)
     {
@@ -707,6 +758,8 @@ int vfs_format(void)
         if (inode->refcount > 0 && inode->fs == root_fs && inode != root_fs->root)
             return -1;
     }
+
+    pagecache_forget(root_fs, 0);
 
     if (rxfs_reformat(root_fs) != 0)
         return -1;

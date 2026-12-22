@@ -6,7 +6,7 @@
 static uintptr_t window_next = MMIO_WINDOW_START;
 
 /* Device and firmware addresses are below 4GB (32-bit PCI BARs, ACPI tables). */
-static uintptr_t map_range(uint32_t phys, uint32_t len, uint32_t flags)
+static uintptr_t map_range(uint32_t phys, uint32_t len, pte_t flags)
 {
     if (len == 0 || phys + len < phys)
         return 0;
@@ -38,12 +38,12 @@ static uintptr_t map_range(uint32_t phys, uint32_t len, uint32_t flags)
 volatile void *ioremap(uint32_t phys, uint32_t len)
 {
     return (volatile void *)map_range(phys, len,
-                                      PAGE_PRESENT | PAGE_WRITABLE | PAGE_PCD | PAGE_PWT);
+                                      PAGE_PRESENT | PAGE_WRITABLE | PAGE_PCD | PAGE_PWT | PAGE_NX);
 }
 
 const void *ioremap_ro(uint32_t phys, uint32_t len)
 {
-    return (const void *)map_range(phys, len, PAGE_PRESENT);
+    return (const void *)map_range(phys, len, PAGE_PRESENT | PAGE_NX);
 }
 
 uint32_t mmio_window_used(void)

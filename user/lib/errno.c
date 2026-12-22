@@ -23,6 +23,7 @@ static const char *const messages[] =
     [EACCES]       = "Permission denied",
     [EFAULT]       = "Bad address",
     [EBUSY]        = "Device or resource busy",
+    [ETXTBSY]      = "Text file busy",
     [EEXIST]       = "File exists",
     [EXDEV]        = "Cross-device link",
     [ENODEV]       = "No such device",

@@ -3,11 +3,13 @@
 #include "include/string.h"
 #include "include/printk.h"
 #include "include/panic.h"
+#include "include/cpu.h"
+#include "include/vm.h"
 
 /*
  * The paging code below the PT_* macros (paging.h) does not care how many
  * levels there are: walk() goes from the root down to a page entry and
- * next_page() skips whole missing tables. Only paging_init knows the boot
+ * vmm_next_page() skips whole missing tables. Only paging_init knows the boot
  * layout (i386: one root of 1024 entries; x86-64: a PML4 with a direct map
  * of physical memory and the kernel image at -2GB). In both, every root
  * entry of the kernel half has its table from the start, so a new address
@@ -20,6 +22,14 @@
 static pte_t kernel_directory[PT_ENTRIES] __attribute__((aligned(4096)));
 
 static pte_t *current_directory = kernel_directory;
+
+/* The kernel's own tables are loaded: P2V reaches every frame. */
+static int ready;
+
+int paging_ready(void)
+{
+    return ready;
+}
 
 /* User halves (paging.h). The stack takes the top USER_STACK_MAX, a guard page is below it. */
 #define USER_LAYOUT(top, mmap, dyn) \
@@ -53,14 +63,21 @@ const user_layout_t *vmm_layout(const pte_t *pd)
     return &layout_ia32;
 }
 
+int vmm_is_native(const pte_t *pd)
+{
+    return vmm_layout(pd) != &layout_ia32;
+}
+
 #ifdef __x86_64__
+
+pte_t vmm_nx;
+
 /*
  * Until paging_init loads kernel_directory we run on boot/stage2.asm's
  * tables, whose direct map covers only the first 1GB: new tables must
  * come from there (the PMM hands out the lowest frames first).
  */
 #define BOOT_MAP_SIZE (1024UL * 1024 * 1024)
-static int on_boot_tables = 1;
 #else
 /* Maps physical 0~4MB at KERNEL_VIRTUAL_BASE (the first higher-half table). */
 static pte_t low_table[PT_ENTRIES] __attribute__((aligned(4096)));
@@ -80,7 +97,7 @@ static pte_t *alloc_zeroed_frame(phys_addr_t *phys_out)
         panic("vmm: frame %p outside kernel physical map", (void *)phys);
 
 #ifdef __x86_64__
-    if (on_boot_tables && phys >= BOOT_MAP_SIZE)
+    if (!ready && phys >= BOOT_MAP_SIZE)
         panic("vmm: early page table at %p is not mapped yet", (void *)phys);
 #endif
 
@@ -99,6 +116,12 @@ static pte_t *table_of(pte_t entry)
 static void load_cr3(pte_t *pd)
 {
     asm volatile("mov %0, %%cr3" : : "r"(V2P(pd)) : "memory");
+}
+
+void vmm_flush(pte_t *pd)
+{
+    if (pd == current_directory)
+        load_cr3(pd);
 }
 
 static void invlpg(uintptr_t virt)
@@ -122,14 +145,20 @@ static void flush_if_live(pte_t *pd, uintptr_t virt)
         invlpg(virt);
 }
 
+void vmm_flush_page(pte_t *pd, uintptr_t virt)
+{
+    flush_if_live(pd, virt);
+}
+
 /*
- * The page entry for virt in pd, or 0 if a table on the way is missing.
+ * The page entry for virt in pd, or 0 if a table on the way is missing
+ * (or virt is in the direct map, whose 2MB pages have no level 0).
  * create: missing tables are made (0 if memory runs out), with the user
  * bit when flags has it; tables keep the widest rights, the page entry
  * decides per page. The kernel half's root entries all exist (paging_init);
  * tables below them may be added, as every address space shares them.
  */
-static pte_t *walk(pte_t *pd, uintptr_t virt, int create, uint32_t flags)
+static pte_t *walk(pte_t *pd, uintptr_t virt, int create, pte_t flags)
 {
     pte_t *table = pd;
 
@@ -157,17 +186,16 @@ static pte_t *walk(pte_t *pd, uintptr_t virt, int create, uint32_t flags)
             *entry |= PAGE_USER | PAGE_WRITABLE;
         }
 
+        if (*entry & PAGE_LARGE)
+            return 0;
+
         table = table_of(*entry);
     }
 
     return &table[PT_INDEX(virt, 0)];
 }
 
-/*
- * The first present page entry at or after *va and below end; *va is
- * moved to its address. Missing tables are skipped whole. 0 if none.
- */
-static pte_t *next_page(pte_t *pd, uintptr_t *va, uintptr_t end)
+pte_t *vmm_next_page(pte_t *pd, uintptr_t *va, uintptr_t end)
 {
     while (*va < end)
     {
@@ -203,17 +231,72 @@ static pte_t *next_page(pte_t *pd, uintptr_t *va, uintptr_t end)
 
 #ifdef __x86_64__
 
-extern uint8_t _kernel_end[];
+/* linker.ld: page-aligned boundaries of the kernel image. */
+extern uint8_t _kernel_start[], _text_end[], _rodata_end[], _kernel_end[];
 
-static void map_kernel_range(uintptr_t virt, phys_addr_t phys, phys_addr_t end)
+#define LARGE_PAGE 0x200000UL
+
+static void map_image(phys_addr_t phys, phys_addr_t end, pte_t flags)
 {
-    for (; phys < end; phys += PAGE_SIZE, virt += PAGE_SIZE)
-        if (vmm_map(kernel_directory, virt, phys, PAGE_WRITABLE) != 0)
+    for (; phys < end; phys += PAGE_SIZE)
+        if (vmm_map(kernel_directory, KERNEL_VIRTUAL_BASE + phys, phys, flags) != 0)
             panic("paging_init: out of memory for kernel page tables");
+}
+
+/* All of physical memory at PHYS_MAP_BASE, in 2MB pages: only data, never code. */
+static void map_physical(void)
+{
+    for (phys_addr_t phys = 0; phys < KERNEL_PHYS_MAP_SIZE; phys += LARGE_PAGE)
+    {
+        uintptr_t virt = P2V(phys);
+        pte_t *table = kernel_directory;
+
+        for (int level = PT_LEVELS - 1; level > 1; level--)
+        {
+            pte_t *entry = &table[PT_INDEX(virt, level)];
+            phys_addr_t table_phys;
+
+            if (!(*entry & PAGE_PRESENT))
+            {
+                if (!alloc_zeroed_frame(&table_phys))
+                    panic("paging_init: out of memory for kernel page tables");
+
+                *entry = table_phys | PAGE_PRESENT | PAGE_WRITABLE;
+            }
+
+            table = table_of(*entry);
+        }
+
+        table[PT_INDEX(virt, 1)] = phys | PAGE_PRESENT | PAGE_WRITABLE | PAGE_LARGE | PAGE_NX;
+    }
+}
+
+/* EFER.NXE makes bit 63 of an entry mean "not executable"; without it the bit is reserved. */
+static void enable_nx(void)
+{
+    uint32_t eax = 0x80000000, ebx, ecx = 0, edx;
+
+    asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+
+    if (eax < 0x80000001)
+        return;
+
+    eax = 0x80000001;
+    ecx = 0;
+    asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+
+    if (!(edx & (1u << 20)))
+        return;
+
+    asm volatile("rdmsr" : "=a"(eax), "=d"(edx) : "c"(0xC0000080));
+    asm volatile("wrmsr" : : "a"(eax | 0x800), "d"(edx), "c"(0xC0000080));
+    vmm_nx = 1UL << 63;
 }
 
 void paging_init(void)
 {
+    enable_nx();
+
     /* No identity mapping: the user half (root entries 0~255) starts empty. */
     memset(kernel_directory, 0, sizeof(kernel_directory));
 
@@ -227,15 +310,17 @@ void paging_init(void)
         kernel_directory[i] = table_phys | PAGE_PRESENT | PAGE_WRITABLE;
     }
 
-    /* Physical memory up to the end of RAM at PHYS_MAP_BASE (P2V), 4KB pages. */
-    map_kernel_range(PHYS_MAP_BASE, 0, KERNEL_PHYS_MAP_SIZE);
+    map_physical();
 
     /* The kernel image (and the low memory below it) at -2GB, where it is linked. */
-    map_kernel_range(KERNEL_VIRTUAL_BASE, 0, PAGE_ALIGN_UP(V2P(_kernel_end)));
+    map_image(0, V2P(_kernel_start), PAGE_WRITABLE | PAGE_NX);
+    map_image(V2P(_kernel_start), V2P(_text_end), 0);
+    map_image(V2P(_text_end), V2P(_rodata_end), PAGE_NX);
+    map_image(V2P(_rodata_end), PAGE_ALIGN_UP(V2P(_kernel_end)), PAGE_WRITABLE | PAGE_NX);
 
     load_cr3(kernel_directory);
     current_directory = kernel_directory;
-    on_boot_tables = 0;
+    ready = 1;
 
     /* WP: the kernel too faults on a read-only page (see enable_paging on i386). */
     uintptr_t cr0;
@@ -243,7 +328,7 @@ void paging_init(void)
     asm volatile("mov %0, %%cr0" : : "r"(cr0 | 0x10000) : "memory");
 
     printk("Paging enabled successfully!\n");
-    klog("[vmm] 4-level paging: %lu MB physical at %p, kernel at %p\n",
+    klog("[vmm] 4-level paging%s: %lu MB physical at %p, kernel at %p\n", vmm_nx ? ", NX" : "",
          (unsigned long)(KERNEL_PHYS_MAP_SIZE >> 20), (void *)PHYS_MAP_BASE,
          (void *)KERNEL_VIRTUAL_BASE);
 }
@@ -295,6 +380,7 @@ void paging_init(void)
 
     load_page_directory((pte_t *)V2P(kernel_directory));
     enable_paging();
+    ready = 1;
 
     /*
      * Pre-create every remaining kernel page table so the kernel half of
@@ -330,7 +416,7 @@ pte_t *vmm_current_directory(void)
     return current_directory;
 }
 
-int vmm_map(pte_t *pd, uintptr_t virt, phys_addr_t phys, uint32_t flags)
+int vmm_map(pte_t *pd, uintptr_t virt, phys_addr_t phys, pte_t flags)
 {
     pte_t *pte = walk(pd, virt, 1, flags);
 
@@ -382,6 +468,15 @@ phys_addr_t vmm_unmap(pte_t *pd, uintptr_t virt)
 
 int vmm_get_physaddr(pte_t *pd, uintptr_t virt, phys_addr_t *phys)
 {
+#ifdef __x86_64__
+    /* The direct map has no 4KB entries to look at. */
+    if (virt >= PHYS_MAP_BASE && virt < PHYS_MAP_BASE + KERNEL_PHYS_MAP_SIZE)
+    {
+        *phys = V2P(virt);
+        return 0;
+    }
+#endif
+
     pte_t pte = vmm_get_pte(pd, virt);
 
     if (!pte)
@@ -391,7 +486,7 @@ int vmm_get_physaddr(pte_t *pd, uintptr_t virt, phys_addr_t *phys)
     return 0;
 }
 
-void map_page(uintptr_t virt, phys_addr_t phys, uint32_t flags)
+void map_page(uintptr_t virt, phys_addr_t phys, pte_t flags)
 {
     if (!is_kernel_half(virt))
         panic("map_page: %p is not a kernel address", (void *)virt);
@@ -420,36 +515,6 @@ pte_t vmm_get_pte(pte_t *pd, uintptr_t virt)
     return pte && (*pte & PAGE_PRESENT) ? *pte : 0;
 }
 
-uaddr_t vmm_find_free(pte_t *pd, uaddr_t lo, uaddr_t hi, size_t len)
-{
-    uaddr_t end = hi;
-
-    if (len == 0 || hi < lo)
-        return 0;
-
-    /* Try [end - len, end); if pages are mapped there, retry below the highest. */
-    while (end - lo >= len)
-    {
-        uaddr_t start = end - len;
-        uaddr_t va = start, highest = 0;
-        int clash = 0;
-
-        while (next_page(pd, &va, end))
-        {
-            highest = va;
-            clash = 1;
-            va += PAGE_SIZE;
-        }
-
-        if (!clash)
-            return start;
-
-        end = highest;
-    }
-
-    return 0;
-}
-
 void vmm_unmap_range(pte_t *pd, uaddr_t start, size_t len)
 {
     uaddr_t end = start + len;
@@ -458,7 +523,7 @@ void vmm_unmap_range(pte_t *pd, uaddr_t start, size_t len)
     if (end < start)
         end = vmm_layout(pd)->end;
 
-    while (next_page(pd, &va, end))
+    while (vmm_next_page(pd, &va, end))
     {
         phys_addr_t frame = vmm_unmap(pd, va);
 
@@ -469,7 +534,7 @@ void vmm_unmap_range(pte_t *pd, uaddr_t start, size_t len)
     }
 }
 
-pte_t *vmm_create_address_space(int native)
+pte_t *vmm_create_root(int native)
 {
     phys_addr_t phys;
     pte_t *pd = alloc_zeroed_frame(&phys);
@@ -491,42 +556,6 @@ pte_t *vmm_create_address_space(int native)
     return pd;
 }
 
-pte_t *vmm_clone_address_space(pte_t *src)
-{
-    const user_layout_t *layout = vmm_layout(src);
-    pte_t *pd = vmm_create_address_space(layout != &layout_ia32);
-    uintptr_t va = 0;
-    pte_t *pte;
-
-    if (!pd)
-        return 0;
-
-    /* No copy-on-write yet: every user page is duplicated now. */
-    while ((pte = next_page(src, &va, layout->end)) != 0)
-    {
-        phys_addr_t frame = (phys_addr_t)pmm_alloc_frame();
-
-        if (!frame)
-            goto fail;
-
-        memcpy((void *)P2V(frame), (const void *)P2V(PTE_ADDR(*pte)), PAGE_SIZE);
-
-        if (vmm_map(pd, va, frame, *pte & (PAGE_WRITABLE | PAGE_USER)) != 0)
-        {
-            pmm_free_frame((void *)frame);
-            goto fail;
-        }
-
-        va += PAGE_SIZE;
-    }
-
-    return pd;
-
-fail:
-    vmm_destroy_address_space(pd);
-    return 0;
-}
-
 /* Frees the frames of every present entry of a user table of level, and the tables below it. */
 static void free_tree(pte_t *table, int level, uint32_t count)
 {
@@ -542,13 +571,10 @@ static void free_tree(pte_t *table, int level, uint32_t count)
     }
 }
 
-void vmm_destroy_address_space(pte_t *pd)
+void vmm_free_root(pte_t *pd)
 {
-    if (!pd || pd == kernel_directory)
-        return;
-
-    if (pd == current_directory)
-        panic("vmm_destroy_address_space: address space is active");
+    if (pd == current_directory || pd == kernel_directory)
+        panic("vmm_free_root: address space is active");
 
     /* The user half of the root: its tables, their tables ... and the pages. */
     free_tree(pd, PT_LEVELS - 1, KERNEL_ROOT_FIRST);
@@ -561,46 +587,13 @@ size_t vmm_user_page_count(pte_t *pd)
     uaddr_t end = vmm_layout(pd)->end;
     size_t count = 0;
 
-    while (next_page(pd, &va, end))
+    while (vmm_next_page(pd, &va, end))
     {
         count++;
         va += PAGE_SIZE;
     }
 
     return count;
-}
-
-int vmm_next_region(pte_t *pd, uaddr_t *start, uaddr_t *end, uint32_t *flags)
-{
-    const pte_t keep = PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE;
-    const uaddr_t limit = vmm_layout(pd)->end;
-    uaddr_t va = *start & ~(uaddr_t)(PAGE_SIZE - 1);
-
-    if (va < USER_SPACE_START)
-        va = USER_SPACE_START;
-
-    pte_t *pte = next_page(pd, &va, limit);
-
-    if (!pte)
-        return 0;
-
-    pte_t bits = *pte & keep;
-    uaddr_t first = va, next;
-
-    /* The run goes on while the very next page is mapped the same way. */
-    do
-    {
-        va += PAGE_SIZE;
-        next = va;
-        pte = next_page(pd, &next, limit);
-    }
-    while (pte && next == va && (*pte & keep) == bits);
-
-    *start = first;
-    *end = va;
-    *flags = (uint32_t)bits;
-
-    return 1;
 }
 
 void vmm_switch(pte_t *pd)
@@ -615,41 +608,26 @@ void vmm_switch(pte_t *pd)
     load_cr3(pd);
 }
 
-int vmm_grow_stack(pte_t *pd, uaddr_t addr)
+/*
+ * Kernel address of user byte addr in pd, making its page usable first if
+ * it is not (vm_fault). Goes through the physical map, so pd does not have
+ * to be the active address space. Interrupts off, and good only until they
+ * are on again. 0 if the program itself could not access addr.
+ */
+static uint8_t *user_byte(pte_t *pd, uaddr_t addr, int write)
 {
-    const user_layout_t *layout = vmm_layout(pd);
-
-    if (addr < layout->stack_bottom || addr >= layout->end)
+    if (addr < USER_SPACE_START || addr >= vmm_layout(pd)->end)
         return 0;
 
-    uaddr_t page = addr & ~(uaddr_t)0xFFF;
+    const pte_t need = PAGE_PRESENT | PAGE_USER | (write ? PAGE_WRITABLE : 0);
+    pte_t pte;
 
-    if (vmm_get_pte(pd, page) & PAGE_PRESENT)
-        return 0;
+    /* Checked again after a fault, which may have slept. */
+    while (((pte = vmm_get_pte(pd, addr)) & need) != need)
+        if (vm_fault(pd, addr, write ? PROT_WRITE : PROT_READ) != 0)
+            return 0;
 
-    phys_addr_t frame;
-
-    if (!alloc_zeroed_frame(&frame))
-        return -1;
-
-    if (vmm_map(pd, page, frame, PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER) != 0)
-    {
-        pmm_free_frame((void *)frame);
-        return -1;
-    }
-
-    return 1;
-}
-
-/* Page entry of a user page, growing the stack first if the page is a missing stack page. */
-static pte_t user_pte(pte_t *pd, uaddr_t addr)
-{
-    pte_t pte = vmm_get_pte(pd, addr);
-
-    if (!(pte & PAGE_PRESENT) && vmm_grow_stack(pd, addr) > 0)
-        pte = vmm_get_pte(pd, addr);
-
-    return pte;
+    return (uint8_t *)P2V(PTE_ADDR(pte)) + (addr & 0xFFF);
 }
 
 int vmm_user_range_ok(pte_t *pd, uaddr_t addr, size_t len, int write)
@@ -662,34 +640,26 @@ int vmm_user_range_ok(pte_t *pd, uaddr_t addr, size_t len, int write)
     if (end < addr || addr < USER_SPACE_START || end > vmm_layout(pd)->end)
         return 0;
 
-    pte_t need = PAGE_PRESENT | PAGE_USER | (write ? PAGE_WRITABLE : 0);
-
     for (uaddr_t page = addr & ~(uaddr_t)0xFFF; page < end; page += PAGE_SIZE)
     {
-        if ((user_pte(pd, page) & need) != need)
+        uint32_t irq = irq_save();
+        int ok = user_byte(pd, page, write) != 0;
+
+        irq_restore(irq);
+
+        if (!ok)
             return 0;
     }
 
     return 1;
 }
 
-/*
- * Kernel address of user byte addr in pd, if its page is user-accessible
- * (and writable when write != 0). Goes through the physical map, so pd
- * does not have to be the active address space.
- */
-static uint8_t *user_byte(pte_t *pd, uaddr_t addr, int write)
+/* Bytes from addr to the end of its page, at most len. */
+static size_t page_chunk(uaddr_t addr, size_t len)
 {
-    if (addr < USER_SPACE_START || addr >= vmm_layout(pd)->end)
-        return 0;
+    size_t chunk = PAGE_SIZE - (addr & 0xFFF);
 
-    pte_t need = PAGE_PRESENT | PAGE_USER | (write ? PAGE_WRITABLE : 0);
-    pte_t pte = user_pte(pd, addr);
-
-    if ((pte & need) != need)
-        return 0;
-
-    return (uint8_t *)P2V(PTE_ADDR(pte)) + (addr & 0xFFF);
+    return chunk < len ? chunk : len;
 }
 
 int copy_from_user(pte_t *pd, void *dst, uaddr_t src, size_t len)
@@ -698,17 +668,17 @@ int copy_from_user(pte_t *pd, void *dst, uaddr_t src, size_t len)
 
     while (len > 0)
     {
-        uint8_t *from = user_byte(pd, src, 0);
+        size_t chunk = page_chunk(src, len);
+        uint32_t irq = irq_save();
+        const uint8_t *from = user_byte(pd, src, 0);
+
+        if (from)
+            memcpy(out, from, chunk);
+
+        irq_restore(irq);
 
         if (!from)
             return -1;
-
-        size_t chunk = PAGE_SIZE - (src & 0xFFF);
-
-        if (chunk > len)
-            chunk = len;
-
-        memcpy(out, from, chunk);
 
         out += chunk;
         src += chunk;
@@ -724,17 +694,17 @@ int copy_to_user(pte_t *pd, uaddr_t dst, const void *src, size_t len)
 
     while (len > 0)
     {
+        size_t chunk = page_chunk(dst, len);
+        uint32_t irq = irq_save();
         uint8_t *to = user_byte(pd, dst, 1);
+
+        if (to)
+            memcpy(to, in, chunk);
+
+        irq_restore(irq);
 
         if (!to)
             return -1;
-
-        size_t chunk = PAGE_SIZE - (dst & 0xFFF);
-
-        if (chunk > len)
-            chunk = len;
-
-        memcpy(to, in, chunk);
 
         in += chunk;
         dst += chunk;
@@ -746,17 +716,28 @@ int copy_to_user(pte_t *pd, uaddr_t dst, const void *src, size_t len)
 
 int strncpy_from_user(pte_t *pd, char *dst, uaddr_t src, size_t size)
 {
-    for (size_t i = 0; i < size; i++)
+    size_t done = 0;
+
+    while (done < size)
     {
-        uint8_t *from = user_byte(pd, src + i, 0);
+        size_t chunk = page_chunk(src + done, size - done);
+        uint32_t irq = irq_save();
+        const char *from = (const char *)user_byte(pd, src + done, 0);
+        size_t n = 0;
+
+        for (; from && n < chunk; n++)
+            if ((dst[done + n] = from[n]) == '\0')
+                break;
+
+        irq_restore(irq);
 
         if (!from)
             return -1;
 
-        dst[i] = (char)*from;
+        if (n < chunk)
+            return (int)(done + n);
 
-        if (dst[i] == '\0')
-            return (int)i;
+        done += chunk;
     }
 
     return -1;

@@ -31,7 +31,11 @@
 #define SYS64_WRITEV           20
 #define SYS64_ACCESS           21
 #define SYS64_PIPE             22
+#define SYS64_SELECT           23
 #define SYS64_SCHED_YIELD      24
+#define SYS64_MREMAP           25
+#define SYS64_MSYNC            26
+#define SYS64_MADVISE          28
 #define SYS64_DUP              32
 #define SYS64_DUP2             33
 #define SYS64_PAUSE            34
@@ -65,6 +69,10 @@
 #define SYS64_KILL             62
 #define SYS64_UNAME            63
 #define SYS64_FCNTL            72
+#define SYS64_FSYNC            74
+#define SYS64_FDATASYNC        75
+#define SYS64_TRUNCATE         76
+#define SYS64_FTRUNCATE        77
 #define SYS64_GETCWD           79
 #define SYS64_CHDIR            80
 #define SYS64_RENAME           82
@@ -79,6 +87,8 @@
 #define SYS64_LCHOWN           94
 #define SYS64_UMASK            95
 #define SYS64_GETTIMEOFDAY     96
+#define SYS64_GETRLIMIT        97
+#define SYS64_GETRUSAGE        98
 #define SYS64_SYSINFO          99
 #define SYS64_GETUID          102
 #define SYS64_GETGID          104
@@ -88,6 +98,8 @@
 #define SYS64_GETPPID         110
 #define SYS64_GETPGRP         111
 #define SYS64_GETGROUPS       115
+#define SYS64_GETRESUID       118
+#define SYS64_GETRESGID       120
 #define SYS64_GETPGID         121
 #define SYS64_RT_SIGPENDING   127
 #define SYS64_RT_SIGTIMEDWAIT 128
@@ -98,33 +110,56 @@
 #define SYS64_FSTATFS         138
 #define SYS64_PRCTL           157
 #define SYS64_ARCH_PRCTL      158   /* arch_prctl(ARCH_SET_FS ..., addr): TLS */
+#define SYS64_SYNC            162
 #define SYS64_GETTID          186
+#define SYS64_GETXATTR        191   /* no extended attributes: -EOPNOTSUPP */
+#define SYS64_LGETXATTR       192
+#define SYS64_FGETXATTR       193
+#define SYS64_LISTXATTR       194
+#define SYS64_LLISTXATTR      195
+#define SYS64_FLISTXATTR      196
 #define SYS64_TKILL           200
 #define SYS64_TIME            201
 #define SYS64_FUTEX           202
+#define SYS64_SCHED_GETAFFINITY 204
 #define SYS64_GETDENTS64      217
 #define SYS64_SET_TID_ADDRESS 218
+#define SYS64_FADVISE64       221
 #define SYS64_CLOCK_GETTIME   228
 #define SYS64_CLOCK_GETRES    229
 #define SYS64_CLOCK_NANOSLEEP 230
 #define SYS64_EXIT_GROUP      231
 #define SYS64_TGKILL          234
 #define SYS64_UTIMES          235
+#define SYS64_WAITID          247
+#define SYS64_OPENAT          257
+#define SYS64_MKDIRAT         258
 #define SYS64_FCHOWNAT        260
 #define SYS64_FUTIMESAT       261
 #define SYS64_NEWFSTATAT      262
+#define SYS64_UNLINKAT        263
+#define SYS64_RENAMEAT        264
 #define SYS64_READLINKAT      267
 #define SYS64_FCHMODAT        268
 #define SYS64_FACCESSAT       269
+#define SYS64_PSELECT6        270
+#define SYS64_PPOLL           271
 #define SYS64_SET_ROBUST_LIST 273
 #define SYS64_GET_ROBUST_LIST 274
 #define SYS64_UTIMENSAT       280
 #define SYS64_ACCEPT4         288
+#define SYS64_DUP3            292
 #define SYS64_PIPE2           293
 #define SYS64_RT_TGSIGQUEUEINFO 297
+#define SYS64_PRLIMIT64       302
+#define SYS64_RENAMEAT2       316
 #define SYS64_GETRANDOM       318
 #define SYS64_MEMBARRIER      324
 #define SYS64_STATX           332
+
+#define SYS64_RSEQ            334   /* -ENOSYS, quietly: glibc does without */
+#define SYS64_CLONE3          435
+#define SYS64_FACCESSAT2      439
 
 #define SYSCALL_LINUX64_COUNT 512
 

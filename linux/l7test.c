@@ -791,11 +791,11 @@ static void proc_files(void)
     mprotect(m + 4096, 4096, PROT_NONE);
     int len = slurp("/proc/self/maps", buf, sizeof(buf));
 
-    check("/proc/self/maps: the program", len > 0 && strstr(buf, "r-xp 00000000 00:00 0") &&
+    check("/proc/self/maps: the program", len > 0 && strstr(buf, " r-xp ") &&
           strstr(buf, " " SELF "\n"));
     check("  [stack] holds this frame", stack_line_holds(buf, (unsigned long)&len));
-    check("  the mmap, split by PROT_NONE", strstr(buf, "50000000-50001000 rwxp") &&
-          strstr(buf, "50001000-50002000 ---p") && strstr(buf, "50002000-50003000 rwxp"));
+    check("  the mmap, split by PROT_NONE", strstr(buf, "50000000-50001000 rw-p") &&
+          strstr(buf, "50001000-50002000 ---p") && strstr(buf, "50002000-50003000 rw-p"));
     munmap(m, 3 * 4096);
 }
 

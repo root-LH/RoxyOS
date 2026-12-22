@@ -28,6 +28,7 @@
 #include "include/net/dhcp.h"
 #include "include/poll.h"
 #include "include/mman.h"
+#include "include/pagecache.h"
 #include "include/vga.h"
 #include "include/signal.h"
 #include "include/abi64.h"
@@ -434,6 +435,28 @@ static long sys_ioctl(syscall_args_t *a)
             return 0;
         }
 
+        /* The same with the speeds as numbers, which is all glibc asks for since 2.42. */
+        case TCGETS2:
+        {
+            struct termios2 t = { .c_ispeed = 38400, .c_ospeed = 38400 };
+
+            tty_get_termios(&t.t);
+            return to_caller(arg, &t, sizeof(t));
+        }
+
+        case TCSETS2:
+        case TCSETSW2:
+        case TCSETSF2:
+        {
+            struct termios2 t;
+
+            if ((err = from_caller(&t, arg, sizeof(t))) != 0)
+                return err;
+
+            tty_set_termios(&t.t, request == TCSETSF2);
+            return 0;
+        }
+
         case TCFLSH:
             if (arg > TCIOFLUSH)
                 return -EINVAL;
@@ -544,6 +567,110 @@ static long sys_mprotect(syscall_args_t *a)
     return process_mprotect(proc, a->a0, a->a1, a->a2);
 }
 
+static long sys_madvise(syscall_args_t *a)
+{
+    process_t *proc = process_current();
+
+    return is_user(proc) ? process_madvise(proc, a->a0, a->a1, (int)a->a2) : -EPERM;
+}
+
+/* mremap(addr, old_len, new_len, flags) */
+static long sys_mremap(syscall_args_t *a)
+{
+    process_t *proc = process_current();
+
+    return is_user(proc) ? process_mremap(proc, a->a0, a->a1, a->a2, (int)a->a3) : -EPERM;
+}
+
+static long sys_msync(syscall_args_t *a)
+{
+    process_t *proc = process_current();
+
+    return is_user(proc) ? process_msync(proc, a->a0, a->a1, (int)a->a2) : -EPERM;
+}
+
+/* sync(): write() already went to the disk; what shared mappings changed goes now. */
+static long sys_sync(syscall_args_t *a)
+{
+    (void)a;
+    pagecache_sync_all();
+
+    return 0;
+}
+
+/* fsync(fd), fdatasync(fd) */
+static long sys_fsync(syscall_args_t *a)
+{
+    file_t *file = fd_get(process_current(), (int)a->a0);
+
+    return file ? file_sync(file) : -EBADF;
+}
+
+/* A file size argument: a long, or two halves in the i386 *64 calls. */
+static int size_arg(int64_t size, uint32_t *out)
+{
+    if (size < 0)
+        return -EINVAL;
+
+    if (size > 0x7FFFFFFF)
+        return -EFBIG;
+
+    *out = (uint32_t)size;
+
+    return 0;
+}
+
+static long do_truncate(syscall_args_t *a, int64_t size)
+{
+    char path[PATH_MAX];
+    inode_t *inode;
+    uint32_t to;
+    int err;
+
+    if ((err = path_from_caller(path, a->a0)) != 0 || (err = size_arg(size, &to)) != 0 ||
+        (err = vfs_lookup(path, &inode)) != 0)
+        return err;
+
+    err = vfs_resize(inode, to);
+    inode_put(inode);
+
+    return err;
+}
+
+static long do_ftruncate(syscall_args_t *a, int64_t size)
+{
+    file_t *file = fd_get(process_current(), (int)a->a0);
+    uint32_t to;
+    int err;
+
+    if (!file)
+        return -EBADF;
+
+    return (err = size_arg(size, &to)) != 0 ? err : file_resize(file, to);
+}
+
+/* truncate(path, size), ftruncate(fd, size): size is a long */
+static long sys_truncate(syscall_args_t *a)
+{
+    return do_truncate(a, a->native ? (int64_t)a->a1 : (int32_t)a->a1);
+}
+
+static long sys_ftruncate(syscall_args_t *a)
+{
+    return do_ftruncate(a, a->native ? (int64_t)a->a1 : (int32_t)a->a1);
+}
+
+/* i386: truncate64(path, low, high), ftruncate64(fd, low, high) */
+static long sys_truncate64(syscall_args_t *a)
+{
+    return do_truncate(a, (int64_t)((uint64_t)(uint32_t)a->a2 << 32 | (uint32_t)a->a1));
+}
+
+static long sys_ftruncate64(syscall_args_t *a)
+{
+    return do_ftruncate(a, (int64_t)((uint64_t)(uint32_t)a->a2 << 32 | (uint32_t)a->a1));
+}
+
 /* getrandom(buf, len, flags): never blocks (GRND_NONBLOCK / GRND_RANDOM change nothing). */
 static long sys_getrandom(syscall_args_t *a)
 {
@@ -623,14 +750,12 @@ static long sys_set_tid_address(syscall_args_t *a)
     return (int32_t)proc->pid;
 }
 
-static long sys_open(syscall_args_t *a)
+static long do_open(const char *path, int flags)
 {
-    char path[PATH_MAX];
     file_t *file;
-    int err;
+    int err = file_open_err(path, flags, &file);
 
-    if ((err = path_from_caller(path, a->a0)) != 0 ||
-        (err = file_open_err(path, (int)a->a1, &file)) != 0)
+    if (err != 0)
         return err;
 
     process_t *proc = process_current();
@@ -638,10 +763,18 @@ static long sys_open(syscall_args_t *a)
 
     if (fd < 0)
         file_close(file);
-    else if (a->a1 & O_CLOEXEC)
+    else if (flags & O_CLOEXEC)
         G(proc)->fd_flags[fd] = FD_CLOEXEC;
 
     return fd;
+}
+
+static long sys_open(syscall_args_t *a)
+{
+    char path[PATH_MAX];
+    int err = path_from_caller(path, a->a0);
+
+    return err != 0 ? err : do_open(path, (int)a->a1);
 }
 
 static long sys_close(syscall_args_t *a)
@@ -1040,6 +1173,20 @@ static long sys_dup2(syscall_args_t *a)
     return newfd;
 }
 
+/* dup3(fd, newfd, flags): O_CLOEXEC, and newfd must be another one */
+static long sys_dup3(syscall_args_t *a)
+{
+    if ((int)a->a0 == (int)a->a1 || ((uint32_t)a->a2 & ~(uint32_t)O_CLOEXEC))
+        return -EINVAL;
+
+    long fd = sys_dup2(a);
+
+    if (fd >= 0 && (a->a2 & O_CLOEXEC))
+        G(process_current())->fd_flags[fd] = FD_CLOEXEC;
+
+    return fd;
+}
+
 /* fcntl(fd, cmd, arg) */
 static long sys_fcntl(syscall_args_t *a)
 {
@@ -1094,30 +1241,13 @@ static long sys_fcntl(syscall_args_t *a)
 }
 
 /*
- * poll(fds, nfds, timeout_ms): waits until one of the descriptors is
- * ready, timeout_ms passes (< 0: no limit, 0: just look), or the process
- * is killed (-EINTR). Returns how many entries have revents set.
+ * Waits until one of the descriptors is ready, timeout ms pass (< 0: no
+ * limit, 0: just look), or the process is killed or signalled (-EINTR).
+ * Returns how many entries have revents set.
  */
-static long sys_poll(syscall_args_t *a)
+static int32_t poll_wait(struct pollfd *fds, uint32_t nfds, int32_t timeout)
 {
     process_t *proc = process_current();
-    uint32_t nfds = a->a1;
-    int32_t timeout = (int32_t)a->a2;
-
-    if (nfds > POLL_MAX_FDS)
-        return -EINVAL;
-
-    struct pollfd *fds = kmalloc(nfds ? nfds * sizeof(struct pollfd) : 1);
-
-    if (!fds)
-        return -ENOMEM;
-
-    if (nfds && from_caller(fds, a->a0, nfds * sizeof(struct pollfd)) != 0)
-    {
-        kfree(fds);
-        return -EFAULT;
-    }
-
     uint32_t deadline = 0;
 
     if (timeout > 0)
@@ -1168,11 +1298,272 @@ static long sys_poll(syscall_args_t *a)
         }
     }
 
-    if (ready >= 0 && nfds && to_caller(a->a0, fds, nfds * sizeof(struct pollfd)) != 0)
+    return ready;
+}
+
+static int32_t do_poll(uaddr_t ufds, uint32_t nfds, int32_t timeout)
+{
+    if (nfds > POLL_MAX_FDS)
+        return -EINVAL;
+
+    struct pollfd *fds = kmalloc(nfds ? nfds * sizeof(struct pollfd) : 1);
+
+    if (!fds)
+        return -ENOMEM;
+
+    int32_t ready = -EFAULT;
+
+    if (!nfds || from_caller(fds, ufds, nfds * sizeof(struct pollfd)) == 0)
+        ready = poll_wait(fds, nfds, timeout);
+
+    if (ready >= 0 && nfds && to_caller(ufds, fds, nfds * sizeof(struct pollfd)) != 0)
         ready = -EFAULT;
 
     kfree(fds);
     return ready;
+}
+
+/* poll(fds, nfds, timeout_ms) */
+static long sys_poll(syscall_args_t *a)
+{
+    return do_poll(a->a0, a->a1, (int32_t)a->a2);
+}
+
+/* A timeout in user memory (0 = none) as poll's milliseconds, rounded up. units: per second. */
+static int timeout_from_caller(uaddr_t src, int wide, uint32_t units, int32_t *ms)
+{
+    int64_t t[2];
+    int err = 0;
+
+    *ms = -1;
+
+    if (!src)
+        return 0;
+
+    if (wide)
+    {
+        err = from_caller(t, src, sizeof(t));
+    }
+    else
+    {
+        int32_t t32[2];
+
+        if ((err = from_caller(t32, src, sizeof(t32))) == 0)
+        {
+            t[0] = t32[0];
+            t[1] = t32[1];
+        }
+    }
+
+    if (err != 0)
+        return err;
+
+    if (t[0] < 0 || t[1] < 0 || t[1] >= units)
+        return -EINVAL;
+
+    uint32_t per_ms = units / 1000;
+
+    *ms = t[0] >= 0x7FFFFFFF / 1000 ? 0x7FFFFFFF
+        : (int32_t)t[0] * 1000 + (int32_t)(((uint32_t)t[1] + per_ms - 1) / per_ms);
+
+    return 0;
+}
+
+/*
+ * ppoll and pselect6 run with another signal mask. If a signal ends the
+ * wait, its handler still sees that mask, and signal_deliver puts the old
+ * one back; otherwise mask_leave does.
+ */
+static int mask_enter(uaddr_t umask, size_t size)
+{
+    process_t *proc = process_current();
+    ksigset_t set;
+
+    if (!umask)
+        return 0;
+
+    if (size != KSIGSET_SIZE)
+        return -EINVAL;
+
+    if (from_caller(&set, umask, sizeof(set)) != 0)
+        return -EFAULT;
+
+    uint32_t irq = irq_save();
+
+    if (!proc->sig_restore_mask)
+    {
+        proc->sig_saved_mask = proc->sig_mask;
+        proc->sig_restore_mask = 1;
+    }
+
+    proc->sig_mask = set & ~(SIGBIT(SIGKILL) | SIGBIT(SIGSTOP));
+    irq_restore(irq);
+
+    return 0;
+}
+
+static long mask_leave(uaddr_t umask, long result)
+{
+    process_t *proc = process_current();
+    uint32_t irq = irq_save();
+
+    if (umask && result != -EINTR && proc->sig_restore_mask)
+    {
+        proc->sig_restore_mask = 0;
+        proc->sig_mask = proc->sig_saved_mask;
+    }
+
+    irq_restore(irq);
+
+    return result;
+}
+
+/* ppoll(fds, nfds, &timespec, &mask, masksize) */
+static long ppoll_call(syscall_args_t *a, int time64)
+{
+    int32_t ms;
+    int err = timeout_from_caller(a->a2, time64, 1000000000, &ms);
+
+    if (err != 0 || (err = mask_enter(a->a3, a->a4)) != 0)
+        return err;
+
+    return mask_leave(a->a3, do_poll(a->a0, a->a1, ms));
+}
+
+static long sys_ppoll(syscall_args_t *a)
+{
+    return ppoll_call(a, a->native);
+}
+
+static long sys_ppoll_time64(syscall_args_t *a)
+{
+    return ppoll_call(a, 1);
+}
+
+/* What select's three sets ask of poll, and which results answer them. */
+#define SELECT_READ   (POLLIN | POLLHUP | POLLERR)
+#define SELECT_WRITE  (POLLOUT | POLLERR)
+#define SELECT_EXCEPT POLLPRI
+
+/*
+ * select on descriptors below n; sets[]: user addresses of the read, write
+ * and except sets (0 = none). Only the descriptors there can be matter.
+ */
+static int32_t do_select(int n, const uaddr_t sets[3], int32_t timeout, int native)
+{
+    static const short ask[3] = { POLLIN, POLLOUT, POLLPRI };
+    static const short answer[3] = { SELECT_READ, SELECT_WRITE, SELECT_EXCEPT };
+    struct pollfd fds[PROCESS_MAX_FD];
+    uint32_t in[3] = { 0, 0, 0 }, out[3] = { 0, 0, 0 };
+    uint32_t nfds = 0;
+
+    _Static_assert(PROCESS_MAX_FD <= 32, "do_select keeps a set in 32 bits");
+
+    if (n < 0)
+        return -EINVAL;
+
+    /* A set is as many longs as n needs. */
+    uint32_t word = native ? 64 : 32;
+    uint32_t bytes = ((uint32_t)n + word - 1) / word * (word / 8);
+
+    for (int s = 0; s < 3; s++)
+        if (sets[s] && bytes && from_caller(&in[s], sets[s], sizeof(in[s])) != 0)
+            return -EFAULT;
+
+    for (int fd = 0; fd < n && fd < 32; fd++)
+    {
+        short events = 0;
+
+        for (int s = 0; s < 3; s++)
+            if (in[s] & (1u << fd))
+                events |= ask[s];
+
+        if (!events)
+            continue;
+
+        if (fd >= PROCESS_MAX_FD || !fd_get(process_current(), fd))
+            return -EBADF;
+
+        fds[nfds++] = (struct pollfd){ fd, events, 0 };
+    }
+
+    int32_t ready = poll_wait(fds, nfds, timeout);
+
+    if (ready < 0)
+        return ready;
+
+    ready = 0;
+
+    for (uint32_t i = 0; i < nfds; i++)
+        for (int s = 0; s < 3; s++)
+            if ((in[s] & (1u << fds[i].fd)) && (fds[i].revents & answer[s]))
+            {
+                out[s] |= 1u << fds[i].fd;
+                ready++;
+            }
+
+    static const uint8_t zeros[128];
+
+    for (int s = 0; s < 3; s++)
+    {
+        uint32_t len = bytes < sizeof(zeros) ? bytes : sizeof(zeros);
+
+        if (sets[s] && len && (to_caller(sets[s], zeros, len) != 0 ||
+                               to_caller(sets[s], &out[s], sizeof(out[s])) != 0))
+            return -EFAULT;
+    }
+
+    return ready;
+}
+
+/* select(n, r, w, e, &timeval): _newselect on i386 */
+static long sys_select(syscall_args_t *a)
+{
+    const uaddr_t sets[3] = { a->a1, a->a2, a->a3 };
+    int32_t ms;
+    int err = timeout_from_caller(a->a4, a->native, 1000000, &ms);
+
+    return err != 0 ? err : do_select((int)a->a0, sets, ms, a->native);
+}
+
+/* pselect6(n, r, w, e, &timespec, { &mask, masksize }) */
+static long pselect_call(syscall_args_t *a, int time64)
+{
+    const uaddr_t sets[3] = { a->a1, a->a2, a->a3 };
+    uaddr_t mask[2] = { 0, 0 };
+    int32_t ms;
+    int err = timeout_from_caller(a->a4, time64, 1000000000, &ms);
+
+    if (err == 0 && a->a5)
+    {
+        if (a->native)
+        {
+            err = from_caller(mask, a->a5, sizeof(mask));
+        }
+        else
+        {
+            uint32_t m32[2];
+
+            err = from_caller(m32, a->a5, sizeof(m32));
+            mask[0] = m32[0];
+            mask[1] = m32[1];
+        }
+    }
+
+    if (err != 0 || (err = mask_enter(mask[0], mask[1])) != 0)
+        return err;
+
+    return mask_leave(mask[0], do_select((int)a->a0, sets, ms, a->native));
+}
+
+static long sys_pselect6(syscall_args_t *a)
+{
+    return pselect_call(a, a->native);
+}
+
+static long sys_pselect6_time64(syscall_args_t *a)
+{
+    return pselect_call(a, 1);
 }
 
 /*
@@ -1514,10 +1905,12 @@ static long sys_reboot(syscall_args_t *a)
     {
         case REBOOT_RESTART:
             kprintf("Rebooting...\n");
+            pagecache_sync_all();
             keyboard_reboot();
 
         case REBOOT_POWEROFF:
             kprintf("Powering off...\n");
+            pagecache_sync_all();
             acpi_poweroff();
             kprintf("shutdown: the machine did not power off\n");
             return -EIO;
@@ -2494,9 +2887,9 @@ static void stat_to_statx(const struct stat *st, struct statx *out)
 
 /*
  * Resolves the (dirfd, path) pair of an *at() call into *path_out (an
- * absolute path, or one relative to the working directory). Only
- * AT_FDCWD and absolute paths can be resolved: an open directory does not
- * remember its path. With AT_EMPTY_PATH, an empty path means dirfd itself:
+ * absolute path, or one relative to the working directory). An open
+ * directory is known by the path it was opened by, so one that was renamed
+ * since is not found. With AT_EMPTY_PATH, an empty path means dirfd itself:
  * *file_out is set and the path left empty. Returns 0 or -errno.
  */
 static int at_path(int dirfd, uaddr_t upath, int flags, char *path_out, file_t **file_out)
@@ -2534,10 +2927,84 @@ static int at_path(int dirfd, uaddr_t upath, int flags, char *path_out, file_t *
     if (dir->type != FILE_INODE || dir->inode->type != INODE_DIR)
         return -ENOTDIR;
 
-    klog("[syscall] pid %u: a path relative to an open directory (fd %d) is not supported\n",
-         process_current()->pid, dirfd);
+    char abs[PATH_MAX];
 
-    return -EOPNOTSUPP;
+    if (!dir->path[0] || vfs_abspath(dir->path, path_out, abs) != 0)
+        return -ENAMETOOLONG;
+
+    strcpy(path_out, abs);
+
+    return 0;
+}
+
+/* The path of an *at() call that always names something. */
+static int at_name(int dirfd, uaddr_t upath, char *path)
+{
+    file_t *file;
+
+    return at_path(dirfd, upath, 0, path, &file);
+}
+
+/* openat(dirfd, path, flags, mode) */
+static long sys_openat(syscall_args_t *a)
+{
+    char path[PATH_MAX];
+    int err = at_name((int)a->a0, a->a1, path);
+
+    return err != 0 ? err : do_open(path, (int)a->a2);
+}
+
+/* mkdirat(dirfd, path, mode) */
+static long sys_mkdirat(syscall_args_t *a)
+{
+    char path[PATH_MAX];
+    int err = at_name((int)a->a0, a->a1, path);
+
+    return err != 0 ? err : vfs_mkdir(path);
+}
+
+/* unlinkat(dirfd, path, flags) */
+static long sys_unlinkat(syscall_args_t *a)
+{
+    char path[PATH_MAX];
+    int err;
+
+    if ((uint32_t)a->a2 & ~(uint32_t)AT_REMOVEDIR)
+        return -EINVAL;
+
+    if ((err = at_name((int)a->a0, a->a1, path)) != 0)
+        return err;
+
+    return a->a2 & AT_REMOVEDIR ? vfs_rmdir(path) : vfs_unlink(path);
+}
+
+static long do_renameat(syscall_args_t *a, uint32_t flags)
+{
+    char from[PATH_MAX], to[PATH_MAX];
+    struct stat st;
+    int err;
+
+    if (flags & ~(uint32_t)RENAME_NOREPLACE)
+        return -EINVAL;
+
+    if ((err = at_name((int)a->a0, a->a1, from)) != 0 || (err = at_name((int)a->a2, a->a3, to)) != 0)
+        return err;
+
+    if ((flags & RENAME_NOREPLACE) && vfs_stat(to, &st) == 0)
+        return -EEXIST;
+
+    return vfs_rename(from, to);
+}
+
+/* renameat(dirfd, old, newdirfd, new), renameat2(..., flags) */
+static long sys_renameat(syscall_args_t *a)
+{
+    return do_renameat(a, 0);
+}
+
+static long sys_renameat2(syscall_args_t *a)
+{
+    return do_renameat(a, (uint32_t)a->a4);
 }
 
 /* The stat of (dirfd, path) for the *at() calls. */
@@ -3112,6 +3579,199 @@ static int32_t do_wait(int pid, uaddr_t ustatus, uint32_t options, uaddr_t urusa
     }
 
     return got;
+}
+
+static long sys_getrusage(syscall_args_t *a);
+
+/* waitid(idtype, id, &siginfo, options, &rusage) */
+static long sys_waitid(syscall_args_t *a)
+{
+    uint32_t options = a->a3;
+    int pid = (int)a->a1, status = 0;
+    user_siginfo_t info;
+
+    if ((options & ~(uint32_t)(WNOHANG | WEXITED | WSTOPPED | WCONTINUED | WNOWAIT)) ||
+        !(options & (WEXITED | WSTOPPED | WCONTINUED)))
+        return -EINVAL;
+
+    switch ((uint32_t)a->a0)
+    {
+        case P_ALL:
+            pid = -1;
+            break;
+        case P_PID:
+            if (pid <= 0)
+                return -EINVAL;
+            break;
+        case P_PGID:
+            if (pid < 0 || pid == 1)
+                return -EINVAL;     /* -1 would mean any child */
+            pid = -pid;
+            break;
+        default:
+            return -EINVAL;
+    }
+
+    int got = process_waitpid(pid, &status, (int)((options & ~(uint32_t)WEXITED) |
+                                                  (options & WEXITED ? 0 : WAIT_NOT_EXITED)));
+
+    if (got < 0)
+        return got;
+
+    memset(&info, 0, sizeof(info));
+
+    if (got > 0)
+    {
+        int low = status & 0xFF;
+        int code = status == WCONT_STATUS ? CLD_CONTINUED : low == 0x7F ? CLD_STOPPED :
+                   low ? CLD_KILLED : CLD_EXITED;
+        int value = code == CLD_CONTINUED ? SIGCONT : code == CLD_KILLED ? low & 0x7F : (status >> 8) & 0xFF;
+
+        if (a->native)
+        {
+            info.native.signo = SIGCHLD;
+            info.native.code = code;
+            info.native.chld.pid = got;
+            info.native.chld.status = value;
+        }
+        else
+        {
+            info.ia32.si_signo = SIGCHLD;
+            info.ia32.si_code = code;
+            info.ia32.si_pid = got;
+            info.ia32.si_status = value;
+        }
+    }
+
+    if (a->a2 && to_caller(a->a2, &info, sizeof(info)) != 0)
+        return -EFAULT;
+
+    if (a->a4)
+    {
+        syscall_args_t usage = *a;
+
+        usage.a0 = 0;
+        usage.a1 = a->a4;
+        return sys_getrusage(&usage);
+    }
+
+    return 0;
+}
+
+/* getrusage(who, &rusage): not measured, all zeros */
+static long sys_getrusage(syscall_args_t *a)
+{
+    static const uint8_t zeros[RUSAGE_N64_SIZE];
+    int who = (int)a->a0;
+
+    if (who < -1 || who > 1)
+        return -EINVAL;
+
+    return to_caller(a->a1, zeros, a->native ? RUSAGE_N64_SIZE : sizeof(struct linux_rusage));
+}
+
+/*
+ * Resource limits. They are what the system has room for and cannot be
+ * changed; setting one to what it is succeeds.
+ */
+static int rlimit_of(uint32_t resource, uint64_t *limit)
+{
+    if (resource >= RLIM_NLIMITS)
+        return -EINVAL;
+
+    *limit = resource == RLIMIT_STACK ? USER_STACK_MAX :
+             resource == RLIMIT_NOFILE ? PROCESS_MAX_FD :
+             resource == RLIMIT_CORE ? 0 : ~0ULL;
+
+    return 0;
+}
+
+/* prlimit64(pid, resource, &new, &old): two 64-bit words, soft and hard */
+static long sys_prlimit64(syscall_args_t *a)
+{
+    uint64_t limit, pair[2];
+    int err = rlimit_of((uint32_t)a->a1, &limit);
+
+    if (err != 0)
+        return err;
+
+    if (a->a0 && !process_find((uint32_t)a->a0))
+        return -ESRCH;
+
+    if (a->a2)
+    {
+        if (from_caller(pair, a->a2, sizeof(pair)) != 0)
+            return -EFAULT;
+
+        if (pair[0] != limit || pair[1] != limit)
+            return -EPERM;
+    }
+
+    pair[0] = pair[1] = limit;
+
+    return a->a3 ? to_caller(a->a3, pair, sizeof(pair)) : 0;
+}
+
+/* getrlimit(resource, &limits): two longs */
+static long sys_getrlimit(syscall_args_t *a)
+{
+    uint64_t limit;
+    int err = rlimit_of((uint32_t)a->a0, &limit);
+
+    if (err != 0)
+        return err;
+
+    uint64_t wide[2] = { limit, limit };
+    uint32_t narrow[2] = { (uint32_t)limit, (uint32_t)limit };
+
+    return a->native ? to_caller(a->a1, wide, sizeof(wide)) : to_caller(a->a1, narrow, sizeof(narrow));
+}
+
+/*
+ * Calls that programs try first and do without: answered, so that the
+ * serial log's list of unknown calls stays one of things to add.
+ */
+static long sys_not_supported(syscall_args_t *a)    /* clone3, rseq */
+{
+    (void)a;
+
+    return -ENOSYS;
+}
+
+static long sys_no_xattrs(syscall_args_t *a)        /* getxattr, listxattr ... */
+{
+    (void)a;
+
+    return -EOPNOTSUPP;
+}
+
+static long sys_fadvise64(syscall_args_t *a)        /* a hint */
+{
+    return fd_get(process_current(), (int)a->a0) ? 0 : -EBADF;
+}
+
+/* getresuid(&r, &e, &s), getresgid: all 0 */
+static long sys_getresid(syscall_args_t *a)
+{
+    const uint32_t zero = 0;
+
+    return to_caller(a->a0, &zero, sizeof(zero)) != 0 || to_caller(a->a1, &zero, sizeof(zero)) != 0 ||
+           to_caller(a->a2, &zero, sizeof(zero)) != 0 ? -EFAULT : 0;
+}
+
+/* sched_getaffinity(pid, size, &mask): the one CPU. Returns the bytes of the mask (a long). */
+static long sys_sched_getaffinity(syscall_args_t *a)
+{
+    uint64_t mask = 1;
+    uint32_t size = a->native ? 8 : 4;
+
+    if (a->a1 < size || (a->a1 & (size - 1)))
+        return -EINVAL;
+
+    if (a->a0 && !process_find((uint32_t)a->a0))
+        return -ESRCH;
+
+    return to_caller(a->a2, &mask, size) != 0 ? -EFAULT : (long)size;
 }
 
 static long sys_waitpid(syscall_args_t *a)
@@ -4282,6 +4942,40 @@ static const syscall_fn syscall64_table[SYSCALL_LINUX64_COUNT] =
     [SYS64_LSEEK]            = sys_lseek,
     [SYS64_MMAP]             = sys_mmap_native,
     [SYS64_MPROTECT]         = sys_mprotect,
+    [SYS64_WAITID]           = sys_waitid,
+    [SYS64_CLONE3]           = sys_not_supported,
+    [SYS64_RSEQ]             = sys_not_supported,
+    [SYS64_GETXATTR]         = sys_no_xattrs,
+    [SYS64_LGETXATTR]        = sys_no_xattrs,
+    [SYS64_FGETXATTR]        = sys_no_xattrs,
+    [SYS64_LISTXATTR]        = sys_no_xattrs,
+    [SYS64_LLISTXATTR]       = sys_no_xattrs,
+    [SYS64_FLISTXATTR]       = sys_no_xattrs,
+    [SYS64_FADVISE64]        = sys_fadvise64,
+    [SYS64_GETRESUID]        = sys_getresid,
+    [SYS64_GETRESGID]        = sys_getresid,
+    [SYS64_SELECT]           = sys_select,
+    [SYS64_PSELECT6]         = sys_pselect6,
+    [SYS64_PPOLL]            = sys_ppoll,
+    [SYS64_OPENAT]           = sys_openat,
+    [SYS64_MKDIRAT]          = sys_mkdirat,
+    [SYS64_UNLINKAT]         = sys_unlinkat,
+    [SYS64_RENAMEAT]         = sys_renameat,
+    [SYS64_RENAMEAT2]        = sys_renameat2,
+    [SYS64_FACCESSAT2]       = sys_faccessat,
+    [SYS64_DUP3]             = sys_dup3,
+    [SYS64_GETRLIMIT]        = sys_getrlimit,
+    [SYS64_PRLIMIT64]        = sys_prlimit64,
+    [SYS64_GETRUSAGE]        = sys_getrusage,
+    [SYS64_SCHED_GETAFFINITY] = sys_sched_getaffinity,
+    [SYS64_MREMAP]           = sys_mremap,
+    [SYS64_MSYNC]            = sys_msync,
+    [SYS64_MADVISE]          = sys_madvise,
+    [SYS64_FSYNC]            = sys_fsync,
+    [SYS64_FDATASYNC]        = sys_fsync,
+    [SYS64_TRUNCATE]         = sys_truncate,
+    [SYS64_FTRUNCATE]        = sys_ftruncate,
+    [SYS64_SYNC]             = sys_sync,
     [SYS64_MUNMAP]           = sys_munmap,
     [SYS64_BRK]              = sys_brk,
     [SYS64_RT_SIGACTION]     = sys_rt_sigaction,
@@ -4433,6 +5127,45 @@ static const syscall_fn syscall_table[SYSCALL_LINUX_COUNT] =
     [SYS_READLINK]    = sys_readlink,
     [SYS_MUNMAP]      = sys_munmap,
     [SYS_MPROTECT]    = sys_mprotect,
+    [SYS_WAITID]      = sys_waitid,
+    [SYS_CLONE3]      = sys_not_supported,
+    [SYS_RSEQ]        = sys_not_supported,
+    [SYS_GETXATTR]    = sys_no_xattrs,
+    [SYS_LGETXATTR]   = sys_no_xattrs,
+    [SYS_FGETXATTR]   = sys_no_xattrs,
+    [SYS_LISTXATTR]   = sys_no_xattrs,
+    [SYS_LLISTXATTR]  = sys_no_xattrs,
+    [SYS_FLISTXATTR]  = sys_no_xattrs,
+    [SYS_FADVISE64]   = sys_fadvise64,
+    [SYS_FADVISE64_64] = sys_fadvise64,
+    [SYS_GETRESUID32] = sys_getresid,
+    [SYS_GETRESGID32] = sys_getresid,
+    [SYS__NEWSELECT]  = sys_select,
+    [SYS_PSELECT6]    = sys_pselect6,
+    [SYS_PSELECT6_TIME64] = sys_pselect6_time64,
+    [SYS_PPOLL]       = sys_ppoll,
+    [SYS_PPOLL_TIME64] = sys_ppoll_time64,
+    [SYS_OPENAT]      = sys_openat,
+    [SYS_MKDIRAT]     = sys_mkdirat,
+    [SYS_UNLINKAT]    = sys_unlinkat,
+    [SYS_RENAMEAT]    = sys_renameat,
+    [SYS_RENAMEAT2]   = sys_renameat2,
+    [SYS_FACCESSAT2]  = sys_faccessat,
+    [SYS_DUP3]        = sys_dup3,
+    [SYS_UGETRLIMIT]  = sys_getrlimit,
+    [SYS_PRLIMIT64]   = sys_prlimit64,
+    [SYS_GETRUSAGE]   = sys_getrusage,
+    [SYS_SCHED_GETAFFINITY] = sys_sched_getaffinity,
+    [SYS_MREMAP]      = sys_mremap,
+    [SYS_MSYNC]       = sys_msync,
+    [SYS_MADVISE]     = sys_madvise,
+    [SYS_SYNC]        = sys_sync,
+    [SYS_FSYNC]       = sys_fsync,
+    [SYS_FDATASYNC]   = sys_fsync,
+    [SYS_TRUNCATE]    = sys_truncate,
+    [SYS_FTRUNCATE]   = sys_ftruncate,
+    [SYS_TRUNCATE64]  = sys_truncate64,
+    [SYS_FTRUNCATE64] = sys_ftruncate64,
     [SYS_GETRANDOM]   = sys_getrandom,
     [SYS_SOCKETCALL]  = sys_socketcall,
     [SYS_SETITIMER]   = sys_setitimer,
@@ -4584,6 +5317,9 @@ static int restartable(uint32_t nr, int native)
             case SYS64_NANOSLEEP:
             case SYS64_CLOCK_NANOSLEEP:
             case SYS64_POLL:
+            case SYS64_PPOLL:
+            case SYS64_SELECT:
+            case SYS64_PSELECT6:
             case SYS64_RT_SIGSUSPEND:
             case SYS64_RT_SIGTIMEDWAIT:
             case SYS_ROXY_SLEEP:
@@ -4600,6 +5336,11 @@ static int restartable(uint32_t nr, int native)
         case SYS_CLOCK_NANOSLEEP:
         case SYS_CLOCK_NANOSLEEP_TIME64:
         case SYS_POLL:
+        case SYS_PPOLL:
+        case SYS_PPOLL_TIME64:
+        case SYS__NEWSELECT:
+        case SYS_PSELECT6:
+        case SYS_PSELECT6_TIME64:
         case SYS_RT_SIGSUSPEND:
         case SYS_RT_SIGTIMEDWAIT:
         case SYS_RT_SIGTIMEDWAIT_TIME64:

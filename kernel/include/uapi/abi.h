@@ -68,6 +68,7 @@ typedef void          (*__abi_sigrestorer)(void);
 #define ENFILE          23  /* Too many open files in system */
 #define EMFILE          24  /* Too many open files */
 #define ENOTTY          25  /* Not a terminal */
+#define ETXTBSY         26  /* Text file busy: the program is running */
 #define EFBIG           27  /* File too large */
 #define ENOSPC          28  /* No space left on device */
 #define ESPIPE          29  /* Illegal seek */
@@ -127,6 +128,8 @@ typedef void          (*__abi_sigrestorer)(void);
 #define O_CLOEXEC   0x80000   /* the new descriptor gets FD_CLOEXEC */
 
 /* *at() calls: the directory argument meaning "the working directory", and flags. */
+#define AT_REMOVEDIR  0x200     /* unlinkat(): a directory */
+#define RENAME_NOREPLACE 1      /* renameat2() */
 #define AT_FDCWD            (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_EMPTY_PATH       0x1000  /* an empty path means the descriptor itself */
@@ -179,6 +182,13 @@ struct pollfd
 #define WUNTRACED 2     /* also report children stopped by a signal */
 #define WSTOPPED  WUNTRACED
 #define WCONTINUED 8    /* also report children continued by SIGCONT */
+#define WEXITED   4     /* waitid(): report children that ended */
+#define WNOWAIT   0x01000000    /* waitid(): leave the child to be waited for again */
+
+/* waitid(idtype, ...) */
+#define P_ALL  0
+#define P_PID  1
+#define P_PGID 2
 
 /*
  * waitpid() / wait4() status, as on Linux: WEXIT_STATUS(code) for a child
@@ -386,6 +396,12 @@ struct linux_itimerval
     struct linux_timeval it_value;
 };
 
+/* getrlimit(), prlimit64() */
+#define RLIMIT_STACK   3
+#define RLIMIT_CORE    4
+#define RLIMIT_NOFILE  7
+#define RLIM_NLIMITS   16
+
 /* wait4(): resource usage of the child. Not measured: all zeros. */
 struct linux_rusage
 {
@@ -436,12 +452,12 @@ struct linux_dirent64
 #define DIRENT64_NAME_OFFSET 19
 
 /*
- * mmap2(): private memory, filled at once with zeros (MAP_ANONYMOUS) or a
- * copy of a regular file from pgoff * 4096. MAP_SHARED only without
- * PROT_WRITE (a copy too). PROT_WRITE decides writable, PROT_NONE makes
- * the pages fault; PROT_READ and PROT_EXEC are always given (no NX).
- * mprotect() changes it later. Mappings go between 0x40000000 and the
- * stack, top down; the brk heap stays below.
+ * mmap2(): zeroed memory (MAP_ANONYMOUS) or a regular file from
+ * pgoff * 4096, private or shared; pages are filled when first touched.
+ * Whatever is mapped can be read, except with PROT_NONE. Running code
+ * needs PROT_EXEC on the x86-64 kernel (the i386 one cannot tell).
+ * mprotect() changes it later. Mappings go between the brk heap and the
+ * stack, top down.
  */
 #define PROT_NONE     0x0
 #define PROT_READ     0x1
@@ -450,10 +466,32 @@ struct linux_dirent64
 
 #define MAP_SHARED    0x01
 #define MAP_PRIVATE   0x02
+#define MAP_TYPE      0x0F
 #define MAP_FIXED     0x10
 #define MAP_ANONYMOUS 0x20
 #define MAP_ANON      MAP_ANONYMOUS
+#define MAP_NORESERVE 0x4000    /* may be larger than the free memory */
+#define MAP_FIXED_NOREPLACE 0x100000    /* at addr, or -EEXIST */
 #define MAP_FAILED    ((void *)-1)
+
+/* mremap() flags */
+#define MREMAP_MAYMOVE 1
+
+/* msync() flags */
+#define MS_ASYNC      1
+#define MS_INVALIDATE 2
+#define MS_SYNC       4
+
+/* madvise() */
+#define MADV_NORMAL      0
+#define MADV_RANDOM      1
+#define MADV_SEQUENTIAL  2
+#define MADV_WILLNEED    3
+#define MADV_DONTNEED    4
+#define MADV_HUGEPAGE    14
+#define MADV_NOHUGEPAGE  15
+#define MADV_DONTDUMP    16
+#define MADV_DODUMP      17
 
 /* getrandom() flags */
 #define GRND_NONBLOCK 0x1
@@ -477,6 +515,10 @@ struct iovec
 #define TCSETS      0x5402      /* now                         */
 #define TCSETSW     0x5403      /* after output drains (= now)  */
 #define TCSETSF     0x5404      /* and throw away unread input  */
+#define TCGETS2     0x802C542A  /* struct termios2 *           */
+#define TCSETS2     0x402C542B
+#define TCSETSW2    0x402C542C
+#define TCSETSF2    0x402C542D
 #define TCSBRK      0x5409      /* tcdrain / tcsendbreak: no-op */
 #define TCXONC      0x540A      /* tcflow: no-op                */
 #define TCFLSH      0x540B      /* tcflush(TCIFLUSH, ...)       */
@@ -517,6 +559,14 @@ struct termios
     tcflag_t c_lflag;
     cc_t c_line;
     cc_t c_cc[NCCS];
+};
+
+/* TCGETS2 / TCSETS2 */
+struct termios2
+{
+    struct termios t;
+    speed_t c_ispeed;
+    speed_t c_ospeed;
 };
 
 /* c_cc[] */
@@ -820,6 +870,7 @@ struct k_sigaction
 #define FPE_INTDIV  1       /* SIGFPE: integer division by zero */
 #define FPE_FLTINV  7
 #define BUS_ADRALN  1
+#define BUS_ADRERR  2           /* a mapped page past the end of its file */
 #define TRAP_BRKPT  1
 
 /* What a SA_SIGINFO handler is told (Linux layout, 128 bytes). */

@@ -6,6 +6,7 @@
 #include "include/syscall.h"
 #include "include/panic.h"
 #include "include/paging.h"
+#include "include/vm.h"
 #include "include/cpu.h"
 #include "include/file.h"
 #include "include/memory.h"
@@ -453,7 +454,8 @@ int process_waitpid(int pid, int *status, int options)
             if ((options & WUNTRACED) && child->stopped && !child->stop_reported &&
                 child->state != PROCESS_EXITED)
             {
-                child->stop_reported = 1;
+                if (!(options & WNOWAIT))
+                    child->stop_reported = 1;
 
                 if (status)
                     *status = WSTOP_STATUS(child->stop_sig);
@@ -464,7 +466,8 @@ int process_waitpid(int pid, int *status, int options)
 
             if ((options & WCONTINUED) && child->cont_pending && child->state != PROCESS_EXITED)
             {
-                child->cont_pending = 0;
+                if (!(options & WNOWAIT))
+                    child->cont_pending = 0;
 
                 if (status)
                     *status = WCONT_STATUS;
@@ -474,7 +477,7 @@ int process_waitpid(int pid, int *status, int options)
             }
 
             /* A child's group is over once its last thread has exited. */
-            if (child->state != PROCESS_EXITED || child->nr_threads > 0)
+            if (child->state != PROCESS_EXITED || child->nr_threads > 0 || (options & WAIT_NOT_EXITED))
                 continue;
 
             int child_pid = (int)child->pid;
@@ -482,6 +485,12 @@ int process_waitpid(int pid, int *status, int options)
             if (status)
                 *status = child->term_sig ? WTERM_STATUS(child->term_sig)
                                           : WEXIT_STATUS(child->exit_code);
+
+            if (options & WNOWAIT)
+            {
+                irq_restore(flags);
+                return child_pid;
+            }
 
             /* Exit code collected: let process_reap() free the slot. */
             child->parent = 0;
@@ -1304,64 +1313,27 @@ int process_setpgid(uint32_t pid, uint32_t pgid)
     return result;
 }
 
-/* Moves proc's heap end to new_brk: maps zeroed pages or frees them. 0 or -errno. */
+/* Moves proc's heap end to new_brk. 0 or -errno. */
 static int set_brk(process_t *proc, uaddr_t new_brk)
 {
-    uaddr_t old_brk = proc->brk;
-    uaddr_t first = PAGE_ALIGN_UP(old_brk);
+    pte_t *pd = proc->page_directory;
+    uaddr_t old_end = PAGE_ALIGN_UP(proc->brk);
+    uaddr_t new_end = PAGE_ALIGN_UP(new_brk);
 
-    if (new_brk > old_brk)
+    if (new_end > old_end)
     {
-        if (new_brk > vmm_layout(proc->page_directory)->mmap_base)
+        size_t len = new_end - old_end;
+        uint32_t prot = PROT_READ | PROT_WRITE | (vm_of(pd)->read_implies_exec ? PROT_EXEC : 0);
+
+        /* More than there is: refused now, while the program can handle it. */
+        if (len / PAGE_SIZE > pmm_available_frame_count() ||
+            vm_find_free(pd, old_end, new_end, len) != old_end ||
+            vm_map(pd, old_end, len, prot, VMA_HEAP, 0, 0) != 0)
             return -ENOMEM;
-
-        uaddr_t last = PAGE_ALIGN_UP(new_brk);
-
-        /*
-         * Refuse up front what cannot fit, instead of taking every free
-         * frame (with interrupts off) only to give them all back.
-         */
-        if ((last - first) / PAGE_SIZE > pmm_free_frame_count())
-            return -ENOMEM;
-
-        /* The heap cannot grow into a mapping (mmap with an address hint, ld.so). */
-        if (last > first && vmm_find_free(proc->page_directory, first, last, last - first) != first)
-            return -ENOMEM;
-
-        for (uaddr_t va = first; va < last; va += PAGE_SIZE)
-        {
-            phys_addr_t frame = (phys_addr_t)pmm_alloc_frame();
-
-            if (frame)
-            {
-                memset((void *)P2V(frame), 0, PAGE_SIZE);
-
-                if (vmm_map(proc->page_directory, va, frame,
-                            PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER) == 0)
-                    continue;
-
-                pmm_free_frame((void *)frame);
-            }
-
-            /* Out of memory: undo this call's pages. */
-            for (uaddr_t undo = first; undo < va; undo += PAGE_SIZE)
-                pmm_free_frame((void *)vmm_unmap(proc->page_directory, undo));
-
-            return -ENOMEM;
-        }
     }
-    else if (new_brk < old_brk)
+    else if (new_end < old_end && vm_unmap(pd, new_end, old_end - new_end) != 0)
     {
-        if (new_brk < proc->heap_start)
-            return -EINVAL;
-
-        for (uaddr_t va = PAGE_ALIGN_UP(new_brk); va < first; va += PAGE_SIZE)
-        {
-            phys_addr_t frame = vmm_unmap(proc->page_directory, va);
-
-            if (frame)
-                pmm_free_frame((void *)frame);
-        }
+        return -ENOMEM;
     }
 
     proc->brk = new_brk;
@@ -1710,9 +1682,14 @@ void process_exit_robust_list(process_t *proc)
 
     proc->robust_list = 0;
 
-    if (!head || proc->type != PROCESS_USER || !proc->page_directory ||
-        read_robust_head(proc, head, &entry, &offset, &pending) != 0)
+    if (!head || proc->type != PROCESS_USER || !proc->page_directory)
         return;
+
+    /* Whoever ends proc may not be able to sleep; a list in use is in memory anyway. */
+    uint32_t irq = vm_nosleep_begin();
+
+    if (read_robust_head(proc, head, &entry, &offset, &pending) != 0)
+        goto out;
 
     /* Bounded, as on Linux: a list that loops back on itself somewhere else ends here. */
     for (int n = 0; entry != head && n < ROBUST_LIST_LIMIT; n++)
@@ -1731,6 +1708,9 @@ void process_exit_robust_list(process_t *proc)
 
     if (pending)
         robust_futex_died(proc, (pending & ~(uaddr_t)1) + offset, pending & 1, 1);
+
+out:
+    vm_nosleep_end(irq);
 }
 
 /* clear_child_tid: 0 there and one futex waiter woken (pthread_join). */
@@ -1741,8 +1721,12 @@ static void clear_tid(process_t *proc)
     if (!proc->clear_child_tid || proc->type != PROCESS_USER || !proc->page_directory)
         return;
 
+    uint32_t irq = vm_nosleep_begin();
+
     if (copy_to_user(proc->page_directory, proc->clear_child_tid, &zero, sizeof(zero)) == 0)
         futex_wake(proc->page_directory, proc->clear_child_tid, 1);
+
+    vm_nosleep_end(irq);
 
     proc->clear_child_tid = 0;
 }

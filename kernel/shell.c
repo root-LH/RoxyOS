@@ -1,3 +1,4 @@
+#include "include/pagecache.h"
 #include "include/shell.h"
 #include "include/printk.h"
 #include "include/string.h"
@@ -616,6 +617,7 @@ static void cmd_free(int argc, char **argv)
 
     kprintf("frames: %u total, %u used, %u free (%u KB free)\n",
             total, total - free, free, free * 4);
+    kprintf("cache:  %u frames of files, given up when memory is needed\n", pagecache_page_count());
 
     heap_stats_t heap;
     heap_get_stats(&heap);
@@ -770,6 +772,7 @@ static void cmd_reboot(int argc, char **argv)
     (void)argv;
 
     printk("Rebooting...\n");
+    pagecache_sync_all();
     keyboard_reboot();
 }
 
@@ -780,6 +783,7 @@ static void cmd_shutdown(int argc, char **argv)
 
     printk(acpi_available() ? "Powering off...\n"
                             : "Powering off (no ACPI, trying emulator ports)...\n");
+    pagecache_sync_all();
     acpi_poweroff();
     printk("shutdown: the machine did not power off\n");
 }

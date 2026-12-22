@@ -1,6 +1,7 @@
 #include "include/futex.h"
 #include "include/process.h"
 #include "include/paging.h"
+#include "include/vm.h"
 #include "include/scheduler.h"
 #include "include/cpu.h"
 #include "include/wait.h"
@@ -9,9 +10,25 @@
 
 static wait_queue_t buckets[FUTEX_BUCKETS];
 
-static wait_queue_t *bucket(pte_t *pd, uaddr_t addr)
+/* What waiters are told apart by (vm_futex_key). */
+typedef struct
 {
-    uintptr_t h = (addr >> 2) ^ ((uintptr_t)pd >> 12);
+    const void *space;
+    uaddr_t addr;
+} futex_key_t;
+
+static futex_key_t key_of(pte_t *pd, uaddr_t addr)
+{
+    futex_key_t key;
+
+    vm_futex_key(pd, addr, &key.space, &key.addr);
+
+    return key;
+}
+
+static wait_queue_t *bucket(futex_key_t key)
+{
+    uintptr_t h = (key.addr >> 2) ^ ((uintptr_t)key.space >> 5);
 
     return &buckets[(h ^ (h >> 7)) % FUTEX_BUCKETS];
 }
@@ -41,14 +58,16 @@ int futex_wait(pte_t *pd, uaddr_t addr, uint32_t val, uint32_t ticks, uint32_t b
         return err;
     }
 
-    self->futex_pd = pd;
-    self->futex_addr = addr;
+    futex_key_t key = key_of(pd, addr);
+
+    self->futex_space = key.space;
+    self->futex_addr = key.addr;
     self->futex_bitset = bitset;
 
-    int r = ticks ? wait_queue_sleep_timeout(bucket(pd, addr), 1, ticks)
-                  : wait_queue_sleep(bucket(pd, addr), 1);
+    int r = ticks ? wait_queue_sleep_timeout(bucket(key), 1, ticks)
+                  : wait_queue_sleep(bucket(key), 1);
 
-    self->futex_pd = 0;
+    self->futex_space = 0;
     self->futex_addr = 0;
 
     irq_restore(flags);
@@ -78,7 +97,8 @@ static void unlink_waiter(wait_queue_t *wq, process_t *proc)
 static int wake_and_move(pte_t *pd, uaddr_t addr, int n, uaddr_t addr2, int n2, int move,
                          uint32_t bitset)
 {
-    wait_queue_t *wq = bucket(pd, addr);
+    futex_key_t from = key_of(pd, addr);
+    wait_queue_t *wq = bucket(from);
     process_t *proc = wq->head;
     int woken = 0, moved = 0;
 
@@ -86,7 +106,7 @@ static int wake_and_move(pte_t *pd, uaddr_t addr, int n, uaddr_t addr2, int n2, 
     {
         process_t *next = proc->wait_next;
 
-        if (proc->futex_pd == pd && proc->futex_addr == addr && (proc->futex_bitset & bitset))
+        if (proc->futex_space == from.space && proc->futex_addr == from.addr && (proc->futex_bitset & bitset))
         {
             unlink_waiter(wq, proc);
 
@@ -101,9 +121,11 @@ static int wake_and_move(pte_t *pd, uaddr_t addr, int n, uaddr_t addr2, int n2, 
             }
             else
             {
-                wait_queue_t *to = bucket(pd, addr2);
+                futex_key_t key = key_of(pd, addr2);
+                wait_queue_t *to = bucket(key);
 
-                proc->futex_addr = addr2;
+                proc->futex_space = key.space;
+                proc->futex_addr = key.addr;
                 proc->wait_next = to->head;
                 to->head = proc;
                 proc->waiting_on = to;

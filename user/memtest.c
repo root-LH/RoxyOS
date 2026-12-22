@@ -1,3 +1,4 @@
+#include "roxy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,8 +79,16 @@ int main(void)
     check("sbrk(-4096) shrinks the heap", sbrk(-4096) == before && (char *)sbrk(0) == before - 4096);
     sbrk(4096);
 
-    check("huge sbrk fails", sbrk(0x7FFFFFFF) == (void *)-1);
-    check("malloc(512 MB) returns NULL", malloc(512u * 1024 * 1024) == NULL);
+    /* More than the machine has; a 32-bit program cannot even ask for more than 2 GB. */
+    struct meminfo mi;
+
+    meminfo(&mi);
+
+    unsigned long long all = (unsigned long long)mi.total_frames * mi.page_size + 1024 * 1024;
+    size_t huge = sizeof(size_t) == 4 && all > 0x7FFFFFFF ? 0x7FFFFFFF : (size_t)all;
+
+    check("huge sbrk fails", sbrk((long)huge) == (void *)-1);
+    check("huge malloc returns NULL", malloc(huge) == NULL);
 
     printf("heap grew from %p to %p\n", (void *)start, sbrk(0));
     printf("%d failure(s)\n", failures);

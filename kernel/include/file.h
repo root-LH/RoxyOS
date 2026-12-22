@@ -46,6 +46,10 @@ file_t *file_open(const char *path, int flags);
 /* Same, but returns 0 with *out set, or -errno. */
 int file_open_err(const char *path, int flags, file_t **out);
 
+/* ftruncate() and fsync(). Return 0 or -errno. */
+int file_resize(file_t *file, uint32_t size);
+int file_sync(file_t *file);
+
 /* A new pipe: *read_end and *write_end. Returns 0, or -ENOMEM / -ENFILE. */
 int file_pipe(file_t **read_end, file_t **write_end);
 

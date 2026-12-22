@@ -1,4 +1,5 @@
 #include <stdarg.h>
+#include "../include/vm.h"
 #include "../include/procfs.h"
 #include "../include/process.h"
 #include "../include/string.h"
@@ -45,7 +46,7 @@ enum
 #define PID_BASE 0x10000u
 #define FD_BASE  0x40000000u
 
-#define TEXT_MAX 4096   /* the most one file's text holds */
+#define TEXT_MAX 16384  /* the most one file's text holds */
 
 static fs_t procfs;
 static inode_t root_inode;
@@ -435,38 +436,25 @@ static void add(char *text, uint32_t *len, const char *fmt, ...)
     *len += (uint32_t)n < TEXT_MAX - *len ? (uint32_t)n : TEXT_MAX - *len - 1;
 }
 
-/*
- * /proc/<pid>/maps: runs of mapped pages with the same access (there is
- * no list of mappings; kernel/mman.c). The program's image below the heap
- * is named by its path, then [heap] and [stack]. Without NX every
- * readable page is executable; PROT_NONE pages read "---p".
- */
+/* /proc/<pid>/maps: the address space's mappings, as Linux prints them. */
 static void maps_text(process_t *proc, char *text, uint32_t *len)
 {
-    pte_t *pd = proc->page_directory;
-    uaddr_t addr = USER_SPACE_START, end;
-    uint32_t flags;
+    uint32_t irq = irq_save();
 
-    while (*len < TEXT_MAX - 1 && vmm_next_region(pd, &addr, &end, &flags))
+    for (const vma_t *vma = vm_find(proc->page_directory, 0); vma && *len < TEXT_MAX - 1; vma = vma->next)
     {
-        const char *name = "";
-
-        /* The heap starts on its own line even where it joins the image's data. */
-        if (addr < proc->heap_start && end > proc->heap_start)
-            end = proc->heap_start;
-
-        if (addr < proc->heap_start)
-            name = proc->exe;
-        else if (addr < proc->brk)
-            name = "[heap]";
-        else if (end == vmm_layout(pd)->end)
-            name = "[stack]";
-
-        int user = (flags & PAGE_USER) != 0;
+        const vm_object_t *file = vma->obj && vma->obj->fs ? vma->obj : 0;
+        const char *name = file ? file->path :
+                           vma->flags & VMA_STACK ? "[stack]" :
+                           vma->flags & VMA_HEAP ? "[heap]" :
+                           vma->flags & VMA_SIGPAGE ? "[sigpage]" :
+                           vma->obj ? "/dev/zero (deleted)" : "";
         uint32_t start = *len;
 
-        add(text, len, "%08lx-%08lx %c%c%cp 00000000 00:00 0", (unsigned long)addr, (unsigned long)end,
-            user ? 'r' : '-', user && (flags & PAGE_WRITABLE) ? 'w' : '-', user ? 'x' : '-');
+        add(text, len, "%08lx-%08lx %c%c%c%c %08x 00:%02x %u", (unsigned long)vma->start,
+            (unsigned long)vma->end, vma->prot & PROT_READ ? 'r' : '-', vma->prot & PROT_WRITE ? 'w' : '-',
+            vma->prot & PROT_EXEC ? 'x' : '-', vma->flags & VMA_SHARED ? 's' : 'p',
+            vma->obj ? vma->pgoff * PAGE_SIZE : 0, file ? file->fs->dev : 0, file ? file->ino : 0);
 
         if (name[0])
         {
@@ -475,11 +463,15 @@ static void maps_text(process_t *proc, char *text, uint32_t *len)
                 add(text, len, " ");
 
             add(text, len, " %s", name);
+
+            if (file && file->inode && file->inode->unlinked)
+                add(text, len, " (deleted)");
         }
 
         add(text, len, "\n");
-        addr = end;
     }
+
+    irq_restore(irq);
 }
 
 static int process_text(uint32_t pid, int kind, char *text, uint32_t *len)
@@ -491,8 +483,9 @@ static int process_text(uint32_t pid, int kind, char *text, uint32_t *len)
 
     char state = state_char(proc);
     uint32_t ppid = proc->parent ? proc->parent->pid : 0;
-    size_t pages = proc->type == PROCESS_USER && proc->state != PROCESS_EXITED &&
-                     proc->page_directory ? vmm_user_page_count(proc->page_directory) : 0;
+    int has_memory = proc->type == PROCESS_USER && proc->state != PROCESS_EXITED && proc->page_directory;
+    size_t pages = has_memory ? vmm_user_page_count(proc->page_directory) : 0;     /* in memory */
+    size_t mapped = has_memory ? vm_page_count(proc->page_directory) : 0;
 
     switch (kind)
     {
@@ -501,7 +494,7 @@ static int process_text(uint32_t pid, int kind, char *text, uint32_t *len)
             add(text, len, "%u (%s) %c %u %u %u 0 -1 0 0 0 0 0 0 0 0 0 20 0 %d 0 0 %zu %zu "
                 "4294967295 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d\n",
                 pid, proc->name, state, ppid, proc->pgid, proc->pgid,
-                proc->nr_threads > 0 ? proc->nr_threads : 1, pages * PAGE_SIZE, pages,
+                proc->nr_threads > 0 ? proc->nr_threads : 1, mapped * PAGE_SIZE, pages,
                 proc->state == PROCESS_EXITED ? proc->exit_code : 0);
             return 0;
 
@@ -510,7 +503,7 @@ static int process_text(uint32_t pid, int kind, char *text, uint32_t *len)
                 "PPid:\t%u\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t%zu kB\nVmRSS:\t%zu kB\n"
                 "Threads:\t%d\n",
                 proc->name, (proc->umask >> 6) & 7, (proc->umask >> 3) & 7, proc->umask & 7,
-                state, state_name(state), pid, pid, ppid, pages * 4, pages * 4,
+                state, state_name(state), pid, pid, ppid, mapped * 4, pages * 4,
                 proc->nr_threads > 0 ? proc->nr_threads : 1);
             return 0;
 
@@ -530,8 +523,12 @@ static int process_text(uint32_t pid, int kind, char *text, uint32_t *len)
             if (n > TEXT_MAX)
                 n = TEXT_MAX;
 
+            uint32_t irq = vm_nosleep_begin();
+
             if (copy_from_user(proc->page_directory, text, proc->arg_start, n) == 0)
                 *len = n;
+
+            vm_nosleep_end(irq);
 
             return 0;
         }
@@ -551,9 +548,11 @@ static void meminfo_text(char *text, uint32_t *len)
     uint32_t total = pmm_total_frame_count() * (PAGE_SIZE / 1024);
     uint32_t free = pmm_free_frame_count() * (PAGE_SIZE / 1024);
 
+    uint32_t cached = pagecache_page_count() * (PAGE_SIZE / 1024);
+
     add(text, len, "MemTotal:       %u kB\nMemFree:        %u kB\nMemAvailable:   %u kB\n"
-        "Buffers:        0 kB\nCached:         0 kB\nShmem:          0 kB\n"
-        "SwapTotal:      0 kB\nSwapFree:       0 kB\n", total, free, free);
+        "Buffers:        0 kB\nCached:         %u kB\nShmem:          0 kB\n"
+        "SwapTotal:      0 kB\nSwapFree:       0 kB\n", total, free, free + cached, cached);
 }
 
 static void mounts_text(char *text, uint32_t *len)

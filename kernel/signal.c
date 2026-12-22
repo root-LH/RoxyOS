@@ -1,6 +1,7 @@
 #include "include/signal.h"
 #include "include/process.h"
 #include "include/paging.h"
+#include "include/vm.h"
 #include "include/scheduler.h"
 #include "include/string.h"
 #include "include/cpu.h"
@@ -179,6 +180,7 @@ static int setup_frame_ia32(process_t *proc, registers_t *f, int sig,
     }
 
     uint32_t restorer = (act->flags & SA_RESTORER) ? (uint32_t)act->restorer : 0;
+    uint32_t sigpage = (uint32_t)vm_of(pd)->sigpage;
 
     if (act->flags & SA_SIGINFO)
     {
@@ -191,7 +193,7 @@ static int setup_frame_ia32(process_t *proc, registers_t *f, int sig,
         fr.sig = sig;
         fr.pinfo = sp + __builtin_offsetof(struct rt_sigframe, info);
         fr.puc = sp + __builtin_offsetof(struct rt_sigframe, uc);
-        fr.pretcode = restorer ? restorer : sp + __builtin_offsetof(struct rt_sigframe, retcode);
+        fr.pretcode = restorer ? restorer : sigpage + SIGPAGE_RT_SIGRETURN;
         process_fill_siginfo((user_siginfo_t *)&fr.info, 0, sig, src);
         fr.uc.uc_stack.ss_sp = (__abi_uptr)altstack.sp;
         fr.uc.uc_stack.ss_flags = (int)altstack.flags;
@@ -200,7 +202,7 @@ static int setup_frame_ia32(process_t *proc, registers_t *f, int sig,
         fr.uc.uc_sigmask[0] = old_lo;
         fr.uc.uc_sigmask[1] = old_hi;
 
-        /* mov $SYS_RT_SIGRETURN, %eax; int $0x80 */
+        /* As Linux: not run (the stack is not executable), but debuggers know a frame by it. */
         static const uint8_t code[8] = { 0xB8, SYS_RT_SIGRETURN, 0, 0, 0, 0xCD, 0x80, 0 };
         memcpy(fr.retcode, code, sizeof(code));
 
@@ -223,11 +225,10 @@ static int setup_frame_ia32(process_t *proc, registers_t *f, int sig,
 
         memset(&fr, 0, sizeof(fr));
         fr.sig = sig;
-        fr.pretcode = restorer ? restorer : sp + __builtin_offsetof(struct sigframe, retcode);
+        fr.pretcode = restorer ? restorer : sigpage + SIGPAGE_SIGRETURN;
         save_context(&fr.sc, f, fpstate, old_lo, src);
         fr.extramask = old_hi;
 
-        /* pop %eax; mov $SYS_SIGRETURN, %eax; int $0x80 */
         static const uint8_t code[8] = { 0x58, 0xB8, SYS_SIGRETURN, 0, 0, 0, 0xCD, 0x80 };
         memcpy(fr.retcode, code, sizeof(code));
 
@@ -426,6 +427,13 @@ registers_t *signal_deliver(registers_t *frame)
     {
         proc->sig_restore_mask = 0;
         set_mask(proc, proc->sig_saved_mask);
+    }
+
+    /* Building the frame may have slept (vm_fault): killed or told to stop meanwhile. */
+    if (proc->killed || proc->sig_stop)
+    {
+        proc->trapframe = frame;
+        process_syscall_exit(proc, frame, 0, 0);
     }
 
     /* Stopped or ended just now: run someone else. */

@@ -32,6 +32,17 @@ typedef struct
 /* Writes a process's TLS descriptors into the GDT (0 = none: all not present). */
 void gdt_load_tls(const uint64_t tls[GDT_TLS_COUNT]);
 
+#ifdef __x86_64__
+/*
+ * x86-64 processes have their TLS at the FS base (arch_prctl), not in a
+ * segment descriptor: loads both bases (canonical user addresses) and null
+ * FS/GS selectors. arch/x86/x86_64/syscall.c, which also has syscall_init
+ * (the MSRs of the syscall instruction).
+ */
+void fsgs_load_bases(uint64_t fs_base, uint64_t gs_base);
+void syscall_init(void);
+#endif
+
 /* Loads the kernel's own GDT (replaces the Stage2 one in low memory). */
 void gdt_init(void);
 void gdt_get_descriptor(gdtr_t *gdtr);

@@ -9,6 +9,11 @@
 ;
 ; 처리 함수는 이어서 실행할 프레임을 돌려줌: 다른 프로세스의 것이면 rsp를 그쪽으로 바꿔
 ; 그 커널 스택에서 꺼내고 iretq (문맥 전환 = 프레임 전환, i386과 같은 방식)
+;
+; x86-64 프로그램은 syscall 명령으로 들어옴(syscall64_entry). 같은 모양의 프레임을 만들므로
+; 그 뒤는 int 0x80과 같은 길이고, 레지스터가 그대로면 sysret으로, 아니면 iretq로 돌아감.
+; swapgs는 쓰지 않음: CPU가 하나라 커널 스택을 tss.rsp0에서 바로 읽을 수 있고, 커널은 gs를 쓰지 않음
+; (유저의 FS/GS base는 문맥 전환 때만 바뀜, fsgs_load_bases)
 
 extern isr_handler
 extern irq_handler
@@ -17,8 +22,26 @@ extern signal_deliver
 extern scheduler_need_resched
 extern scheduler_clear_resched
 extern process_reschedule_from_trap
+extern tss
+
+; registers_t 안의 위치 (kernel/include/isr.h)
+F_R11    equ 64
+F_RCX    equ 128
+F_INT_NO equ 152
+F_RIP    equ 168
+F_CS     equ 176
+F_RFLAGS equ 184
+
+USER32_CS equ 0x1B
+USER_DS   equ 0x23
+USER64_CS equ 0x2B
+
+VEC_SYSCALL64 equ 0x100     ; int_no: SYSCALL64_VECTOR, SYSCALL32_VECTOR
+VEC_SYSCALL32 equ 0x101
 
 global isr_stub_table
+global syscall64_entry
+global syscall32_entry
 global isr128
 global process_start_asm
 
@@ -51,12 +74,18 @@ section .text
     cld
 %endmacro
 
-; 셀렉터를 다시 넣음: ia32 프로세스의 TLS(gs)는 이때 GDT 6~8번에서 읽힘 (gdt_load_tls)
+; 셀렉터를 다시 넣음: ia32 프로세스의 TLS(gs)는 이때 GDT 6~8번에서 읽힘 (gdt_load_tls).
+; fs·gs는 32비트 유저 코드로 돌아갈 때만: 셀렉터를 넣으면 base가 바뀌므로, 64비트 프로세스의
+; TLS(FS base MSR)는 커널 안으로 돌아가는 프레임을 꺼낼 때에도 건드리면 안 됨
 %macro POP_FRAME 0
-    pop rax
+    cmp qword [rsp + F_CS], USER32_CS
+    jne %%keep_bases
+    mov rax, [rsp]
     mov gs, ax
-    pop rax
+    mov rax, [rsp + 8]
     mov fs, ax
+%%keep_bases:
+    add rsp, 16
     pop rax
     mov es, ax
     pop rax
@@ -187,6 +216,7 @@ isr128:
     push qword 128
     PUSH_FRAME
 
+syscall_common:
     mov rdi, rsp
     call syscall_handler
 
@@ -205,13 +235,83 @@ isr128:
     call signal_deliver
     mov rsp, rax
 
+    ; sysret은 rip을 rcx에서, rflags를 r11에서 가져옴: syscall로 들어온 64비트 프레임이고 둘이
+    ; 그대로일 때만 (exec, 시그널 핸들러, rt_sigreturn, 다른 프로세스의 프레임은 iretq).
+    ; 정규 주소가 아닌 rip으로 sysret하면 커널 모드에서 #GP가 나므로 그것도 확인
+    cmp qword [rsp + F_INT_NO], VEC_SYSCALL64
+    jne .iret
+    cmp qword [rsp + F_CS], USER64_CS
+    jne .iret
+    mov rcx, [rsp + F_RIP]
+    cmp rcx, [rsp + F_RCX]
+    jne .iret
+    mov r11, [rsp + F_RFLAGS]
+    cmp r11, [rsp + F_R11]
+    jne .iret
+    test r11d, 0x10100      ; RF, TF
+    jnz .iret
+    shr rcx, 47
+    jnz .iret
+
+    add rsp, 32             ; gs fs es ds: 64비트 코드에서는 쓰이지 않음
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    mov rsp, [rsp + 40]     ; int_no err_code rip cs rflags [rsp]
+    o64 sysret
+
+.iret:
     POP_FRAME
+
+; ---- syscall 명령 (x86-64 ABI: rax = 번호, rdi rsi rdx r10 r8 r9 = 인자) ----
+;
+; CPU는 rcx = 돌아갈 rip, r11 = rflags만 남기고 스택은 바꾸지 않음. 인터럽트는 FMASK로 꺼져 있고
+; NMI 등은 자기 스택(IST)을 쓰므로, 유저 rsp를 전역 변수에 잠깐 두어도 덮어쓰이지 않음.
+
+%macro SYSCALL_ENTRY 2      ; 유저 CS, int_no
+    mov [rel user_rsp], rsp
+    mov rsp, [rel tss + 4]  ; tss.rsp0: 지금 프로세스의 커널 스택
+    push qword USER_DS
+    push qword [rel user_rsp]
+    push r11
+    push qword %1
+    push rcx
+    push qword 0
+    push qword %2
+    PUSH_FRAME
+    jmp syscall_common
+%endmacro
+
+syscall64_entry:
+    SYSCALL_ENTRY USER64_CS, VEC_SYSCALL64
+
+; 32비트 코드에서 부른 syscall (AMD): i386 프로그램은 int 0x80만 쓰므로 -ENOSYS (syscall_handler)
+syscall32_entry:
+    SYSCALL_ENTRY USER32_CS, VEC_SYSCALL32
 
 ; ---- void process_start_asm(registers_t *frame): 첫 프로세스의 프레임으로 들어감 ----
 
 process_start_asm:
     mov rsp, rdi
     POP_FRAME
+
+section .bss
+
+align 8
+user_rsp:
+    resq 1
 
 section .rodata
 

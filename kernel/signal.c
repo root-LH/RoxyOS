@@ -23,6 +23,13 @@
  *
  * An FPU state image (if the process used the FPU), 16-byte aligned, goes
  * above the frame; sigcontext.fpstate points at it.
+ *
+ * An x86-64 process always gets the rt frame of its own ABI, whether or not
+ * SA_SIGINFO is set, at the handler's rsp:
+ *     pretcode  ucontext  siginfo_t
+ * with the handler's arguments in rdi, rsi, rdx. It starts below the 128
+ * bytes under rsp that the interrupted code may be using (the red zone),
+ * and pretcode must be sa_restorer: there is no trampoline.
  */
 
 struct sigframe
@@ -45,6 +52,14 @@ struct rt_sigframe
     uint8_t retcode[8];
 };
 
+struct rt_sigframe_n64
+{
+    uint64_t pretcode;
+    struct ucontext_n64 uc;
+    struct siginfo_n64 info;
+};
+
+_Static_assert(sizeof(struct rt_sigframe_n64) == 440, "the frame must match Linux x86-64");
 _Static_assert(sizeof(siginfo_t) == 128, "siginfo_t must match Linux");
 _Static_assert(sizeof(struct sigcontext) == 88, "struct sigcontext must match Linux i386");
 
@@ -67,17 +82,17 @@ static int on_altstack(const process_t *proc, uaddr_t sp)
     return proc->ss_size && sp - proc->ss_sp - 1 < proc->ss_size;  /* (ss_sp, ss_sp + size] */
 }
 
-void signal_get_altstack(const process_t *proc, uaddr_t sp, stack_t *out)
+void signal_get_altstack(const process_t *proc, uaddr_t sp, altstack_t *out)
 {
-    out->ss_sp = (__abi_uptr)proc->ss_sp;
-    out->ss_size = proc->ss_size;
-    out->ss_flags = !proc->ss_size ? SS_DISABLE
-                  : (int)((on_altstack(proc, sp) ? SS_ONSTACK : 0) | proc->ss_flags);
+    out->sp = proc->ss_sp;
+    out->size = proc->ss_size;
+    out->flags = !proc->ss_size ? SS_DISABLE
+               : (on_altstack(proc, sp) ? SS_ONSTACK : 0) | proc->ss_flags;
 }
 
-int signal_set_altstack(process_t *proc, uaddr_t sp, const stack_t *ss)
+int signal_set_altstack(process_t *proc, uaddr_t sp, const altstack_t *ss)
 {
-    uint32_t mode = (uint32_t)ss->ss_flags & ~SS_AUTODISARM;
+    uint32_t mode = ss->flags & ~SS_AUTODISARM;
 
     if (on_altstack(proc, sp))
         return -EPERM;
@@ -91,12 +106,12 @@ int signal_set_altstack(process_t *proc, uaddr_t sp, const stack_t *ss)
         return 0;
     }
 
-    if (ss->ss_size < MINSIGSTKSZ)
+    if (ss->size < MINSIGSTKSZ)
         return -ENOMEM;
 
-    proc->ss_sp = (uaddr_t)ss->ss_sp;
-    proc->ss_size = ss->ss_size;
-    proc->ss_flags = (uint32_t)ss->ss_flags & SS_AUTODISARM;
+    proc->ss_sp = ss->sp;
+    proc->ss_size = ss->size;
+    proc->ss_flags = ss->flags & SS_AUTODISARM;
 
     return 0;
 }
@@ -129,21 +144,22 @@ static void save_context(struct sigcontext *sc, const registers_t *f, uint32_t f
     sc->cr2 = src->addr;
 }
 
-/*
- * Pushes the frame for sig on proc's user stack and points frame f at the
- * handler. Returns 0, or -1 if the stack cannot take it.
- */
-static int setup_frame(process_t *proc, registers_t *f, int sig,
-                       const struct k_sigaction *act, const sig_source_t *src)
+/* The mask a handler returns to: after sigsuspend, the one from before it. */
+static ksigset_t mask_to_restore(const process_t *proc)
+{
+    return proc->sig_restore_mask ? proc->sig_saved_mask : proc->sig_mask;
+}
+
+/* The i386 frame; f enters the handler. Returns 0, or -1 if the stack cannot take it. */
+static int setup_frame_ia32(process_t *proc, registers_t *f, int sig,
+                            const sigact_t *act, const sig_source_t *src)
 {
     pte_t *pd = proc->page_directory;
     uint32_t sp = frame_user_sp(f);     /* an i386 frame: 32-bit addresses */
     uint32_t fpstate = 0;
     uint8_t fpu[FPU_STATE_SIZE];
-    stack_t altstack;
-
-    /* After sigsuspend, the handler returns to the mask from before it. */
-    ksigset_t old = proc->sig_restore_mask ? proc->sig_saved_mask : proc->sig_mask;
+    altstack_t altstack;
+    ksigset_t old = mask_to_restore(proc);
     uint32_t old_lo = (uint32_t)old, old_hi = (uint32_t)(old >> 32);
 
     /* Saved for the handler's rt_sigreturn before the stack is switched (or disarmed). */
@@ -162,7 +178,7 @@ static int setup_frame(process_t *proc, registers_t *f, int sig,
         fpstate = sp;
     }
 
-    uint32_t restorer = (act->flags & SA_RESTORER) ? (uint32_t)(uintptr_t)act->restorer : 0;
+    uint32_t restorer = (act->flags & SA_RESTORER) ? (uint32_t)act->restorer : 0;
 
     if (act->flags & SA_SIGINFO)
     {
@@ -176,8 +192,10 @@ static int setup_frame(process_t *proc, registers_t *f, int sig,
         fr.pinfo = sp + __builtin_offsetof(struct rt_sigframe, info);
         fr.puc = sp + __builtin_offsetof(struct rt_sigframe, uc);
         fr.pretcode = restorer ? restorer : sp + __builtin_offsetof(struct rt_sigframe, retcode);
-        process_fill_siginfo(&fr.info, sig, src);
-        fr.uc.uc_stack = altstack;
+        process_fill_siginfo((user_siginfo_t *)&fr.info, 0, sig, src);
+        fr.uc.uc_stack.ss_sp = (__abi_uptr)altstack.sp;
+        fr.uc.uc_stack.ss_flags = (int)altstack.flags;
+        fr.uc.uc_stack.ss_size = altstack.size;
         save_context(&fr.uc.uc_mcontext, f, fpstate, old_lo, src);
         fr.uc.uc_sigmask[0] = old_lo;
         fr.uc.uc_sigmask[1] = old_hi;
@@ -221,15 +239,130 @@ static int setup_frame(process_t *proc, registers_t *f, int sig,
         f->ecx = 0;
     }
 
-    f->useresp = sp;
-    frame_set_ip(f, (uint32_t)(uintptr_t)act->handler);     /* ia32: a 32-bit address */
-    f->eflags &= ~(EFLAGS_TF | EFLAGS_DF | EFLAGS_RF);
+    frame_set_user_sp(f, sp);
+    frame_set_ip(f, (uint32_t)act->handler);     /* ia32: a 32-bit address */
     f->cs = USER32_CS;
     f->ss = f->ds = f->es = USER_DS;
 
+    return 0;
+}
+
+#ifdef __x86_64__
+
+/* The x86-64 frame; f enters the handler. Returns 0, or -1 if it cannot be built. */
+static int setup_frame_native(process_t *proc, registers_t *f, int sig,
+                              const sigact_t *act, const sig_source_t *src)
+{
+    pte_t *pd = proc->page_directory;
+    uaddr_t end = vmm_layout(pd)->end;
+    struct rt_sigframe_n64 fr;
+    uint8_t fpu[FPU_STATE_SIZE];
+    altstack_t altstack;
+
+    /* No restorer: nothing to return to (as Linux). A non-canonical rip would fault in iretq. */
+    if (!(act->flags & SA_RESTORER) || act->handler >= end)
+        return -1;
+
+    memset(&fr, 0, sizeof(fr));
+    signal_get_altstack(proc, f->rsp, &altstack);
+
+    uaddr_t sp = f->rsp - 128;      /* the red zone */
+
+    if ((act->flags & SA_ONSTACK) && proc->ss_size && !on_altstack(proc, f->rsp))
+        sp = proc->ss_sp + proc->ss_size;
+
+    if (fpu_get(proc, fpu))
+    {
+        sp = (sp - FPU_STATE_SIZE) & ~(uaddr_t)15;
+
+        if (copy_to_user(pd, sp, fpu, FPU_STATE_SIZE) != 0)
+            return -1;
+
+        fr.uc.uc_mcontext.fpstate = sp;
+    }
+
+    /* As after a call: rsp + 8 is 16-byte aligned at the handler's first instruction. */
+    sp = ((sp - sizeof(fr)) & ~(uaddr_t)15) - 8;
+
+    fr.pretcode = act->restorer;
+    fr.uc.uc_stack.ss_sp = altstack.sp;
+    fr.uc.uc_stack.ss_flags = (int32_t)altstack.flags;
+    fr.uc.uc_stack.ss_size = altstack.size;
+    fr.uc.uc_sigmask = mask_to_restore(proc);
+    process_fill_siginfo((user_siginfo_t *)&fr.info, 1, sig, src);
+
+    struct sigcontext_n64 *sc = &fr.uc.uc_mcontext;
+
+    sc->r8 = f->r8;
+    sc->r9 = f->r9;
+    sc->r10 = f->r10;
+    sc->r11 = f->r11;
+    sc->r12 = f->r12;
+    sc->r13 = f->r13;
+    sc->r14 = f->r14;
+    sc->r15 = f->r15;
+    sc->rdi = f->rdi;
+    sc->rsi = f->rsi;
+    sc->rbp = f->rbp;
+    sc->rbx = f->rbx;
+    sc->rdx = f->rdx;
+    sc->rax = f->rax;
+    sc->rcx = f->rcx;
+    sc->rsp = f->rsp;
+    sc->rip = f->rip;
+    sc->rflags = f->rflags;
+    sc->cs = (uint16_t)f->cs;
+    sc->ss = (uint16_t)f->ss;
+    sc->trapno = f->int_no < 32 ? f->int_no : 0;
+    sc->err = f->err_code;
+    sc->oldmask = fr.uc.uc_sigmask;
+    sc->cr2 = src->addr;
+
+    if (copy_to_user(pd, sp, &fr, sizeof(fr)) != 0)
+        return -1;
+
+    if (proc->ss_flags & SS_AUTODISARM)
+        proc->ss_sp = proc->ss_size = proc->ss_flags = 0;
+
+    f->rdi = (uint32_t)sig;
+    f->rsi = sp + __builtin_offsetof(struct rt_sigframe_n64, info);
+    f->rdx = sp + __builtin_offsetof(struct rt_sigframe_n64, uc);
+    f->rax = 0;                     /* a variadic handler: no vector arguments */
+    f->rsp = sp;
+    f->rip = act->handler;
+    f->cs = USER64_CS;
+    f->ss = USER_DS;
+
+    return 0;
+}
+
+#endif
+
+/*
+ * Pushes the frame for sig on proc's user stack and points frame f at the
+ * handler. Returns 0, or -1 if the stack cannot take it.
+ */
+static int setup_frame(process_t *proc, registers_t *f, int sig,
+                       const sigact_t *act, const sig_source_t *src)
+{
+    ksigset_t old = mask_to_restore(proc);
+    int err;
+
+#ifdef __x86_64__
+    if (process_is_native(proc))
+        err = setup_frame_native(proc, f, sig, act, src);
+    else
+#endif
+        err = setup_frame_ia32(proc, f, sig, act, src);
+
+    if (err != 0)
+        return -1;
+
+    f->eflags &= ~(EFLAGS_TF | EFLAGS_DF | EFLAGS_RF);
+
     /* The handler runs with sa_mask, and its own signal unless SA_NODEFER. */
     proc->sig_restore_mask = 0;
-    set_mask(proc, old | act->mask[0] | ((ksigset_t)act->mask[1] << 32) |
+    set_mask(proc, old | act->mask |
                    ((act->flags & SA_NODEFER) ? 0 : SIGBIT(sig)));
 
     if (act->flags & SA_RESETHAND)
@@ -270,12 +403,12 @@ registers_t *signal_deliver(registers_t *frame)
             break;
 
         sig_source_t src = process_take_signal(proc, sig);
-        struct k_sigaction act = G(proc)->sig_actions[sig];
+        sigact_t act = G(proc)->sig_actions[sig];
 
-        if (act.handler == SIG_IGN)
+        if (act.handler == HANDLER_IGN)
             continue;
 
-        if (act.handler == SIG_DFL)
+        if (act.handler == HANDLER_DFL)
         {
             process_default_signal(proc, sig);
             continue;
@@ -364,12 +497,85 @@ static int restore_context(process_t *proc, registers_t *f, const struct sigcont
     return 0;
 }
 
-int32_t signal_sigreturn(registers_t *f, int rt)
+#ifdef __x86_64__
+
+/* rt_sigreturn of an x86-64 process: the restorer's ret popped pretcode. 0, or -1 if bad. */
+static int sigreturn_native(process_t *proc, registers_t *f)
+{
+    struct rt_sigframe_n64 fr;
+    const struct sigcontext_n64 *sc = &fr.uc.uc_mcontext;
+
+    if (copy_from_user(proc->page_directory, &fr, f->rsp - 8, sizeof(fr)) != 0)
+        return -1;
+
+    /* iretq to a non-canonical address would fault in the kernel. */
+    if (sc->rip >= vmm_layout(proc->page_directory)->end)
+        return -1;
+
+    if (sc->fpstate)
+    {
+        uint8_t fpu[FPU_STATE_SIZE];
+
+        if (copy_from_user(proc->page_directory, fpu, sc->fpstate, FPU_STATE_SIZE) != 0)
+            return -1;
+
+        fpu_set(proc, fpu);
+    }
+    else
+    {
+        fpu_release(proc);
+    }
+
+    f->r8 = sc->r8;
+    f->r9 = sc->r9;
+    f->r10 = sc->r10;
+    f->r11 = sc->r11;
+    f->r12 = sc->r12;
+    f->r13 = sc->r13;
+    f->r14 = sc->r14;
+    f->r15 = sc->r15;
+    f->rdi = sc->rdi;
+    f->rsi = sc->rsi;
+    f->rbp = sc->rbp;
+    f->rbx = sc->rbx;
+    f->rdx = sc->rdx;
+    f->rax = sc->rax;
+    f->rcx = sc->rcx;
+    f->rsp = sc->rsp;
+    f->rip = sc->rip;
+    f->eflags = (f->eflags & ~EFLAGS_USER) | ((uint32_t)sc->rflags & EFLAGS_USER);
+    f->cs = USER64_CS;
+    f->ss = USER_DS;
+
+    set_mask(proc, fr.uc.uc_sigmask);
+
+    altstack_t ss = { fr.uc.uc_stack.ss_sp, (uint32_t)fr.uc.uc_stack.ss_flags,
+                      fr.uc.uc_stack.ss_size };
+
+    signal_set_altstack(proc, f->rsp, &ss);
+
+    return 0;
+}
+
+#endif
+
+long signal_sigreturn(registers_t *f, int rt)
 {
     process_t *proc = process_current();
 
     if (!proc || proc->type != PROCESS_USER)
         return -EPERM;
+
+#ifdef __x86_64__
+    if (process_is_native(proc))
+    {
+        if (sigreturn_native(proc, f) == 0)
+            return (long)f->rax;
+
+        force_segv(proc);
+        return 0;
+    }
+#endif
 
     int bad;
 
@@ -385,7 +591,10 @@ int32_t signal_sigreturn(registers_t *f, int rt)
             set_mask(proc, fr.uc.uc_sigmask[0] | ((ksigset_t)fr.uc.uc_sigmask[1] << 32));
 
             /* The sigaltstack as it was (Linux restore_altstack; errors are ignored). */
-            signal_set_altstack(proc, f->useresp, &fr.uc.uc_stack);
+            altstack_t ss = { (uaddr_t)fr.uc.uc_stack.ss_sp, (uint32_t)fr.uc.uc_stack.ss_flags,
+                              fr.uc.uc_stack.ss_size };
+
+            signal_set_altstack(proc, f->useresp, &ss);
         }
     }
     else

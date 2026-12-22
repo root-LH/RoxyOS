@@ -1,11 +1,11 @@
 /*
- * ROADMAP 10 L3: signal handlers with Linux i386 signal frames, one check
+ * ROADMAP 10 L3: signal handlers with Linux signal frames, one check
  * per line. Built against musl: sigaction goes through rt_sigaction with
  * musl's restorers (sigreturn / rt_sigreturn).
  *
  *   delivery   handler, SA_SIGINFO (siginfo, ucontext), mask in handler,
  *              sa_mask, SA_NODEFER, SA_RESETHAND, blocked then unblocked,
- *              the kernel's own trampoline (no SA_RESTORER)
+ *              no SA_RESTORER (i386: the kernel's own trampoline; x86-64: SIGSEGV)
  *   context    integer and FPU registers survive asynchronous handlers
  *   syscalls   EINTR, SA_RESTART, nanosleep rem, pause, sigsuspend
  *   timers     setitimer / getitimer, alarm
@@ -14,7 +14,7 @@
  *   faults     SIGSEGV and SIGFPE handlers leaving with siglongjmp
  *   exec       handlers reset, SIG_IGN and the mask kept
  */
-#define _GNU_SOURCE     /* REG_EIP */
+#define _GNU_SOURCE     /* REG_EIP, REG_RIP */
 #include <errno.h>
 #include <fcntl.h>
 #include <setjmp.h>
@@ -28,6 +28,12 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <ucontext.h>
+
+#ifdef __x86_64__
+#define REG_IP REG_RIP
+#else
+#define REG_IP REG_EIP
+#endif
 
 static int failures;
 
@@ -90,7 +96,7 @@ static void info_handler(int sig, siginfo_t *info, void *uc)
 {
     (void)sig;
     memcpy((void *)&got_info, info, sizeof(*info));
-    got_uc = uc != NULL && ((ucontext_t *)uc)->uc_mcontext.gregs[REG_EIP] != 0;
+    got_uc = uc != NULL && ((ucontext_t *)uc)->uc_mcontext.gregs[REG_IP] != 0;
 }
 
 static volatile int depth, max_depth;
@@ -128,7 +134,7 @@ static void test_delivery(void)
     kill(getpid(), SIGUSR2);
     check("SA_SIGINFO: si_signo, SI_USER, si_pid",
           got_info.si_signo == SIGUSR2 && got_info.si_code == SI_USER && got_info.si_pid == getpid());
-    check("SA_SIGINFO: ucontext with eip", got_uc);
+    check("SA_SIGINFO: ucontext with eip / rip", got_uc);
     raise(SIGUSR2);
     check("raise: si_code SI_TKILL", got_info.si_code == SI_TKILL);
 
@@ -183,6 +189,24 @@ static void test_delivery(void)
     sigprocmask(SIG_UNBLOCK, &set, NULL);
     signal(SIGUSR1, SIG_DFL);
 
+#ifdef __x86_64__
+    /* x86-64 has no trampoline: a handler without SA_RESTORER is a SIGSEGV, as on Linux. */
+    struct { void (*handler)(int); unsigned long flags; void (*restorer)(void); unsigned mask[2]; } k;
+    int status = 0;
+    pid_t pid = fork();
+
+    if (pid == 0)
+    {
+        memset(&k, 0, sizeof(k));
+        k.handler = count_handler;
+        syscall(SYS_rt_sigaction, SIGUSR1, &k, NULL, 8);
+        raise(SIGUSR1);
+        _exit(0);
+    }
+
+    waitpid(pid, &status, 0);
+    check("a handler without SA_RESTORER -> SIGSEGV", WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+#else
     /* No SA_RESTORER: the handler returns through the kernel's trampoline on the stack. */
     struct { void (*handler)(int); unsigned long flags; void (*restorer)(void); unsigned mask[2]; } k;
 
@@ -200,6 +224,7 @@ static void test_delivery(void)
     got_info.si_signo = 0;
     raise(SIGUSR1);
     check("... and the rt trampoline (SA_SIGINFO)", got_info.si_signo == SIGUSR1);
+#endif
     signal(SIGUSR1, SIG_DFL);
 }
 

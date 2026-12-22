@@ -26,6 +26,7 @@
 #include <sys/time.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include "arch.h"
 
 #define TEST_FILE "/tmp/l2test.txt"
 
@@ -143,8 +144,8 @@ static void test_ids(void)
 {
     struct utsname u;
 
-    check("uname: RoxyOS on i686", uname(&u) == 0 && strcmp(u.sysname, "RoxyOS") == 0 &&
-          strcmp(u.machine, "i686") == 0);
+    check("uname: RoxyOS on " MACHINE "", uname(&u) == 0 && strcmp(u.sysname, "RoxyOS") == 0 &&
+          strcmp(u.machine, MACHINE) == 0);
     check("getuid/geteuid = 0", getuid() == 0 && geteuid() == 0);
     check("getgid/getegid = 0", getgid() == 0 && getegid() == 0);
     check("getpgrp = getpgid(0)", getpgrp() == getpgid(0));

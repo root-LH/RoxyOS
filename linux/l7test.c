@@ -14,6 +14,9 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include "arch.h"
+
+#define SELF LINUX_DIR "/l7test"
 
 /*
  * L7: the small things left. sigaltstack (SA_ONSTACK, a stack overflow
@@ -212,6 +215,7 @@ static void realtime(void)
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = rt_handler;
     sa.sa_flags = SA_SIGINFO;
+    sigfillset(&sa.sa_mask);    /* one at a time: a tick inside a handler would nest the next one */
     sigaction(r1, &sa, 0);
     sigaction(r2, &sa, 0);
     sigaction(SIGUSR2, &sa, 0);
@@ -455,7 +459,9 @@ static void cancellation(void)
     close(cancel_pipe[1]);
 }
 
-/* ---- get_thread_area ---- */
+/* ---- get_thread_area (i386 only: x86-64 has the FS base, see x86_64/abitest.c) ---- */
+
+#ifndef __x86_64__
 
 struct user_desc
 {
@@ -489,6 +495,8 @@ static void thread_area(void)
     errno = 0;
     check("  entry 3 -> EINVAL", syscall(SYS_get_thread_area, &d) == -1 && errno == EINVAL);
 }
+
+#endif
 
 /* ---- waitpid(WCONTINUED) ---- */
 
@@ -632,7 +640,7 @@ static void futexes(void)
     void *head = 0;
     size_t len = 0;
     check("get_robust_list (musl registered one)", syscall(SYS_get_robust_list, 0, &head, &len) == 0 &&
-          head != 0 && len == 12);
+          head != 0 && len == 3 * sizeof(long));
     errno = 0;
     check("get_robust_list of another process -> ESRCH",
           syscall(SYS_get_robust_list, getppid(), &head, &len) == -1 && errno == ESRCH);
@@ -784,7 +792,7 @@ static void proc_files(void)
     int len = slurp("/proc/self/maps", buf, sizeof(buf));
 
     check("/proc/self/maps: the program", len > 0 && strstr(buf, "r-xp 00000000 00:00 0") &&
-          strstr(buf, " /linux/l7test\n"));
+          strstr(buf, " " SELF "\n"));
     check("  [stack] holds this frame", stack_line_holds(buf, (unsigned long)&len));
     check("  the mmap, split by PROT_NONE", strstr(buf, "50000000-50001000 rwxp") &&
           strstr(buf, "50001000-50002000 ---p") && strstr(buf, "50002000-50003000 rwxp"));
@@ -807,7 +815,7 @@ int main(int argc, char **argv)
 
     if (pid == 0)
     {
-        stack_t ss = { altstack, 0, sizeof(altstack) }, old;
+        stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack) }, old;
 
         sigaltstack(&ss, 0);
 
@@ -823,7 +831,7 @@ int main(int argc, char **argv)
             _exit(2);
 
         /* ...and dropped by exec. */
-        execl("/linux/l7test", "/linux/l7test", "--altstack-check", (char *)0);
+        execl(SELF, SELF, "--altstack-check", (char *)0);
         _exit(3);
     }
 
@@ -835,7 +843,9 @@ int main(int argc, char **argv)
     realtime();
     timedwait();
     cancellation();
+#ifndef __x86_64__
     thread_area();
+#endif
     continued();
     futexes();
     proc_files();

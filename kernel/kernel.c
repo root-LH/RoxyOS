@@ -48,6 +48,9 @@ void kernel_main(void)
     idt_init();
     irq_install();
     fpu_init();
+#ifdef __x86_64__
+    syscall_init();
+#endif
 
     /* Memory Manager */
     pmm_init();

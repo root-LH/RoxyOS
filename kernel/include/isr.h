@@ -8,6 +8,11 @@
 #define KERNEL_DS   0x10
 #define USER32_CS   0x1B    /* i386 / ia32 user code, ring 3 */
 #define USER_DS     0x23
+#define USER64_CS   0x2B    /* x86-64 user code (x86-64 kernel only) */
+
+/* int_no of frames built by the syscall instruction's entry points (isr.asm). */
+#define SYSCALL64_VECTOR 0x100      /* from 64-bit code: the x86-64 ABI */
+#define SYSCALL32_VECTOR 0x101      /* from 32-bit code: not supported */
 
 #ifdef __x86_64__
 
@@ -115,23 +120,41 @@ static inline void frame_set_ip(registers_t *f, uintptr_t ip)
 #endif
 }
 
-/* The value a system call returns (and a new child or thread sees: 0). i386 ABI for now. */
+/* Did this trap come from the syscall instruction (x86-64 ABI)? Else int 0x80 (i386 ABI). */
+static inline int frame_native_call(const registers_t *f)
+{
+#ifdef __x86_64__
+    return f->int_no == SYSCALL64_VECTOR;
+#else
+    (void)f;
+    return 0;
+#endif
+}
+
+/* The value a system call returns (and a new child or thread sees: 0). */
 static inline long frame_syscall_result(const registers_t *f)
 {
+#ifdef __x86_64__
+    if (frame_native_call(f))
+        return (long)f->rax;
+#endif
     return (int32_t)f->eax;
 }
 
 static inline void frame_set_syscall_result(registers_t *f, long value)
 {
 #ifdef __x86_64__
-    f->rax = (uint32_t)value;   /* ia32: rax is zero-extended eax */
+    f->rax = frame_native_call(f) ? (uint64_t)value : (uint32_t)value;   /* ia32: zero-extended eax */
 #else
     f->eax = (uint32_t)value;
 #endif
 }
 
-/* Starts a new program: at ip with stack sp, every other register cleared. */
-static inline void frame_start_user(registers_t *f, uintptr_t ip, uintptr_t sp)
+/*
+ * Starts a new program: at ip with stack sp, every other register cleared,
+ * in 64-bit mode if native.
+ */
+static inline void frame_start_user(registers_t *f, uintptr_t ip, uintptr_t sp, int native)
 {
 #ifdef __x86_64__
     f->r15 = f->r14 = f->r13 = f->r12 = f->r11 = f->r10 = f->r9 = f->r8 = 0;
@@ -143,6 +166,8 @@ static inline void frame_start_user(registers_t *f, uintptr_t ip, uintptr_t sp)
 #endif
 
     f->gs = f->fs = f->es = f->ds = USER_DS;
+    f->cs = native ? USER64_CS : USER32_CS;
+    f->ss = USER_DS;
     frame_set_ip(f, ip);
     frame_set_user_sp(f, sp);
     f->eflags = 0x202;
@@ -183,7 +208,7 @@ static inline void frame_start_kernel(registers_t *f, void (*entry)(void),
 #endif
 }
 
-/* Back to the system call instruction (int 0x80, 2 bytes) with its number: it runs again. */
+/* Back to the system call instruction (int 0x80 or syscall, both 2 bytes) with its number: it runs again. */
 static inline void frame_restart_syscall(registers_t *f, uintptr_t nr)
 {
 #ifdef __x86_64__

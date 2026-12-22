@@ -459,7 +459,7 @@ static void maps_text(process_t *proc, char *text, uint32_t *len)
             name = proc->exe;
         else if (addr < proc->brk)
             name = "[heap]";
-        else if (end == USER_SPACE_END)
+        else if (end == vmm_layout(pd)->end)
             name = "[stack]";
 
         int user = (flags & PAGE_USER) != 0;

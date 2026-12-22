@@ -45,7 +45,7 @@ KERNEL_OBJS  := $(KERNEL_ENTRY) $(patsubst %,$(BUILD)/%.o,$(KERNEL_C) $(KERNEL_A
 
 # ---- x86-64 kernel (ROADMAP 단계 12) ----
 # make run64로 qemu-system-x86_64에서 실행 (build/os64.img = os.img의 커널만 바꾼 것).
-# 64-1: 커널 스레드와 커널 셸까지. 유저 프로그램은 ia32 compat 모드(64-2) 전이라 아직 실행 안 됨
+# i386 프로그램은 compat 모드로(64-2), x86-64 프로그램은 syscall 명령으로(64-3) 실행
 # -mcmodel=kernel: -2GB(0xFFFFFFFF80000000)에 링크. -mno-red-zone: 인터럽트가 스택 아래를 덮어쓰지 않도록
 KERNEL64_BUILD = $(BUILD)/x86_64
 KERNEL64_C    := $(sort $(shell find kernel -name '*.c' ! -path '$(KERNEL_ARCH32)/*'))
@@ -111,7 +111,7 @@ else
 QEMU_FLAGS += -nic none
 endif
 
-.PHONY: all user tcc linux busybox run debug gdb run64 debug64 gdb64 clean
+.PHONY: all user tcc linux linux64 busybox run debug gdb run64 debug64 gdb64 clean
 
 all: $(BUILD)/os.img $(BUILD)/os64.img
 
@@ -313,7 +313,94 @@ $(LINUX_BUILD)/dyn/%: $(LINUX_BUILD)/dyn/%.o $(MUSL_SO) $(DYN_LINKED)
 
 .SECONDARY: $(LINUX_ELFS:%=%.o) $(DYN_ELFS:%=%.o) $(DYN_SOS:%.so=%.o)
 
-linux: $(LINUX_ELFS) $(DYN_ELFS) $(DYN_SOS)
+linux: $(LINUX_ELFS) $(DYN_ELFS) $(DYN_SOS) linux64
+
+# ---- x86-64 Linux 프로그램 (64-3): 같은 linux/ 소스를 -m64로 ----
+# musl을 x86_64로 한 번 더 빌드(build/musl64). linux/*.c → /linux64/, linux/dyn → /linux64/dyn/,
+# linux/lib → /usr/lib64/*.so (/usr/lib에는 i386 것이 있으므로 /etc/ld-musl-x86_64.path로 알려 줌),
+# linux/x86_64/*.c는 64비트에만 있는 것. x86-64 커널에서만 실행됨 (i386 커널에서는 ENOEXEC).
+# 64비트 libgcc는 호스트 gcc에 있으므로 int64·fpconv 대용이 필요 없음
+MUSL64_BUILD   = $(BUILD)/musl64
+MUSL64_SRC     = $(MUSL64_BUILD)/musl-$(MUSL_VERSION)
+MUSL64_ROOT    = $(MUSL64_BUILD)/sysroot
+MUSL64_LIBC    = $(MUSL64_ROOT)/lib/libc.a
+MUSL64_SO      = $(MUSL64_ROOT)/lib/libc.so
+MUSL64_CRT     = $(MUSL64_ROOT)/lib/crt1.o $(MUSL64_ROOT)/lib/crti.o
+MUSL64_CRTN    = $(MUSL64_ROOT)/lib/crtn.o
+LIBGCC64      := $(shell $(CC) -m64 -print-libgcc-file-name)
+
+LINUX64_BUILD  = $(BUILD)/linux64
+LINUX64_ONLY  := $(basename $(notdir $(wildcard linux/x86_64/*.c)))
+LINUX64_PROGS  = $(LINUX_PROGS) $(LINUX64_ONLY)
+LINUX64_ELFS   = $(LINUX64_PROGS:%=$(LINUX64_BUILD)/%)
+DYN64_ELFS     = $(DYN_PROGS:%=$(LINUX64_BUILD)/dyn/%)
+DYN64_SOS      = $(DYN_LIBS:%=$(LINUX64_BUILD)/lib/%.so)
+DYN64_LINKED   = $(filter $(LINUX64_BUILD)/lib/lib%,$(DYN64_SOS))
+DYN64_LIBS     = -L$(LINUX64_BUILD)/lib $(DYN64_LINKED:$(LINUX64_BUILD)/lib/lib%.so=-l%) -L$(MUSL64_ROOT)/lib -lc
+LINUX64_INTERP = /lib/ld-musl-x86_64.so.1
+LINUX64_PATH   = $(LINUX64_BUILD)/ld-musl-x86_64.path
+LINUX64_CFLAGS = -m64 -O2 -Wall -Wextra -fno-pie -fno-stack-protector -U_FORTIFY_SOURCE \
+                 -nostdinc -isystem $(MUSL64_ROOT)/include -isystem $(GCC_INCLUDE) -MMD -MP
+LINUX64_LD     = $(LD) -m elf_x86_64 -z noexecstack -s
+
+$(MUSL64_SO): $(MUSL_BUILD)/$(MUSL_TARBALL)
+	rm -rf $(MUSL64_SRC) $(MUSL64_ROOT)
+	mkdir -p $(MUSL64_BUILD)
+	tar -xzf $< -C $(MUSL64_BUILD)
+	cd $(MUSL64_SRC) && ./configure --target=x86_64 --prefix=$(abspath $(MUSL64_ROOT)) \
+	    --syslibdir=$(abspath $(MUSL64_ROOT))/lib --disable-wrapper CC="$(CC) -m64" > /dev/null
+	$(MAKE) -C $(MUSL64_SRC) AR=$(AR) RANLIB=ranlib LIBCC="$(LIBGCC64)" install \
+	    > $(MUSL64_BUILD)/build.log 2>&1 || (tail -20 $(MUSL64_BUILD)/build.log; false)
+	touch $@
+
+# ld.so가 라이브러리를 찾는 곳. etc/에 두면 Windows 체크아웃에서 CRLF가 붙어 musl이 못 읽으므로 생성
+$(LINUX64_PATH): Makefile
+	@mkdir -p $(@D)
+	echo /usr/lib64 > $@
+
+$(MUSL64_LIBC): $(MUSL64_SO)
+	@test -f $@ && touch $@
+
+$(LINUX64_BUILD)/%.o: linux/%.c $(MUSL64_LIBC)
+	@mkdir -p $(@D)
+	$(CC) $(LINUX64_CFLAGS) -c $< -o $@
+
+$(LINUX64_BUILD)/%.o: linux/x86_64/%.c $(MUSL64_LIBC)
+	@mkdir -p $(@D)
+	$(CC) $(LINUX64_CFLAGS) -c $< -o $@
+
+$(LINUX64_BUILD)/lib/%.o: linux/lib/%.c $(MUSL64_LIBC)
+	@mkdir -p $(@D)
+	$(CC) $(LINUX64_CFLAGS) -fPIC -c $< -o $@
+
+$(LINUX64_BUILD)/dyn/pie%.o: linux/dyn/pie%.c $(MUSL64_LIBC)
+	@mkdir -p $(@D)
+	$(CC) $(LINUX64_CFLAGS) -fPIE -c $< -o $@
+
+$(LINUX64_BUILD)/dyn/spie%.o: linux/dyn/spie%.c $(MUSL64_LIBC)
+	@mkdir -p $(@D)
+	$(CC) $(LINUX64_CFLAGS) -fPIE -c $< -o $@
+
+$(LINUX64_BUILD)/%: $(LINUX64_BUILD)/%.o $(MUSL64_LIBC)
+	$(LINUX64_LD) -static -o $@ $(MUSL64_CRT) $< $(MUSL64_LIBC) $(LIBGCC64) $(MUSL64_LIBC) $(MUSL64_CRTN)
+
+$(LINUX64_BUILD)/lib/%.so: $(LINUX64_BUILD)/lib/%.o $(MUSL64_SO)
+	$(LINUX64_LD) -shared -soname $(notdir $@) -o $@ $< -L$(MUSL64_ROOT)/lib -lc
+
+$(LINUX64_BUILD)/dyn/spie%: $(LINUX64_BUILD)/dyn/spie%.o $(MUSL64_LIBC)
+	$(LINUX64_LD) -static -pie --no-dynamic-linker -z text -o $@ $(MUSL64_ROOT)/lib/rcrt1.o \
+	    $(MUSL64_ROOT)/lib/crti.o $< $(MUSL64_LIBC) $(LIBGCC64) $(MUSL64_LIBC) $(MUSL64_CRTN)
+
+$(LINUX64_BUILD)/dyn/pie%: $(LINUX64_BUILD)/dyn/pie%.o $(MUSL64_SO) $(DYN64_LINKED)
+	$(LINUX64_LD) -pie -dynamic-linker $(LINUX64_INTERP) -o $@ $(MUSL64_ROOT)/lib/Scrt1.o \
+	    $(MUSL64_ROOT)/lib/crti.o $< $(DYN64_LIBS) $(MUSL64_CRTN)
+
+$(LINUX64_BUILD)/dyn/%: $(LINUX64_BUILD)/dyn/%.o $(MUSL64_SO) $(DYN64_LINKED)
+	$(LINUX64_LD) -dynamic-linker $(LINUX64_INTERP) -o $@ $(MUSL64_CRT) $< $(DYN64_LIBS) $(MUSL64_CRTN)
+
+.SECONDARY: $(LINUX64_ELFS:%=%.o) $(DYN64_ELFS:%=%.o) $(DYN64_SOS:%.so=%.o)
+
+linux64: $(LINUX64_ELFS) $(DYN64_ELFS) $(DYN64_SOS)
 
 # ---- busybox (L6): 정적 i386 busybox → /bin/busybox ----
 # musl과 같이 릴리스를 받아(SHA-256 확인) defconfig + ports/busybox/config로 설정하고, tools/musl-cc
@@ -324,10 +411,10 @@ BUSYBOX_TARBALL = busybox-$(BUSYBOX_VERSION).tar.bz2
 BUSYBOX_URL     = https://busybox.net/downloads/$(BUSYBOX_TARBALL)
 BUSYBOX_SHA256  = b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314
 BUSYBOX_BUILD   = $(BUILD)/busybox
-BUSYBOX_SRC     = $(BUSYBOX_BUILD)/busybox-$(BUSYBOX_VERSION)
 BUSYBOX_BIN     = $(BUSYBOX_BUILD)/busybox
-# linux/·asm/·asm-generic/·mtd/ 헤더. asm은 호스트(x86_64) 것이지만 __i386__이면 32비트 정의를 고름
-BUSYBOX_UAPI    = $(BUSYBOX_BUILD)/uapi
+BUSYBOX64_BUILD = $(BUILD)/busybox64
+BUSYBOX64_BIN   = $(BUSYBOX64_BUILD)/busybox
+# <작업 디렉터리>/uapi: linux/·asm/·asm-generic/·mtd/ 헤더. asm은 호스트(x86_64) 것이지만 __i386__이면 32비트 정의를 고름
 HOST_ASM_DIR   := /usr/include/$(shell $(CC) -dumpmachine)/asm
 # busybox만 따로 병렬 빌드 (최상위 make가 -j 없이 돌아도 수백 개 파일을 한 번에 하나씩 하지 않도록)
 BUSYBOX_JOBS   ?= $(shell nproc)
@@ -338,25 +425,35 @@ $(BUSYBOX_BUILD)/$(BUSYBOX_TARBALL):
 	echo "$(BUSYBOX_SHA256)  $@.part" | sha256sum -c --quiet
 	mv $@.part $@
 
+# $(call build_busybox,작업 디렉터리,-m32 또는 -m64,musl sysroot,libgcc 대용)
+define build_busybox
+	rm -rf $(1)/busybox-$(BUSYBOX_VERSION) $(1)/uapi
+	mkdir -p $(1) $(1)/uapi
+	tar -xjf $(BUSYBOX_BUILD)/$(BUSYBOX_TARBALL) -C $(1)
+	ln -s /usr/include/linux $(1)/uapi/linux
+	ln -s /usr/include/asm-generic $(1)/uapi/asm-generic
+	ln -s /usr/include/mtd $(1)/uapi/mtd
+	ln -s $(HOST_ASM_DIR) $(1)/uapi/asm
+	install -m 755 tools/musl-cc $(1)/musl-cc
+	$(MAKE) -C $(1)/busybox-$(BUSYBOX_VERSION) defconfig > $(1)/build.log 2>&1
+	python3 tools/kconfig.py $(1)/busybox-$(BUSYBOX_VERSION)/.config ports/busybox/config
+	yes '' | $(MAKE) -C $(1)/busybox-$(BUSYBOX_VERSION) oldconfig >> $(1)/build.log 2>&1
+	MUSL_ARCH=$(2) MUSL_ROOT=$(abspath $(3)) MUSL_UAPI=$(abspath $(1)/uapi) MUSL_RT="$(abspath $(4))" \
+	    $(MAKE) -j$(BUSYBOX_JOBS) -C $(1)/busybox-$(BUSYBOX_VERSION) CC=$(abspath $(1))/musl-cc HOSTCC=$(CC) busybox \
+	    >> $(1)/build.log 2>&1 || (tail -30 $(1)/build.log; false)
+	cp $(1)/busybox-$(BUSYBOX_VERSION)/busybox $@
+endef
+
 $(BUSYBOX_BIN): $(BUSYBOX_BUILD)/$(BUSYBOX_TARBALL) ports/busybox/config tools/musl-cc tools/kconfig.py \
                 $(MUSL_LIBC) $(LINUX_RT)
-	rm -rf $(BUSYBOX_SRC) $(BUSYBOX_UAPI)
-	tar -xjf $< -C $(BUSYBOX_BUILD)
-	mkdir -p $(BUSYBOX_UAPI)
-	ln -s /usr/include/linux $(BUSYBOX_UAPI)/linux
-	ln -s /usr/include/asm-generic $(BUSYBOX_UAPI)/asm-generic
-	ln -s /usr/include/mtd $(BUSYBOX_UAPI)/mtd
-	ln -s $(HOST_ASM_DIR) $(BUSYBOX_UAPI)/asm
-	install -m 755 tools/musl-cc $(BUSYBOX_BUILD)/musl-cc
-	$(MAKE) -C $(BUSYBOX_SRC) defconfig > $(BUSYBOX_BUILD)/build.log 2>&1
-	python3 tools/kconfig.py $(BUSYBOX_SRC)/.config ports/busybox/config
-	yes '' | $(MAKE) -C $(BUSYBOX_SRC) oldconfig >> $(BUSYBOX_BUILD)/build.log 2>&1
-	MUSL_ROOT=$(abspath $(MUSL_ROOT)) MUSL_UAPI=$(abspath $(BUSYBOX_UAPI)) MUSL_RT="$(abspath $(LINUX_RT))" \
-	    $(MAKE) -j$(BUSYBOX_JOBS) -C $(BUSYBOX_SRC) CC=$(abspath $(BUSYBOX_BUILD))/musl-cc HOSTCC=$(CC) busybox \
-	    >> $(BUSYBOX_BUILD)/build.log 2>&1 || (tail -30 $(BUSYBOX_BUILD)/build.log; false)
-	cp $(BUSYBOX_SRC)/busybox $@
+	$(call build_busybox,$(BUSYBOX_BUILD),-m32,$(MUSL_ROOT),$(LINUX_RT))
 
-busybox: $(BUSYBOX_BIN)
+# x86-64 busybox (64-3) → /bin/busybox64
+$(BUSYBOX64_BIN): $(BUSYBOX_BUILD)/$(BUSYBOX_TARBALL) ports/busybox/config tools/musl-cc tools/kconfig.py \
+                  $(MUSL64_LIBC)
+	$(call build_busybox,$(BUSYBOX64_BUILD),-m64,$(MUSL64_ROOT),$(LIBGCC64))
+
+busybox: $(BUSYBOX_BIN) $(BUSYBOX64_BIN)
 
 # ---- Kernel image ----
 
@@ -414,6 +511,13 @@ SRC_DEPS  = $(filter-out /%,$(SRC_FILES))
 # 설정 파일: etc/hosts → /etc/hosts. /etc/resolv.conf는 커널 DHCP 클라이언트가 씀
 ETC_FILES := $(wildcard etc/*)
 
+LINUX64_FILES = $(foreach p,$(LINUX64_PROGS),/linux64/$(p) $(LINUX64_BUILD)/$(p)) \
+                $(foreach p,$(DYN_PROGS),/linux64/dyn/$(p) $(LINUX64_BUILD)/dyn/$(p)) \
+                $(foreach l,$(DYN_LIBS),/usr/lib64/$(l).so $(LINUX64_BUILD)/lib/$(l).so) \
+                $(LINUX64_INTERP) $(MUSL64_SO) /etc/ld-musl-x86_64.path $(LINUX64_PATH) \
+                /bin/busybox64 $(BUSYBOX64_BIN)
+LINUX64_DEPS  = $(LINUX64_ELFS) $(DYN64_ELFS) $(DYN64_SOS) $(MUSL64_SO) $(LINUX64_PATH) $(BUSYBOX64_BIN)
+
 IMG_FILES = $(foreach p,$(USER_PROGS),/bin/$(p) $(USER_BUILD)/$(p).elf) \
             $(foreach f,$(ETC_FILES),/$(f) $(f)) \
             $(foreach h,$(DEV_HEADERS),/usr/include/$(patsubst user/include/%,%,$(patsubst kernel/include/uapi/%,%,$(h))) $(h)) \
@@ -423,13 +527,14 @@ IMG_FILES = $(foreach p,$(USER_PROGS),/bin/$(p) $(USER_BUILD)/$(p).elf) \
             $(foreach l,$(DYN_LIBS),/usr/lib/$(l).so $(LINUX_BUILD)/lib/$(l).so) \
             $(LINUX_INTERP) $(MUSL_SO) \
             /bin/busybox $(BUSYBOX_BIN) \
+            $(LINUX64_FILES) \
             /bin/tcc $(USER_BUILD)/tcc.elf \
             /usr/lib/tcc/libtcc1.a $(TCC_BUILD)/libtcc1.a \
             $(foreach h,$(TCC_HEADERS),/usr/lib/tcc/include/$(h) $(TCC_SRC)/include/$(h)) \
             $(SRC_FILES)
 
 $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel-boot.elf \
-                 $(USER_ELFS) $(LINUX_ELFS) $(DYN_ELFS) $(DYN_SOS) $(MUSL_SO) $(BUSYBOX_BIN) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) $(SRC_DEPS) $(ETC_FILES) \
+                 $(USER_ELFS) $(LINUX_ELFS) $(DYN_ELFS) $(DYN_SOS) $(MUSL_SO) $(BUSYBOX_BIN) $(LINUX64_DEPS) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) $(SRC_DEPS) $(ETC_FILES) \
                  tools/fsadd.py
 	@# 기존 이미지는 파일 시스템을 보존하고, 작으면 IMG_SIZE까지만 늘림 (truncate '>' = 최소 크기)
 	truncate -s '>$(IMG_SIZE)' $@
@@ -467,7 +572,7 @@ gdb:
 	-ex "break kernel_main" \
 	-ex "continue"
 
-# x86-64 커널 (64-1: 커널 셸까지). 트리플 폴트는 build/qemu64.log
+# x86-64 커널. 트리플 폴트는 build/qemu64.log
 QEMU64 = qemu-system-x86_64
 QEMU64_FLAGS = -drive format=raw,file=$(BUILD)/os64.img $(QEMU_FLAGS)
 
@@ -489,5 +594,5 @@ gdb64:
 clean:
 	rm -rf $(BUILD)
 
-# busybox 소스 트리(build/busybox)에는 init.d 같은 디렉터리가 있어서 제외
--include $(shell find $(BUILD) -path $(BUILD)/busybox -prune -o -name '*.d' -type f -print 2>/dev/null)
+# busybox 소스 트리(build/busybox, build/busybox64)에는 init.d 같은 디렉터리가 있어서 제외
+-include $(shell find $(BUILD) -path '$(BUILD)/busybox*' -prune -o -name '*.d' -type f -print 2>/dev/null)

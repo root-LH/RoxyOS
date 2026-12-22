@@ -17,11 +17,11 @@
  * Without NX, PROT_READ and PROT_EXEC mean the same.
  */
 
-static int user_range(uaddr_t start, size_t len)
+static int user_range(const user_layout_t *layout, uaddr_t start, size_t len)
 {
     uaddr_t end = start + len;
 
-    return end > start && start >= USER_SPACE_START && end <= USER_STACK_BOTTOM;
+    return end > start && start >= USER_SPACE_START && end <= layout->stack_bottom;
 }
 
 static uint32_t prot_flags(uint32_t prot)
@@ -73,6 +73,7 @@ long process_mmap(process_t *proc, uaddr_t addr, size_t len, uint32_t prot,
                   uint32_t flags, int fd, uint32_t pgoff)
 {
     pte_t *pd = proc->page_directory;
+    const user_layout_t *layout = vmm_layout(pd);
     inode_t *inode = 0;
 
     if (len == 0 || (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)))
@@ -125,7 +126,7 @@ long process_mmap(process_t *proc, uaddr_t addr, size_t len, uint32_t prot,
 
     if (flags & MAP_FIXED)
     {
-        if ((addr & (PAGE_SIZE - 1)) || !user_range(addr, len))
+        if ((addr & (PAGE_SIZE - 1)) || !user_range(layout, addr, len))
             return -EINVAL;
 
         /* Whatever was there goes, as on Linux. */
@@ -134,17 +135,17 @@ long process_mmap(process_t *proc, uaddr_t addr, size_t len, uint32_t prot,
     }
     else
     {
-        addr &= ~(PAGE_SIZE - 1);
+        addr &= ~(uaddr_t)(PAGE_SIZE - 1);
 
         /*
          * A hint is taken if the place is free, anywhere below the mmap
          * area's end (ld.so asks for a program's fixed address this way).
          */
-        if (addr >= USER_SPACE_START && addr <= USER_MMAP_END && USER_MMAP_END - addr >= len &&
+        if (addr >= USER_SPACE_START && addr <= layout->mmap_end && layout->mmap_end - addr >= len &&
             vmm_find_free(pd, addr, addr + len, len) == addr)
             start = addr;
         else
-            start = vmm_find_free(pd, USER_MMAP_BASE, USER_MMAP_END, len);
+            start = vmm_find_free(pd, layout->mmap_base, layout->mmap_end, len);
 
         if (!start)
             return -ENOMEM;
@@ -167,7 +168,7 @@ long process_mprotect(process_t *proc, uaddr_t addr, size_t len, uint32_t prot)
     if (len == 0)
         return 0;
 
-    if (!user_range(addr, len))
+    if (!user_range(vmm_layout(pd), addr, len))
         return -ENOMEM;
 
     /* All or nothing: every page must be mapped. */
@@ -192,7 +193,7 @@ long process_munmap(process_t *proc, uaddr_t addr, size_t len)
 
     len = PAGE_ALIGN_UP(len);
 
-    if (!user_range(addr, len))
+    if (!user_range(vmm_layout(proc->page_directory), addr, len))
         return -EINVAL;
 
     vmm_unmap_range(proc->page_directory, addr, len);

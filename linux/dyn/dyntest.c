@@ -12,10 +12,11 @@
 #include <sys/auxv.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include "../arch.h"
 
 /*
  * L5c: a dynamically linked program. The kernel loads it and its
- * interpreter (/lib/ld-musl-i386.so.1, which is also libc), ld.so maps
+ * interpreter (/lib/ld-musl-*.so.1, which is also libc), ld.so maps
  * libtwice.so (DT_NEEDED), relocates everything and runs main. Also:
  * dlopen, TLS in shared objects, PIE, static PIE, ld.so run as a
  * command (and as ldd), pread.
@@ -106,11 +107,11 @@ int main(int argc, char **argv)
     unsigned long base = getauxval(AT_BASE);
     int on_stack;
 
-    /* The mmap area runs from 1GB up to below the stack (its top: 3GB on i386, near 4GB on x86-64). */
+    /* The mmap area runs from 1GB (x86-64 programs: higher) up to below the stack. */
     check("AT_BASE: ld.so in the mmap area", base >= 0x40000000 && base < (unsigned long)&on_stack);
     check("AT_ENTRY is the program's _start", getauxval(AT_ENTRY) == (unsigned long)_start);
 
-    Elf32_Phdr *ph = (Elf32_Phdr *)getauxval(AT_PHDR);
+    ElfW(Phdr) *ph = (ElfW(Phdr) *)getauxval(AT_PHDR);
 
     check("AT_PHDR points at the program headers",
           ph && getauxval(AT_PHNUM) > 0 && ph[0].p_type == PT_PHDR);
@@ -123,7 +124,7 @@ int main(int argc, char **argv)
 
     void *h = dlopen("plugin.so", RTLD_NOW);
 
-    check("dlopen(plugin.so) from /usr/lib", h != NULL);
+    check("dlopen(plugin.so) from " LIB_DIR, h != NULL);
     if (!h)
         printf("  dlerror: %s\n", dlerror());
 
@@ -145,8 +146,8 @@ int main(int argc, char **argv)
     Dl_info di;
 
     /* (twice itself is the program's PLT entry: a non-PIE program's canonical address.) */
-    check("dladdr: plugin_add is in /usr/lib/plugin.so",
-          add && dladdr((void *)add, &di) && di.dli_fname && strstr(di.dli_fname, "/usr/lib/plugin.so") &&
+    check("dladdr: plugin_add is in " LIB_DIR "/plugin.so",
+          add && dladdr((void *)add, &di) && di.dli_fname && strstr(di.dli_fname, LIB_DIR "/plugin.so") &&
           di.dli_sname && strcmp(di.dli_sname, "plugin_add") == 0);
 
     pthread_t t;
@@ -165,9 +166,9 @@ int main(int argc, char **argv)
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
 
     buf[n > 0 ? n : 0] = '\0';
-    check("/proc/self/exe is the program, not ld.so", strcmp(buf, "/linux/dyn/dyntest") == 0);
+    check("/proc/self/exe is the program, not ld.so", strcmp(buf, LINUX_DIR "/dyn/dyntest") == 0);
 
-    int fd = open("/linux/dyn/dyntest", O_RDONLY);
+    int fd = open(LINUX_DIR "/dyn/dyntest", O_RDONLY);
     char a[4] = { 0 }, b[4] = { 0 };
 
     lseek(fd, 100, SEEK_SET);
@@ -176,7 +177,6 @@ int main(int argc, char **argv)
     lseek(fd, 1, SEEK_SET);
     read(fd, b, 4);
     check("... same bytes as lseek + read", memcmp(a, b, 4) == 0);
-    check("pread on a pipe: ESPIPE", syscall(SYS_pread64, 0, a, 1, 0, 0) == -1);
     close(fd);
 
     int p2[2];
@@ -184,34 +184,35 @@ int main(int argc, char **argv)
     check("pipe2(O_CLOEXEC | O_NONBLOCK)",
           pipe2(p2, O_CLOEXEC | O_NONBLOCK) == 0 && (fcntl(p2[0], F_GETFD) & FD_CLOEXEC) &&
           (fcntl(p2[1], F_GETFL) & O_NONBLOCK) && read(p2[0], a, 1) == -1);
+    check("pread on a pipe: ESPIPE", pread(p2[0], a, 1, 0) == -1);
     close(p2[0]);
     close(p2[1]);
 
     char out[2048];
     int st;
 
-    st = run("/linux/dyn/dynhello", (char *[]){ "dynhello", "a", "b", NULL }, out, sizeof(out));
+    st = run(LINUX_DIR "/dyn/dynhello", (char *[]){ "dynhello", "a", "b", NULL }, out, sizeof(out));
     check("spawn a dynamic program", WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
                                      strstr(out, "dynamically linked"));
 
-    st = run("/linux/dyn/piehello", (char *[]){ "piehello", NULL }, out, sizeof(out));
+    st = run(LINUX_DIR "/dyn/piehello", (char *[]){ "piehello", NULL }, out, sizeof(out));
     check("PIE (ET_DYN + ld.so)", WIFEXITED(st) && WEXITSTATUS(st) == 0 && strstr(out, "PIE"));
 
-    st = run("/linux/dyn/spiehello", (char *[]){ "spiehello", NULL }, out, sizeof(out));
+    st = run(LINUX_DIR "/dyn/spiehello", (char *[]){ "spiehello", NULL }, out, sizeof(out));
     check("static PIE (ET_DYN, no interpreter)", WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
                                                  strstr(out, "static PIE"));
 
-    st = run("/lib/ld-musl-i386.so.1",
-             (char *[]){ "ld-musl-i386.so.1", "/linux/dyn/dynhello", "a", "b", NULL }, out, sizeof(out));
+    st = run("/lib/" LDSO,
+             (char *[]){ LDSO, LINUX_DIR "/dyn/dynhello", "a", "b", NULL }, out, sizeof(out));
     check("ld.so run as a command loads the program", WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
                                                        strstr(out, "dynamically linked"));
 
-    st = run("/lib/ld-musl-i386.so.1", (char *[]){ "ldd", "/linux/dyn/dynhello", NULL }, out, sizeof(out));
+    st = run("/lib/" LDSO, (char *[]){ "ldd", LINUX_DIR "/dyn/dynhello", NULL }, out, sizeof(out));
     check("ldd lists libtwice.so and libc", WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
-                                            strstr(out, "libtwice.so => /usr/lib/libtwice.so") &&
+                                            strstr(out, "libtwice.so => " LIB_DIR "/libtwice.so") &&
                                             strstr(out, "ld-musl"));
 
-    st = run("/linux/hello", (char *[]){ "hello", NULL }, out, sizeof(out));
+    st = run(LINUX_DIR "/hello", (char *[]){ "hello", NULL }, out, sizeof(out));
     check("static programs still run", WIFEXITED(st) && WEXITSTATUS(st) == 0);
 
     printf("%d failure(s)\n", failures);

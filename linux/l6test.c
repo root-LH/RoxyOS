@@ -16,13 +16,16 @@
 #include <sys/sysinfo.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include "arch.h"
+
+#define SELF LINUX_DIR "/l6test"
 
 /*
  * L6: what busybox needed beyond L5. File times (utimensat, utimes),
  * mkdir of an existing mount point, chmod/chown (accepted), sendfile,
  * sysinfo, statfs, getgroups, prctl names, the direct socket calls, and
  * /proc: meminfo, mounts, uptime, <pid>/stat, status, cmdline, comm.
- * Then a few busybox applets, if /bin/busybox is there.
+ * Then a few busybox applets, if busybox is there.
  */
 
 static int failures;
@@ -213,8 +216,8 @@ static void proc_files(void)
 
     int n = slurp("/proc/self/cmdline", buf, sizeof(buf));
 
-    check("/proc/self/cmdline: argv with NULs", n == 25 && strcmp(buf, "/linux/l6test") == 0 &&
-          strcmp(buf + 14, "arg1") == 0 && strcmp(buf + 19, "x y z") == 0);
+    check("/proc/self/cmdline: argv with NULs", n == sizeof(SELF) + 11 && strcmp(buf, SELF) == 0 &&
+          strcmp(buf + sizeof(SELF), "arg1") == 0 && strcmp(buf + sizeof(SELF) + 5, "x y z") == 0);
 
     snprintf(path, sizeof(path), "/proc/%d", getpid());
 
@@ -228,7 +231,7 @@ static void proc_files(void)
 
     snprintf(path, sizeof(path), "/proc/%d/exe", getpid());
     n = (int)readlink(path, link, sizeof(link) - 1);
-    check("readlink /proc/<pid>/exe", n > 0 && (link[n] = 0, strcmp(link, "/linux/l6test") == 0));
+    check("readlink /proc/<pid>/exe", n > 0 && (link[n] = 0, strcmp(link, SELF) == 0));
 
     /* A program started through /proc/self/exe keeps its real path. */
     fflush(stdout);
@@ -261,7 +264,7 @@ static int busybox(const char *cmd, char *out, int size)
         dup2(p[1], 1);
         close(p[0]);
         close(p[1]);
-        execl("/bin/busybox", "sh", "-c", cmd, (char *)0);
+        execl(BUSYBOX, "sh", "-c", cmd, (char *)0);
         _exit(127);
     }
 
@@ -285,9 +288,9 @@ static void applets(void)
 {
     static char out[2048];
 
-    if (access("/bin/busybox", X_OK) != 0)
+    if (access(BUSYBOX, X_OK) != 0)
     {
-        printf("(no /bin/busybox: applets skipped)\n");
+        printf("(no " BUSYBOX ": applets skipped)\n");
         return;
     }
 
@@ -324,13 +327,13 @@ int main(int argc, char **argv)
         char link[64];
         int n = (int)readlink("/proc/self/exe", link, sizeof(link) - 1);
 
-        return n > 0 && (link[n] = 0, strcmp(link, "/linux/l6test") == 0) ? 0 : 1;
+        return n > 0 && (link[n] = 0, strcmp(link, SELF) == 0) ? 0 : 1;
     }
 
     /* The cmdline test wants these arguments: run ourselves with them. */
     if (argc == 1)
     {
-        execl("/linux/l6test", "/linux/l6test", "arg1", "x y z", (char *)0);
+        execl(SELF, SELF, "arg1", "x y z", (char *)0);
         return 1;
     }
 

@@ -76,9 +76,10 @@ typedef uint32_t pte_t;
 #define KERNEL_ROOT_FIRST PT_INDEX(KERNEL_SPACE_START, PT_LEVELS - 1)
 
 /*
- * User address space layout (per process):
- *   [USER_SPACE_START, ...)                ELF segments, then the sbrk heap
- *   [USER_STACK_BOTTOM, USER_SPACE_END)    user stack area (USER_STACK_MAX)
+ * User address space layout (per process, user_layout_t):
+ *   [USER_SPACE_START, ...)     ELF segments, then the sbrk heap (up to mmap_base)
+ *   [mmap_base, mmap_end)       mmap area, filled top down
+ *   [stack_bottom, end)         user stack area (USER_STACK_MAX)
  * 0~4MB is left unmapped so NULL pointer accesses fault.
  * Kernel half: KERNEL_SPACE_START~ physical map, KERNEL_HEAP_START (memory.h) heap.
  *
@@ -87,30 +88,25 @@ typedef uint32_t pte_t;
  * page fault in user mode, or by the kernel copying to/from it.
  */
 #define USER_SPACE_START   0x00400000
-#ifdef __x86_64__
-/*
- * An ia32 process has (almost) all of 4GB: the kernel lives above it. It
- * stops two pages short of 4GB as on Linux (TASK_SIZE of an ia32 task), so
- * no user address is near the -4095..-1 range of system call errors.
- */
-#define USER_SPACE_END     0xFFFFE000UL
-#else
-#define USER_SPACE_END     KERNEL_VIRTUAL_BASE
-#endif
 #define USER_STACK_MAX     (8 * 1024 * 1024)
 #define USER_STACK_PAGES   4
-#define USER_STACK_TOP     USER_SPACE_END
-#define USER_STACK_BOTTOM  (USER_STACK_TOP - USER_STACK_MAX)
 
 /*
- * mmap() area: anonymous mappings are placed top down from a guard page
- * below the stack to USER_MMAP_BASE (Linux i386 uses the same base).
+ * The rest depends on the ABI of the program: an i386 one ends at 3GB on
+ * the i386 kernel and, as on Linux, two pages short of 4GB on the x86-64
+ * kernel (so no user address is near the -4095..-1 range of system call
+ * errors); an x86-64 one has the whole lower half but its last page (a
+ * syscall instruction at the very end would return to a non-canonical
+ * address).
  */
-#define USER_MMAP_BASE     0x40000000
-#define USER_MMAP_END      (USER_STACK_BOTTOM - 4096)
-
-/* The heap (brk) starts after the ELF image and stops where the mmap area begins. */
-#define USER_HEAP_LIMIT    USER_MMAP_BASE
+typedef struct
+{
+    uaddr_t end;            /* first address past user space = top of the stack */
+    uaddr_t stack_bottom;   /* end - USER_STACK_MAX */
+    uaddr_t mmap_base;      /* also where the heap (brk) must stop */
+    uaddr_t mmap_end;       /* a guard page below the stack */
+    uaddr_t dyn_base;       /* where a position-independent program is loaded */
+} user_layout_t;
 
 #define PAGE_ALIGN_UP(x)   (((uintptr_t)(x) + 4095) & ~(uintptr_t)4095)
 
@@ -130,8 +126,14 @@ int get_physaddr(uintptr_t virt, phys_addr_t *phys);
 pte_t *vmm_kernel_directory(void);
 pte_t *vmm_current_directory(void);
 
-/* New address space: kernel half shared with the kernel's, user half empty. */
-pte_t *vmm_create_address_space(void);
+/*
+ * New address space: kernel half shared with the kernel's, user half empty.
+ * native: laid out for an x86-64 program (x86-64 kernel only).
+ */
+pte_t *vmm_create_address_space(int native);
+
+/* The user half's layout, set when pd was created. */
+const user_layout_t *vmm_layout(const pte_t *pd);
 
 /* New address space whose user half is a private copy of src's (for fork). */
 pte_t *vmm_clone_address_space(pte_t *src);

@@ -9,8 +9,8 @@
  * a copy of a regular file's bytes from page pgoff (the rest of the last
  * page zero). MAP_SHARED only without PROT_WRITE (then it is a copy as
  * well). Placed at addr with MAP_FIXED (replacing what was there), else at
- * the hint if it is free in the mmap area, else top down in
- * USER_MMAP_BASE..USER_MMAP_END. PROT_WRITE decides writable, PROT_NONE
+ * the hint if it is free in the mmap area, else top down in the mmap area
+ * (user_layout_t). PROT_WRITE decides writable, PROT_NONE
  * makes the pages inaccessible. Returns the address, or -errno (EBADF,
  * EACCES for a write-only fd, ENODEV for a device or directory, EINVAL,
  * ENOMEM, EIO).

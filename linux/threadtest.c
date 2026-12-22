@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include "arch.h"
 
 /*
  * L5b: threads through musl's pthreads: clone(CLONE_THREAD), futexes
@@ -434,7 +435,7 @@ static void child_main_exits(void)
 static void *execer(void *arg)
 {
     (void)arg;
-    execl("/linux/hello", "hello", (char *)NULL);
+    execl(LINUX_DIR "/hello", "hello", (char *)NULL);
     return NULL;
 }
 

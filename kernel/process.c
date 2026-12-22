@@ -161,7 +161,7 @@ process_t *process_create_kernel(void (*entry)(void))
 }
 
 process_t *process_create_user(pte_t *page_directory,
-                               uaddr_t entry, uaddr_t user_esp)
+                               uaddr_t entry, uaddr_t user_esp, int native)
 {
     process_t *proc = process_alloc(PROCESS_USER);
 
@@ -169,13 +169,10 @@ process_t *process_create_user(pte_t *page_directory,
         return 0;
 
     proc->page_directory = page_directory;
-
-    registers_t *tf = proc->trapframe;
+    proc->native = native;
 
     /* First schedule irets straight into ring 3 with this frame. */
-    frame_start_user(tf, entry, user_esp);
-    tf->cs = USER32_CS;
-    tf->ss = USER_DS;
+    frame_start_user(proc->trapframe, entry, user_esp, native);
 
     return proc;
 }
@@ -206,6 +203,7 @@ static process_t *copy_process(process_t *self, registers_t *frame, int *err)
     }
 
     child->page_directory = pd;
+    child->native = self->native;
     child->heap_start = parent->heap_start;
     child->brk = parent->brk;
     child->parent = parent;
@@ -219,6 +217,8 @@ static process_t *copy_process(process_t *self, registers_t *frame, int *err)
     fd_copy(child, parent);
     fpu_copy(child, self);
     memcpy(child->tls, self->tls, sizeof(child->tls));
+    child->fs_base = self->fs_base;
+    child->gs_base = self->gs_base;
     memcpy(child->sig_actions, parent->sig_actions, sizeof(child->sig_actions));
     child->sig_mask = self->sig_mask;
     child->ss_sp = self->ss_sp;
@@ -268,11 +268,14 @@ static process_t *new_thread(process_t *self, registers_t *frame, int *err)
     t->group = leader;
     t->nr_threads = 0;
     t->page_directory = self->page_directory;
+    t->native = self->native;
     t->pgid = leader->pgid;
     memcpy(t->name, self->name, PROCESS_NAME_LEN);
 
     fpu_copy(t, self);
     memcpy(t->tls, self->tls, sizeof(t->tls));
+    t->fs_base = self->fs_base;
+    t->gs_base = self->gs_base;
     t->sig_mask = self->sig_mask;     /* a new thread has no sigaltstack */
 
     *t->trapframe = *frame;
@@ -284,7 +287,7 @@ static process_t *new_thread(process_t *self, registers_t *frame, int *err)
 }
 
 int process_clone(registers_t *frame, uint32_t flags, uaddr_t stack,
-                  uaddr_t ptid, struct user_desc *tls, uaddr_t ctid)
+                  uaddr_t ptid, struct user_desc *tls, uaddr_t tls_base, uaddr_t ctid)
 {
     process_t *self = current_process;
     process_t *child;
@@ -317,7 +320,11 @@ int process_clone(registers_t *frame, uint32_t flags, uaddr_t stack,
     if (stack)
         frame_set_user_sp(child->trapframe, stack);
 
-    if (flags & CLONE_SETTLS)
+    if ((flags & CLONE_SETTLS) && process_is_native(child))
+    {
+        err = process_set_tls_base(child, 0, tls_base);
+    }
+    else if (flags & CLONE_SETTLS)
     {
         err = process_set_thread_area(child, child->trapframe, tls);
 
@@ -492,9 +499,9 @@ static void terminate(process_t *proc, int code)
 
 #define sig_bit(sig) SIGBIT(sig)
 
-static int is_caught(const struct k_sigaction *act)
+static int is_caught(const sigact_t *act)
 {
-    return act->handler != SIG_DFL && act->handler != SIG_IGN;
+    return act->handler != HANDLER_DFL && act->handler != HANDLER_IGN;
 }
 
 /* The group has a thread left (an ended group is not signalled). */
@@ -661,7 +668,7 @@ static void notify_parent(process_t *proc, int code, int status)
     if (!parent)
         return;
 
-    const struct k_sigaction *act = &parent->sig_actions[SIGCHLD];
+    const sigact_t *act = &parent->sig_actions[SIGCHLD];
 
     if (!((code == CLD_STOPPED || code == CLD_CONTINUED) && (act->flags & SA_NOCLDSTOP)))
     {
@@ -791,7 +798,7 @@ static int deliver(process_t *leader, process_t *target, int sig, const sig_sour
         return 0;
     }
 
-    struct k_sigaction *act = &leader->sig_actions[sig];
+    sigact_t *act = &leader->sig_actions[sig];
     const uint32_t stops = sig_bit(SIGSTOP) | sig_bit(SIGTSTP) | sig_bit(SIGTTIN) | sig_bit(SIGTTOU);
 
     if (sig == SIGCONT)
@@ -826,7 +833,7 @@ static int deliver(process_t *leader, process_t *target, int sig, const sig_sour
         return 0;
     }
 
-    if (act->handler == SIG_IGN)
+    if (act->handler == HANDLER_IGN)
     {
         /* Ignored, unless blocked: the handler may change before it is unblocked (as Linux). */
         process_t *t = target ? target : pick_thread(leader, sig);
@@ -854,7 +861,7 @@ static int deliver(process_t *leader, process_t *target, int sig, const sig_sour
 void process_fault_signal(process_t *proc, int sig, int code, uaddr_t addr)
 {
     uint32_t flags = irq_save();
-    const struct k_sigaction *act = &G(proc)->sig_actions[sig];
+    const sigact_t *act = &G(proc)->sig_actions[sig];
 
     if (is_caught(act) && !(proc->sig_mask & sig_bit(sig)))
     {
@@ -905,8 +912,38 @@ static int is_fault_signal(int sig)
     return sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP;
 }
 
-void process_fill_siginfo(siginfo_t *info, int sig, const sig_source_t *src)
+static void fill_siginfo_native(struct siginfo_n64 *info, int sig, const sig_source_t *src)
 {
+    memset(info, 0, sizeof(*info));
+    info->signo = sig;
+    info->code = src->code;
+
+    if (sig == SIGCHLD && src->code > 0)
+    {
+        info->chld.pid = (int32_t)src->pid;
+        info->chld.status = src->status;
+    }
+    else if (is_fault_signal(sig) && src->code > 0)
+    {
+        info->fault.addr = src->addr;
+    }
+    else
+    {
+        info->rt.pid = (int32_t)src->pid;
+        info->rt.value = src->value;
+    }
+}
+
+void process_fill_siginfo(user_siginfo_t *out, int native, int sig, const sig_source_t *src)
+{
+    siginfo_t *info = &out->ia32;
+
+    if (native)
+    {
+        fill_siginfo_native(&out->native, sig, src);
+        return;
+    }
+
     memset(info, 0, sizeof(*info));
     info->si_signo = sig;
     info->si_code = src->code;
@@ -927,7 +964,7 @@ void process_fill_siginfo(siginfo_t *info, int sig, const sig_source_t *src)
     }
 }
 
-int process_take_signal_in(process_t *proc, ksigset_t set, siginfo_t *out)
+int process_take_signal_in(process_t *proc, ksigset_t set, user_siginfo_t *out)
 {
     int sig = lowest_signal(proc->sig_pending & set);
 
@@ -935,7 +972,7 @@ int process_take_signal_in(process_t *proc, ksigset_t set, siginfo_t *out)
     {
         sig_source_t src = process_take_signal(proc, sig);
 
-        process_fill_siginfo(out, sig, &src);
+        process_fill_siginfo(out, process_is_native(proc), sig, &src);
     }
 
     return sig;
@@ -1096,7 +1133,7 @@ void process_check_itimers(uint32_t now)
     }
 }
 
-void process_syscall_exit(process_t *proc, registers_t *r, uint32_t nr)
+void process_syscall_exit(process_t *proc, registers_t *r, uint32_t nr, int may_restart)
 {
     if (proc->state == PROCESS_EXITED)
         return;
@@ -1114,10 +1151,10 @@ void process_syscall_exit(process_t *proc, registers_t *r, uint32_t nr)
     {
         /*
          * A call cut short by the stop runs again from the start when the
-         * process continues: back to the int 0x80 (2 bytes) with the call
-         * number in eax. The argument registers are unchanged.
+         * process continues: back to the int 0x80 or syscall (2 bytes)
+         * with the call number in eax. The argument registers are unchanged.
          */
-        if (frame_syscall_result(r) == -EINTR && nr != SYS_SIGRETURN && nr != SYS_RT_SIGRETURN)
+        if (frame_syscall_result(r) == -EINTR && may_restart)
             frame_restart_syscall(r, nr);
 
         /* Still the frame of this call: a nested sleep may have left another. */
@@ -1217,7 +1254,7 @@ static int set_brk(process_t *proc, uaddr_t new_brk)
 
     if (new_brk > old_brk)
     {
-        if (new_brk > USER_HEAP_LIMIT)
+        if (new_brk > vmm_layout(proc->page_directory)->mmap_base)
             return -ENOMEM;
 
         uaddr_t last = PAGE_ALIGN_UP(new_brk);
@@ -1278,10 +1315,44 @@ uaddr_t process_brk(process_t *proc, uaddr_t addr)
 {
     proc = G(proc);     /* one heap per process */
 
-    if (addr >= proc->heap_start && addr <= USER_HEAP_LIMIT)
+    if (addr >= proc->heap_start && addr <= vmm_layout(proc->page_directory)->mmap_base)
         set_brk(proc, addr);
 
     return proc->brk;
+}
+
+/*
+ * proc is about to run (or its TLS just changed): its segment descriptors
+ * go into the GDT, before the pop %gs on the way out of the trap reads
+ * them; an x86-64 program has no descriptors but an FS and a GS base.
+ */
+static void load_tls(const process_t *proc)
+{
+    int user = proc->type == PROCESS_USER;
+
+    gdt_load_tls(user && !process_is_native(proc) ? proc->tls : 0);
+
+#ifdef __x86_64__
+    if (user && process_is_native(proc))
+        fsgs_load_bases(proc->fs_base, proc->gs_base);
+#endif
+}
+
+int process_set_tls_base(process_t *proc, int gs, uaddr_t base)
+{
+    /* Anything else could be non-canonical, which the MSR refuses with #GP. */
+    if (base >= vmm_layout(proc->page_directory)->end)
+        return -EPERM;
+
+    if (gs)
+        proc->gs_base = base;
+    else
+        proc->fs_base = base;
+
+    if (proc == current_process)
+        load_tls(proc);
+
+    return 0;
 }
 
 /* Selector of TLS entry i as user code loads it. */
@@ -1373,7 +1444,7 @@ int process_set_thread_area(process_t *proc, registers_t *frame, struct user_des
     }
 
     if (proc == current_process)
-        gdt_load_tls(proc->tls);
+        load_tls(proc);
 
     return 0;
 }
@@ -1411,10 +1482,11 @@ void process_clear_tls(process_t *proc, registers_t *frame)
         drop_selector(frame, i);
     }
 
+    proc->fs_base = proc->gs_base = 0;
     proc->clear_child_tid = 0;
 
     if (proc == current_process)
-        gdt_load_tls(proc->tls);
+        load_tls(proc);
 }
 
 void process_reset_signals(process_t *proc)
@@ -1425,9 +1497,9 @@ void process_reset_signals(process_t *proc)
 
     for (int sig = 1; sig < NSIG; sig++)
     {
-        struct k_sigaction *act = &proc->sig_actions[sig];
+        sigact_t *act = &proc->sig_actions[sig];
 
-        if (act->handler != SIG_IGN)
+        if (act->handler != HANDLER_IGN)
             memset(act, 0, sizeof(*act));
     }
 }
@@ -1491,7 +1563,7 @@ static void group_finish(process_t *leader)
     process_t *parent = leader->parent;
 
     if (parent && parent->type == PROCESS_USER &&
-        (parent->sig_actions[SIGCHLD].handler == SIG_IGN ||
+        (parent->sig_actions[SIGCHLD].handler == HANDLER_IGN ||
          (parent->sig_actions[SIGCHLD].flags & SA_NOCLDWAIT)))
     {
         leader->parent = 0;
@@ -1536,39 +1608,70 @@ static void robust_futex_died(process_t *proc, uaddr_t addr, int pi, int pending
         futex_wake(pd, addr, 1);
 }
 
+/* A pointer of proc's ABI (4 or 8 bytes) at user address addr. Returns 0, or -1. */
+static int read_user_ptr(process_t *proc, uaddr_t addr, uaddr_t *out)
+{
+    *out = 0;       /* little endian: 4 bytes fill the low half */
+
+    return copy_from_user(proc->page_directory, out, addr, process_is_native(proc) ? 8 : 4);
+}
+
+/* The thread's struct robust_list_head, i386 or x86-64. Returns 0, or -1. */
+static int read_robust_head(process_t *proc, uaddr_t head, uaddr_t *next, uaddr_t *offset,
+                            uaddr_t *pending)
+{
+    if (process_is_native(proc))
+    {
+        struct robust_list_head_n64 h;
+
+        if (copy_from_user(proc->page_directory, &h, head, sizeof(h)) != 0)
+            return -1;
+
+        *next = (uaddr_t)h.next;
+        *offset = (uaddr_t)h.futex_offset;
+        *pending = (uaddr_t)h.list_op_pending;
+        return 0;
+    }
+
+    struct { uint32_t next; int32_t offset; uint32_t pending; } h;
+
+    if (copy_from_user(proc->page_directory, &h, head, sizeof(h)) != 0)
+        return -1;
+
+    *next = h.next;
+    *offset = (uaddr_t)(intptr_t)h.offset;
+    *pending = h.pending;
+    return 0;
+}
+
 void process_exit_robust_list(process_t *proc)
 {
     uaddr_t head = proc->robust_list;
-    pte_t *pd = proc->page_directory;
-    /* struct robust_list_head of an i386 process (a native one has 64-bit fields). */
-    struct { uint32_t next; int32_t offset; uint32_t pending; } h;
+    uaddr_t entry, offset, pending;
 
     proc->robust_list = 0;
 
-    if (!head || proc->type != PROCESS_USER || !pd ||
-        copy_from_user(pd, &h, head, sizeof(h)) != 0)
+    if (!head || proc->type != PROCESS_USER || !proc->page_directory ||
+        read_robust_head(proc, head, &entry, &offset, &pending) != 0)
         return;
-
-    uaddr_t entry = h.next;
-    uaddr_t pending = h.pending;
 
     /* Bounded, as on Linux: a list that loops back on itself somewhere else ends here. */
     for (int n = 0; entry != head && n < ROBUST_LIST_LIMIT; n++)
     {
-        uint32_t next;
+        uaddr_t next;
 
-        if (copy_from_user(pd, &next, entry & ~(uaddr_t)1, sizeof(next)) != 0)
+        if (read_user_ptr(proc, entry & ~(uaddr_t)1, &next) != 0)
             break;
 
         /* The pending one is done below, once. */
         if (entry != pending)
-            robust_futex_died(proc, (entry & ~(uaddr_t)1) + (uaddr_t)(intptr_t)h.offset, entry & 1, 0);
+            robust_futex_died(proc, (entry & ~(uaddr_t)1) + offset, entry & 1, 0);
 
         entry = next;
     }
 
     if (pending)
-        robust_futex_died(proc, (pending & ~(uaddr_t)1) + (uaddr_t)(intptr_t)h.offset, pending & 1, 1);
+        robust_futex_died(proc, (pending & ~(uaddr_t)1) + offset, pending & 1, 1);
 }
 
 /* clear_child_tid: 0 there and one futex waiter woken (pthread_join). */
@@ -1748,7 +1851,7 @@ void process_start(process_t *first)
     current_process = first;
     first->state = PROCESS_RUNNING;
     fpu_switch_to(first);
-    gdt_load_tls(first->type == PROCESS_USER ? first->tls : 0);
+    load_tls(first);
 
     tss_set_kernel_stack((uintptr_t)(first->kernel_stack + PROCESS_STACK_SIZE));
 
@@ -1789,8 +1892,7 @@ registers_t *process_reschedule_from_trap(registers_t *frame)
     vmm_switch(next->page_directory);
     fpu_switch_to(next);
 
-    /* Before the pop %gs on the way out of this trap reads the descriptor. */
-    gdt_load_tls(next->type == PROCESS_USER ? next->tls : 0);
+    load_tls(next);
 
     tss_set_kernel_stack((uintptr_t)(next->kernel_stack + PROCESS_STACK_SIZE));
 

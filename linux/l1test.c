@@ -1,9 +1,9 @@
 /*
  * ROADMAP 10 L1: what a static musl program needs from the kernel, one
  * check per line. Built against musl (not RoxyOS libc): every call here
- * goes to the Linux i386 system call ABI.
+ * goes to the Linux system call ABI (i386, or x86-64 when built -m64).
  *
- *   TLS        set_thread_area, %gs, __thread, errno
+ *   TLS        set_thread_area and %gs (x86-64: arch_prctl, the FS base), __thread, errno
  *   startup    set_tid_address, auxv (AT_RANDOM, AT_PHDR for PT_TLS)
  *   stdio      writev, readv, ioctl(TIOCGWINSZ) for isatty
  *   memory     brk and anonymous mmap2/munmap behind malloc
@@ -19,6 +19,9 @@
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <sys/auxv.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 static int failures;
 
@@ -33,10 +36,17 @@ static __thread char tls_zeroed[100];   /* .tbss */
 
 static void test_tls(void)
 {
+#ifdef __x86_64__
+    void *self;
+
+    __asm__ volatile("mov %%fs:0, %0" : "=r"(self));
+    check("%fs:0 is the thread pointer", self == (void *)pthread_self());
+#else
     unsigned short gs;
 
     __asm__ volatile("mov %%gs, %0" : "=r"(gs));
     check("%gs is a TLS entry (6..8, ring 3)", (gs & 3) == 3 && (gs >> 3) >= 6 && (gs >> 3) <= 8);
+#endif
     check("__thread initialized from .tdata", tls_counter == 42);
 
     int zero = 1;
@@ -165,6 +175,31 @@ static void test_stdio(void)
     check("strtod", strtod("3.25e2", NULL) == 325.0);
 }
 
+#ifndef __x86_64__
+/*
+ * The syscall instruction is not i386's way in: the x86-64 kernel refuses
+ * it (-ENOSYS) where the CPU allows it in 32-bit code, else it is SIGILL.
+ */
+static void test_syscall_insn(void)
+{
+    int status = -1;
+    pid_t pid = fork();
+
+    if (pid == 0)
+    {
+        int r = 20;     /* getpid */
+
+        __asm__ volatile("syscall" : "+a"(r) : : "ecx", "edx", "memory");
+        _exit(r == -ENOSYS ? 42 : 1);
+    }
+
+    waitpid(pid, &status, 0);
+    check("syscall in 32-bit code: ENOSYS or SIGILL",
+          (WIFEXITED(status) && WEXITSTATUS(status) == 42) ||
+          (WIFSIGNALED(status) && WTERMSIG(status) == SIGILL));
+}
+#endif
+
 int main(void)
 {
     test_tls();
@@ -172,6 +207,9 @@ int main(void)
     test_io();
     test_memory();
     test_stdio();
+#ifndef __x86_64__
+    test_syscall_insn();
+#endif
 
     printf("%d failure(s)\n", failures);
 

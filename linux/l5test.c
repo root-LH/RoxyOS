@@ -13,6 +13,10 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include "arch.h"
+
+#define SELF     LINUX_DIR "/l5test"
+#define SELF_LEN ((ssize_t)sizeof(SELF) - 1)
 
 /*
  * L5a: /dev/urandom and getrandom, /proc/self/exe, mprotect and the
@@ -71,23 +75,23 @@ static void proc_tests(const char *argv0)
     char buf[128];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf));
 
-    check("readlink /proc/self/exe = /linux/l5test",
-          n == 13 && memcmp(buf, "/linux/l5test", 13) == 0);
+    check("readlink /proc/self/exe = " SELF,
+          n == SELF_LEN && memcmp(buf, SELF, SELF_LEN) == 0);
 
     n = readlink("/proc/self/exe", buf, 6);
     check("... truncated to the buffer, no NUL", n == 6 && memcmp(buf, "/linux", 6) == 0);
 
     chdir("/proc/self");
     n = readlink("exe", buf, sizeof(buf));
-    check("... relative path from /proc/self", n == 13);
+    check("... relative path from /proc/self", n == SELF_LEN);
     n = readlinkat(AT_FDCWD, "/proc/self/exe", buf, sizeof(buf));
-    check("readlinkat(AT_FDCWD)", n == 13);
+    check("readlinkat(AT_FDCWD)", n == SELF_LEN);
     chdir("/");
 
     struct stat a, b;
 
     check("stat follows it to the program",
-          stat("/proc/self/exe", &a) == 0 && stat("/linux/l5test", &b) == 0 &&
+          stat("/proc/self/exe", &a) == 0 && stat(SELF, &b) == 0 &&
           a.st_ino == b.st_ino && a.st_size == b.st_size && S_ISREG(a.st_mode));
 
     int fd = open("/proc/self/exe", O_RDONLY);
@@ -115,7 +119,7 @@ static void proc_tests(const char *argv0)
     if (pid == 0)
     {
         n = readlink("/proc/self/exe", buf, sizeof(buf));
-        _exit(n == 13 ? 0 : 1);
+        _exit(n == SELF_LEN ? 0 : 1);
     }
 
     int st;
@@ -127,7 +131,7 @@ static void proc_tests(const char *argv0)
 
     if (pid == 0)
     {
-        execl("/linux/hello", "hello", (char *)0);
+        execl(LINUX_DIR "/hello", "hello", (char *)0);
         _exit(9);
     }
 
@@ -302,7 +306,7 @@ static void file_tests(void)
     m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
     check("map /proc/self/exe: ELF header", m != MAP_FAILED && memcmp(m, "\177ELF", 4) == 0);
     close(fd);
-    check("mapping outlives close()", m != MAP_FAILED && m[4] == 1);     /* ELFCLASS32 */
+    check("mapping outlives close()", m != MAP_FAILED && m[4] == sizeof(long) / 4);     /* ELFCLASS32 = 1, 64 = 2 */
     munmap(m, 4096);
 
     unlink(path);

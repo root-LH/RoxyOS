@@ -5,6 +5,7 @@
 #include "isr.h"
 #include "wait.h"
 #include "uapi/abi.h"
+#include "abi64.h"
 #include "fpu.h"
 #include "gdt.h"
 #include "paging.h"
@@ -38,6 +39,21 @@ typedef struct sigq
 typedef uint64_t ksigset_t;
 
 #define SIGBIT(sig) (1ull << ((sig) - 1))
+
+/*
+ * A signal's action, whichever ABI set it (struct k_sigaction of i386 or
+ * x86-64 on the user side). handler: a user address, or HANDLER_DFL / _IGN.
+ */
+typedef struct
+{
+    uaddr_t handler;
+    uint32_t flags;         /* SA_* */
+    uaddr_t restorer;
+    ksigset_t mask;
+} sigact_t;
+
+#define HANDLER_DFL ((uaddr_t)0)     /* SIG_DFL */
+#define HANDLER_IGN ((uaddr_t)1)     /* SIG_IGN */
 
 typedef enum
 {
@@ -91,6 +107,13 @@ typedef struct process
     process_state_t state;
     process_type_t type;
 
+    /*
+     * The program is an x86-64 one (syscall instruction, 64-bit
+     * structures); 0 = i386 (int 0x80; ia32 on the x86-64 kernel). Set by
+     * exec, the same in every thread. Read it with process_is_native().
+     */
+    int native;
+
     /* Where the process resumes: the frame saved by its last trap. */
     registers_t *trapframe;
 
@@ -142,7 +165,7 @@ typedef struct process
      * one (1~31) once, with what sig_info says about it, a real-time one
      * (32~64) once per sending, each in sig_queue (oldest first).
      */
-    struct k_sigaction sig_actions[NSIG];
+    sigact_t sig_actions[NSIG];
     ksigset_t sig_mask;
     ksigset_t sig_pending;
     sig_source_t sig_info[SIGRTMIN];
@@ -205,6 +228,12 @@ typedef struct process
     uint64_t tls[GDT_TLS_COUNT];
 
     /*
+     * The same for an x86-64 program: its FS and GS bases (arch_prctl,
+     * CLONE_SETTLS), loaded when the process runs. Below the end of user space.
+     */
+    uint64_t fs_base, gs_base;
+
+    /*
      * set_tid_address() / CLONE_CHILD_CLEARTID: when the thread exits, 0
      * is written there and one futex waiter on it is woken (pthread_join).
      */
@@ -220,14 +249,26 @@ typedef struct process
 
 } process_t;
 
+/* Does proc use the x86-64 ABI? Never on the i386 kernel. */
+static inline int process_is_native(const process_t *proc)
+{
+#ifdef __x86_64__
+    return proc->native;
+#else
+    (void)proc;
+    return 0;
+#endif
+}
+
 process_t *process_create_kernel(void (*entry)(void));
 
 /*
  * Creates a ring 3 process running in page_directory (ownership passes to
- * the process; it is destroyed when the process is reaped).
+ * the process; it is destroyed when the process is reaped). native: it is
+ * an x86-64 program.
  */
 process_t *process_create_user(pte_t *page_directory,
-                               uaddr_t entry, uaddr_t user_esp);
+                               uaddr_t entry, uaddr_t user_esp, int native);
 
 /* Sets the name shown by ps (the last component of a path). */
 void process_set_name(process_t *proc, const char *name);
@@ -247,13 +288,14 @@ int process_fork(registers_t *frame);
  * come with CLONE_VM, CLONE_SIGHAND, CLONE_FS and CLONE_FILES), or else
  * a new process like fork() (CLONE_VM without CLONE_THREAD also copies
  * the memory: enough for vfork-style children that exec at once).
- * stack: the child's esp (0 = the caller's). CLONE_SETTLS installs tls,
+ * stack: the child's esp (0 = the caller's). CLONE_SETTLS installs tls (i386)
+ * or makes tls_base the FS base (x86-64; -EPERM if it is not a user address),
  * CLONE_PARENT_SETTID / CLONE_CHILD_SETTID store the new tid at ptid /
  * ctid, CLONE_CHILD_CLEARTID sets its clear_child_tid. Returns the new
  * thread / process id, or -errno.
  */
 int process_clone(registers_t *frame, uint32_t flags, uaddr_t stack,
-                  uaddr_t ptid, struct user_desc *tls, uaddr_t ctid);
+                  uaddr_t ptid, struct user_desc *tls, uaddr_t tls_base, uaddr_t ctid);
 
 /*
  * exit_group(): every thread of the caller's group ends with code; the
@@ -312,12 +354,13 @@ int process_queue_signal(int tgid, int tid, int sig, const sig_source_t *src);
 
 /*
  * rt_sigtimedwait: takes the lowest signal of set pending on proc, as if
- * delivered (its siginfo in *out). Returns it, or 0 if none. Interrupts off.
+ * delivered (its siginfo in *out, in proc's ABI). Returns it, or 0 if none.
+ * Interrupts off.
  */
-int process_take_signal_in(process_t *proc, ksigset_t set, siginfo_t *out);
+int process_take_signal_in(process_t *proc, ksigset_t set, user_siginfo_t *out);
 
-/* siginfo_t for a signal taken from the pending set. */
-void process_fill_siginfo(siginfo_t *info, int sig, const sig_source_t *src);
+/* siginfo_t for a signal taken from the pending set (native: the x86-64 one). */
+void process_fill_siginfo(user_siginfo_t *info, int native, int sig, const sig_source_t *src);
 
 /* Drops sig from every thread of proc's group (now ignored). Interrupts off. */
 void process_discard_signal(process_t *proc, int sig);
@@ -371,9 +414,10 @@ int process_interrupted(process_t *proc);
  * End of a system call from user mode (syscall_handler): a process killed
  * meanwhile exits, one with a stop pending stops. nr is the call number;
  * a call that failed with -EINTR because of the stop runs again when the
- * process continues.
+ * process continues, if may_restart (not sigreturn, whose result is the
+ * interrupted code's).
  */
-void process_syscall_exit(process_t *proc, registers_t *r, uint32_t nr);
+void process_syscall_exit(process_t *proc, registers_t *r, uint32_t nr, int may_restart);
 
 /*
  * The process group that owns the console (the job the shell is running),
@@ -413,7 +457,13 @@ int process_set_thread_area(process_t *proc, registers_t *frame, struct user_des
 /* get_thread_area(): desc->entry_number's TLS segment of proc. 0 or -EINVAL. */
 int process_get_thread_area(process_t *proc, struct user_desc *desc);
 
-/* A new program image starts without TLS segments (exec). */
+/*
+ * arch_prctl(ARCH_SET_FS / ARCH_SET_GS): the FS or GS base of proc, an
+ * x86-64 process. -EPERM unless base is a user address.
+ */
+int process_set_tls_base(process_t *proc, int gs, uaddr_t base);
+
+/* A new program image starts without TLS segments or bases (exec). */
 void process_clear_tls(process_t *proc, registers_t *frame);
 
 process_t *process_current(void);

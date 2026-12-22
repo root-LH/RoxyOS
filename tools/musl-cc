@@ -1,15 +1,16 @@
 #!/bin/sh
-# gcc for static i386 musl programs built by their own build systems (busybox).
+# gcc for static musl programs (i386 or x86-64) built by their own build systems (busybox).
 # Compiles against musl's headers and the host's Linux UAPI headers; links
-# musl's crt files and libc.a, plus our int64/fpconv for what libgcc would
-# give (the host has no 32-bit libgcc). The Makefile sets:
+# musl's crt files and libc.a, plus libgcc or, for i386, our int64/fpconv
+# (the host has no 32-bit libgcc). The Makefile sets:
+#   MUSL_ARCH  -m32 or -m64
 #   MUSL_ROOT  musl sysroot (include/, lib/)
 #   MUSL_UAPI  directory with linux/, asm/, asm-generic/ (host UAPI headers)
-#   MUSL_RT    objects standing in for libgcc
-: "${MUSL_ROOT:?}" "${MUSL_UAPI:?}"
+#   MUSL_RT    libgcc.a, or the objects standing in for it
+: "${MUSL_ARCH:?}" "${MUSL_ROOT:?}" "${MUSL_UAPI:?}"
 
 GCC_INC=$(gcc -print-file-name=include)
-CFLAGS="-m32 -fno-pie -fno-stack-protector -U_FORTIFY_SOURCE -nostdinc
+CFLAGS="$MUSL_ARCH -fno-pie -fno-stack-protector -U_FORTIFY_SOURCE -nostdinc
         -isystem $MUSL_ROOT/include -isystem $MUSL_UAPI -isystem $GCC_INC"
 
 mode=link
@@ -24,7 +25,7 @@ case $mode in
     compile)
         exec gcc $CFLAGS "$@" ;;
     partial)    # ld -r of objects (busybox's built-in.o): no crt files, no libraries
-        exec gcc -m32 -nostdlib "$@" ;;
+        exec gcc $MUSL_ARCH -nostdlib "$@" ;;
     link)
         exec gcc $CFLAGS -no-pie -static -nostdlib -L"$MUSL_ROOT/lib" \
             "$MUSL_ROOT/lib/crt1.o" "$MUSL_ROOT/lib/crti.o" "$@" \

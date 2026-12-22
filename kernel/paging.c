@@ -21,6 +21,38 @@ static pte_t kernel_directory[PT_ENTRIES] __attribute__((aligned(4096)));
 
 static pte_t *current_directory = kernel_directory;
 
+/* User halves (paging.h). The stack takes the top USER_STACK_MAX, a guard page is below it. */
+#define USER_LAYOUT(top, mmap, dyn) \
+    { .end = (top), .stack_bottom = (top) - USER_STACK_MAX, .mmap_base = (mmap), \
+      .mmap_end = (top) - USER_STACK_MAX - PAGE_SIZE, .dyn_base = (dyn) }
+
+#ifdef __x86_64__
+static const user_layout_t layout_ia32 = USER_LAYOUT(0xFFFFE000UL, 0x40000000UL, USER_SPACE_START);
+
+/* PIEs go where Linux puts them, clear of 0x400000 where fixed-address programs are linked. */
+static const user_layout_t layout_native = USER_LAYOUT(0x7FFFFFFFF000UL, 0x600000000000UL,
+                                                       0x555555554000UL);
+
+/*
+ * Marks the root table of a native address space: a bit the CPU ignores,
+ * in the first kernel-half entry of its own copy of the root.
+ */
+#define ROOT_NATIVE (1UL << 52)
+#else
+static const user_layout_t layout_ia32 = USER_LAYOUT(KERNEL_VIRTUAL_BASE, 0x40000000, USER_SPACE_START);
+#endif
+
+const user_layout_t *vmm_layout(const pte_t *pd)
+{
+#ifdef __x86_64__
+    if (pd[KERNEL_ROOT_FIRST] & ROOT_NATIVE)
+        return &layout_native;
+#else
+    (void)pd;
+#endif
+    return &layout_ia32;
+}
+
 #ifdef __x86_64__
 /*
  * Until paging_init loads kernel_directory we run on boot/stage2.asm's
@@ -424,7 +456,7 @@ void vmm_unmap_range(pte_t *pd, uaddr_t start, size_t len)
     uaddr_t va = start;
 
     if (end < start)
-        end = USER_SPACE_END;
+        end = vmm_layout(pd)->end;
 
     while (next_page(pd, &va, end))
     {
@@ -437,7 +469,7 @@ void vmm_unmap_range(pte_t *pd, uaddr_t start, size_t len)
     }
 }
 
-pte_t *vmm_create_address_space(void)
+pte_t *vmm_create_address_space(int native)
 {
     phys_addr_t phys;
     pte_t *pd = alloc_zeroed_frame(&phys);
@@ -449,12 +481,20 @@ pte_t *vmm_create_address_space(void)
     for (uint32_t i = KERNEL_ROOT_FIRST; i < PT_ENTRIES; i++)
         pd[i] = kernel_directory[i];
 
+#ifdef __x86_64__
+    if (native)
+        pd[KERNEL_ROOT_FIRST] |= ROOT_NATIVE;
+#else
+    (void)native;
+#endif
+
     return pd;
 }
 
 pte_t *vmm_clone_address_space(pte_t *src)
 {
-    pte_t *pd = vmm_create_address_space();
+    const user_layout_t *layout = vmm_layout(src);
+    pte_t *pd = vmm_create_address_space(layout != &layout_ia32);
     uintptr_t va = 0;
     pte_t *pte;
 
@@ -462,7 +502,7 @@ pte_t *vmm_clone_address_space(pte_t *src)
         return 0;
 
     /* No copy-on-write yet: every user page is duplicated now. */
-    while ((pte = next_page(src, &va, USER_SPACE_END)) != 0)
+    while ((pte = next_page(src, &va, layout->end)) != 0)
     {
         phys_addr_t frame = (phys_addr_t)pmm_alloc_frame();
 
@@ -518,9 +558,10 @@ void vmm_destroy_address_space(pte_t *pd)
 size_t vmm_user_page_count(pte_t *pd)
 {
     uintptr_t va = 0;
+    uaddr_t end = vmm_layout(pd)->end;
     size_t count = 0;
 
-    while (next_page(pd, &va, USER_SPACE_END))
+    while (next_page(pd, &va, end))
     {
         count++;
         va += PAGE_SIZE;
@@ -532,12 +573,13 @@ size_t vmm_user_page_count(pte_t *pd)
 int vmm_next_region(pte_t *pd, uaddr_t *start, uaddr_t *end, uint32_t *flags)
 {
     const pte_t keep = PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE;
+    const uaddr_t limit = vmm_layout(pd)->end;
     uaddr_t va = *start & ~(uaddr_t)(PAGE_SIZE - 1);
 
     if (va < USER_SPACE_START)
         va = USER_SPACE_START;
 
-    pte_t *pte = next_page(pd, &va, USER_SPACE_END);
+    pte_t *pte = next_page(pd, &va, limit);
 
     if (!pte)
         return 0;
@@ -550,7 +592,7 @@ int vmm_next_region(pte_t *pd, uaddr_t *start, uaddr_t *end, uint32_t *flags)
     {
         va += PAGE_SIZE;
         next = va;
-        pte = next_page(pd, &next, USER_SPACE_END);
+        pte = next_page(pd, &next, limit);
     }
     while (pte && next == va && (*pte & keep) == bits);
 
@@ -575,7 +617,9 @@ void vmm_switch(pte_t *pd)
 
 int vmm_grow_stack(pte_t *pd, uaddr_t addr)
 {
-    if (addr < USER_STACK_BOTTOM || addr >= USER_STACK_TOP)
+    const user_layout_t *layout = vmm_layout(pd);
+
+    if (addr < layout->stack_bottom || addr >= layout->end)
         return 0;
 
     uaddr_t page = addr & ~(uaddr_t)0xFFF;
@@ -615,7 +659,7 @@ int vmm_user_range_ok(pte_t *pd, uaddr_t addr, size_t len, int write)
 
     uaddr_t end = addr + len;
 
-    if (end < addr || addr < USER_SPACE_START || end > USER_SPACE_END)
+    if (end < addr || addr < USER_SPACE_START || end > vmm_layout(pd)->end)
         return 0;
 
     pte_t need = PAGE_PRESENT | PAGE_USER | (write ? PAGE_WRITABLE : 0);
@@ -636,7 +680,7 @@ int vmm_user_range_ok(pte_t *pd, uaddr_t addr, size_t len, int write)
  */
 static uint8_t *user_byte(pte_t *pd, uaddr_t addr, int write)
 {
-    if (addr < USER_SPACE_START || addr >= USER_SPACE_END)
+    if (addr < USER_SPACE_START || addr >= vmm_layout(pd)->end)
         return 0;
 
     pte_t need = PAGE_PRESENT | PAGE_USER | (write ? PAGE_WRITABLE : 0);

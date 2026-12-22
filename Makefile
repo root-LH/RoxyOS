@@ -29,30 +29,31 @@ COMMON_CFLAGS = -ffreestanding \
 # -g: kernel.elf에 디버그 정보 (디스크에는 --strip-all한 kernel-boot.elf가 들어가므로 크기 영향 없음)
 # -mgeneral-regs-only: 커널은 FPU/SSE를 쓰지 않음 (유저 FPU 레지스터는 지연 전환, kernel/include/fpu.h)
 CFLAGS  = $(BASE_CFLAGS) -g -mgeneral-regs-only
-LDFLAGS = -m elf_i386 -T kernel/linker.ld
+LDFLAGS = -m elf_i386 -T kernel/arch/x86/i386/linker.ld
 
 # ---- Kernel ----
-# kernel/ 아래 .c/.asm을 전부 빌드 (x86-64 전용인 kernel/arch/x86_64는 빼고).
-# entry.asm은 _start가 맨 앞에 와야 하므로 따로 처리.
-# 같은 이름의 .c/.asm(isr, idt, irq, tss)이 겹치지 않도록 오브젝트 이름에 확장자를 남김.
-KERNEL_C     := $(sort $(shell find kernel -name '*.c' ! -path 'kernel/arch/x86_64/*'))
-KERNEL_ASM   := $(sort $(shell find kernel -name '*.asm' ! -path kernel/entry.asm ! -path 'kernel/arch/x86_64/*'))
-KERNEL_ENTRY := $(BUILD)/kernel/entry.asm.o
+# 커널은 i386과 x86-64 두 가지로 빌드됨. kernel/arch/x86/에서 i386/과 x86_64/만 각자의 것이고
+# 나머지 kernel/ 아래 .c/.asm은 공용. entry.asm은 _start가 맨 앞에 와야 하므로 따로 처리.
+# 같은 이름의 .c/.asm(idt, tss)이 겹치지 않도록 오브젝트 이름에 확장자를 남김.
+KERNEL_ARCH32 = kernel/arch/x86/i386
+KERNEL_ARCH64 = kernel/arch/x86/x86_64
+KERNEL_C     := $(sort $(shell find kernel -name '*.c' ! -path '$(KERNEL_ARCH64)/*'))
+KERNEL_ASM   := $(sort $(shell find kernel -name '*.asm' ! -path '$(KERNEL_ARCH64)/*' ! -path $(KERNEL_ARCH32)/entry.asm))
+KERNEL_ENTRY := $(BUILD)/$(KERNEL_ARCH32)/entry.asm.o
 KERNEL_OBJS  := $(KERNEL_ENTRY) $(patsubst %,$(BUILD)/%.o,$(KERNEL_C) $(KERNEL_ASM))
 
-# ---- x86-64 kernel (ROADMAP 단계 12, 64-0: long mode 부팅 + 시리얼·kprintf·panic) ----
-# 아직 커널의 일부만 64비트로 빌드됨. make run64로 qemu-system-x86_64에서 실행 (build/os64.img)
+# ---- x86-64 kernel (ROADMAP 단계 12) ----
+# make run64로 qemu-system-x86_64에서 실행 (build/os64.img = os.img의 커널만 바꾼 것).
+# 64-1: 커널 스레드와 커널 셸까지. 유저 프로그램은 ia32 compat 모드(64-2) 전이라 아직 실행 안 됨
 # -mcmodel=kernel: -2GB(0xFFFFFFFF80000000)에 링크. -mno-red-zone: 인터럽트가 스택 아래를 덮어쓰지 않도록
 KERNEL64_BUILD = $(BUILD)/x86_64
-KERNEL64_C    := kernel/libk/printk.c kernel/libk/panic.c kernel/libk/string.c \
-                 kernel/drivers/serial.c kernel/drivers/console.c kernel/drivers/vga.c \
-                 $(sort $(wildcard kernel/arch/x86_64/*.c))
-KERNEL64_ASM  := $(sort $(filter-out kernel/arch/x86_64/entry.asm,$(wildcard kernel/arch/x86_64/*.asm)))
-KERNEL64_ENTRY = $(KERNEL64_BUILD)/kernel/arch/x86_64/entry.asm.o
+KERNEL64_C    := $(sort $(shell find kernel -name '*.c' ! -path '$(KERNEL_ARCH32)/*'))
+KERNEL64_ASM  := $(sort $(shell find kernel -name '*.asm' ! -path '$(KERNEL_ARCH32)/*' ! -path $(KERNEL_ARCH64)/entry.asm))
+KERNEL64_ENTRY = $(KERNEL64_BUILD)/$(KERNEL_ARCH64)/entry.asm.o
 KERNEL64_OBJS := $(KERNEL64_ENTRY) $(patsubst %,$(KERNEL64_BUILD)/%.o,$(KERNEL64_C) $(KERNEL64_ASM))
 CFLAGS64       = -m64 $(COMMON_CFLAGS) -g -mgeneral-regs-only -mcmodel=kernel -mno-red-zone
 LDFLAGS64      = -m elf_x86_64 -z max-page-size=0x1000 -z noexecstack --no-warn-rwx-segments \
-                 -T kernel/arch/x86_64/linker.ld
+                 -T $(KERNEL_ARCH64)/linker.ld
 
 # 디스크의 커널 자리 (boot/layout.inc의 KERNEL_LBA, KERNEL_MAX_SECTORS와 같게)
 KERNEL_LBA       = 16
@@ -78,8 +79,8 @@ USER_LDFLAGS    = -m elf_i386 -T user/linker.ld -s
 GDB_PORT ?= 26000
 
 # -rtc base=localtime: CMOS 시계를 호스트의 현지 시간으로 (date, time())
-QEMU_FLAGS = -drive format=raw,file=$(BUILD)/os.img \
-             -no-reboot \
+# QEMU_FLAGS: 디스크 이미지 말고 run과 run64가 같이 쓰는 것
+QEMU_FLAGS = -no-reboot \
              -rtc base=localtime \
              -serial stdio
 
@@ -358,10 +359,10 @@ busybox: $(BUSYBOX_BIN)
 
 # ---- Kernel image ----
 
-$(BUILD)/kernel.elf: $(KERNEL_OBJS) kernel/linker.ld
+$(BUILD)/kernel.elf: $(KERNEL_OBJS) $(KERNEL_ARCH32)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(KERNEL_OBJS)
 
-$(KERNEL64_BUILD)/kernel.elf: $(KERNEL64_OBJS) kernel/arch/x86_64/linker.ld
+$(KERNEL64_BUILD)/kernel.elf: $(KERNEL64_OBJS) $(KERNEL_ARCH64)/linker.ld
 	$(LD) $(LDFLAGS64) -o $@ $(KERNEL64_OBJS)
 
 # 디스크에 들어가는 커널: 디버그 정보와 심볼을 뺀 ELF (Stage2가 PT_LOAD 세그먼트를 올림)
@@ -436,12 +437,9 @@ $(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel-boot.el
 	dd if=$(BUILD)/kernel-boot.elf of=$@ bs=512 seek=$(KERNEL_LBA) conv=notrunc
 	python3 tools/fsadd.py $@ $(IMG_FILES)
 
-# x86-64 커널만 든 작은 이미지 (아직 파일 시스템을 쓰지 않음). Stage2가 섹터 2047까지 읽으므로 1MB
-$(BUILD)/os64.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(KERNEL64_BUILD)/kernel-boot.elf
-	rm -f $@
-	truncate -s 1M $@
-	dd if=$(BUILD)/stage1.bin of=$@ conv=notrunc
-	dd if=$(BUILD)/stage2.bin of=$@ bs=512 seek=1 conv=notrunc
+# x86-64 커널로 부팅하는 이미지: os.img(같은 파일 시스템)에서 커널 자리만 바꿈
+$(BUILD)/os64.img: $(BUILD)/os.img $(KERNEL64_BUILD)/kernel-boot.elf
+	cp $(BUILD)/os.img $@
 	dd if=$(KERNEL64_BUILD)/kernel-boot.elf of=$@ bs=512 seek=$(KERNEL_LBA) conv=notrunc
 
 # ---- Run / debug ----
@@ -453,14 +451,14 @@ QEMU_LOG ?= cpu_reset
 
 run: all
 	@mkdir -p $(TFTP_DIR)
-	$(QEMU) $(QEMU_FLAGS) \
+	$(QEMU) -drive format=raw,file=$(BUILD)/os.img $(QEMU_FLAGS) \
 	-d $(QEMU_LOG) \
 	-D $(BUILD)/qemu.log
 
 # QEMU가 첫 명령에서 멈추고 :$(GDB_PORT)에서 gdb를 기다림. 다른 터미널에서 `make gdb`
 debug: all
 	@mkdir -p $(TFTP_DIR)
-	$(QEMU) $(QEMU_FLAGS) -gdb tcp::$(GDB_PORT) -S
+	$(QEMU) -drive format=raw,file=$(BUILD)/os.img $(QEMU_FLAGS) -gdb tcp::$(GDB_PORT) -S
 
 gdb:
 	$(GDB) $(BUILD)/kernel.elf \
@@ -468,21 +466,23 @@ gdb:
 	-ex "break kernel_main" \
 	-ex "continue"
 
-# x86-64 커널 (64-0). 패닉 메시지까지 나오고 멈춤. 트리플 폴트는 build/qemu64.log
+# x86-64 커널 (64-1: 커널 셸까지). 트리플 폴트는 build/qemu64.log
 QEMU64 = qemu-system-x86_64
-QEMU64_FLAGS = -drive format=raw,file=$(BUILD)/os64.img -no-reboot -serial stdio -nic none
+QEMU64_FLAGS = -drive format=raw,file=$(BUILD)/os64.img $(QEMU_FLAGS)
 
 run64: $(BUILD)/os64.img
+	@mkdir -p $(TFTP_DIR)
 	$(QEMU64) $(QEMU64_FLAGS) -d $(QEMU_LOG) -D $(BUILD)/qemu64.log
 
 debug64: $(BUILD)/os64.img
+	@mkdir -p $(TFTP_DIR)
 	$(QEMU64) $(QEMU64_FLAGS) -gdb tcp::$(GDB_PORT) -S
 
 gdb64:
 	$(GDB) $(KERNEL64_BUILD)/kernel.elf \
 	-ex "set architecture i386:x86-64" \
 	-ex "target remote :$(GDB_PORT)" \
-	-ex "break kernel_main64" \
+	-ex "break kernel_main" \
 	-ex "continue"
 
 clean:

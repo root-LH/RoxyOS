@@ -56,9 +56,9 @@ static const char *exception_messages[32] =
     "Reserved"
 };
 
-static uint32_t read_cr2(void)
+static uintptr_t read_cr2(void)
 {
-    uint32_t v;
+    uintptr_t v;
     asm volatile("mov %%cr2, %0" : "=r"(v));
     return v;
 }
@@ -113,7 +113,7 @@ static int catches(process_t *proc, int sig)
  * (the frame is resumed and signal_deliver calls the handler), or the
  * process ends as sig would and the next process's frame is returned.
  */
-static registers_t *user_fault(registers_t *r, int sig, int code, uint32_t addr)
+static registers_t *user_fault(registers_t *r, int sig, int code, uaddr_t addr)
 {
     process_t *proc = process_current();
 
@@ -132,8 +132,8 @@ static registers_t *user_fault(registers_t *r, int sig, int code, uint32_t addr)
 
 static registers_t *page_fault_handler(registers_t *r)
 {
-    uint32_t addr = read_cr2();
-    uint32_t err = r->err_code;
+    uaddr_t addr = read_cr2();
+    uint32_t err = (uint32_t)r->err_code;
 
     const char *cause  = (err & PF_PRESENT) ? "protection violation" : "page not present";
     const char *access = (err & PF_IFETCH) ? "exec" : (err & PF_WRITE) ? "write" : "read";
@@ -152,7 +152,7 @@ static registers_t *page_fault_handler(registers_t *r)
             kprintf("\n[page fault] pid %u: %s %s at %p (%s%s), eip=%p\n",
                     proc->pid, mode, access, (void *)addr, cause,
                     (err & PF_RSVD) ? ", reserved bit" : "",
-                    (void *)r->eip);
+                    (void *)frame_ip(r));
 
         return user_fault(r, SIGSEGV, (err & PF_PRESENT) ? SEGV_ACCERR : SEGV_MAPERR, addr);
     }
@@ -175,20 +175,21 @@ registers_t *isr_handler(registers_t *r)
         return r;
     }
 
-    const char *name = r->int_no < 32 ? exception_messages[r->int_no] : "Unknown";
+    uint32_t int_no = (uint32_t)r->int_no;
+    const char *name = int_no < 32 ? exception_messages[int_no] : "Unknown";
     process_t *proc = process_current();
 
     /* Any other CPU exception raised by a user process kills only that process. */
     if (from_user_mode(r) && proc && proc->type == PROCESS_USER)
     {
-        int sig = fault_signal(r->int_no);
+        int sig = fault_signal(int_no);
 
         if (!catches(proc, sig))
             kprintf("\n[exception] pid %u: %s (err=%08x) at eip=%p\n",
-                    proc->pid, name, r->err_code, (void *)r->eip);
+                    proc->pid, name, (uint32_t)r->err_code, (void *)frame_ip(r));
 
-        return user_fault(r, sig, fault_code(r->int_no),
-                          sig == SIGSEGV ? 0 : r->eip);
+        return user_fault(r, sig, fault_code(int_no),
+                          sig == SIGSEGV ? 0 : frame_ip(r));
     }
 
     panic_regs(r, "%s", name);

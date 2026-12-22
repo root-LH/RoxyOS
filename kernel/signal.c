@@ -45,11 +45,11 @@ struct rt_sigframe
     uint8_t retcode[8];
 };
 
+/* i386 layouts; the x86-64 kernel gets ia32 compat versions in ROADMAP 64-2. */
+#ifndef __x86_64__
 _Static_assert(sizeof(siginfo_t) == 128, "siginfo_t must match Linux");
+#endif
 _Static_assert(sizeof(struct sigcontext) == 88, "struct sigcontext must match Linux i386");
-
-#define USER_CS 0x1B
-#define USER_DS 0x23
 
 #define EFLAGS_TF 0x00100
 #define EFLAGS_DF 0x00400
@@ -165,7 +165,7 @@ static int setup_frame(process_t *proc, registers_t *f, int sig,
         fpstate = sp;
     }
 
-    uint32_t restorer = (act->flags & SA_RESTORER) ? (uint32_t)act->restorer : 0;
+    uint32_t restorer = (act->flags & SA_RESTORER) ? (uint32_t)(uintptr_t)act->restorer : 0;
 
     if (act->flags & SA_SIGINFO)
     {
@@ -225,9 +225,9 @@ static int setup_frame(process_t *proc, registers_t *f, int sig,
     }
 
     f->useresp = sp;
-    f->eip = (uint32_t)act->handler;
+    frame_set_ip(f, (uint32_t)(uintptr_t)act->handler);     /* ia32: a 32-bit address */
     f->eflags &= ~(EFLAGS_TF | EFLAGS_DF | EFLAGS_RF);
-    f->cs = USER_CS;
+    f->cs = USER32_CS;
     f->ss = f->ds = f->es = USER_DS;
 
     /* The handler runs with sa_mask, and its own signal unless SA_NODEFER. */
@@ -361,7 +361,7 @@ static int restore_context(process_t *proc, registers_t *f, const struct sigcont
     f->eip = sc->eip;
     f->useresp = sc->esp;
     f->eflags = (f->eflags & ~EFLAGS_USER) | (sc->eflags & EFLAGS_USER);
-    f->cs = USER_CS;
+    f->cs = USER32_CS;
     f->ss = USER_DS;
 
     return 0;

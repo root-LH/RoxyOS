@@ -3,10 +3,11 @@
 
 #include "types.h"
 
+/* lgdt/lidt operand: the base is 32 bits on i386, 64 bits in long mode. */
 typedef struct
 {
     uint16_t limit;
-    uint32_t base;
+    uintptr_t base;
 } __attribute__((packed)) gdtr_t;
 
 typedef struct
@@ -22,7 +23,8 @@ typedef struct
 /*
  * Thread-local storage entries (set_thread_area), the same indexes as
  * Linux i386: 6, 7, 8. Each user process has its own three descriptors,
- * written into the GDT when it is switched to.
+ * written into the GDT when it is switched to. The x86-64 GDT keeps them
+ * there for ia32 processes (its 16-byte TSS descriptor sits at 9-10).
  */
 #define GDT_TLS_FIRST 6
 #define GDT_TLS_COUNT 3

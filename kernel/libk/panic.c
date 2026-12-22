@@ -3,7 +3,6 @@
 #include "../include/printk.h"
 #include "../include/vga.h"
 
-#ifndef __x86_64__
 static uintptr_t read_cr2(void)
 {
     uintptr_t v;
@@ -17,6 +16,24 @@ static uintptr_t read_cr3(void)
     asm volatile("mov %%cr3, %0" : "=r"(v));
     return v;
 }
+
+#ifdef __x86_64__
+
+void dump_registers(registers_t *r)
+{
+    kprintf("RAX=%016lx RBX=%016lx RCX=%016lx\n", r->rax, r->rbx, r->rcx);
+    kprintf("RDX=%016lx RSI=%016lx RDI=%016lx\n", r->rdx, r->rsi, r->rdi);
+    kprintf("RBP=%016lx RSP=%016lx R8 =%016lx\n", r->rbp, r->rsp, r->r8);
+    kprintf("R9 =%016lx R10=%016lx R11=%016lx\n", r->r9, r->r10, r->r11);
+    kprintf("R12=%016lx R13=%016lx R14=%016lx\n", r->r12, r->r13, r->r14);
+    kprintf("R15=%016lx RIP=%016lx RFLAGS=%08lx\n", r->r15, r->rip, r->rflags);
+    kprintf("CS=%04lx SS=%04lx DS=%04lx ES=%04lx FS=%04lx GS=%04lx\n",
+            r->cs, r->ss, r->ds, r->es, r->fs, r->gs);
+    kprintf("INT=%lu ERR=%08lx CR2=%016lx CR3=%016lx\n",
+            r->int_no, r->err_code, read_cr2(), read_cr3());
+}
+
+#else
 
 void dump_registers(registers_t *r)
 {
@@ -34,8 +51,9 @@ void dump_registers(registers_t *r)
         kprintf("USER ESP=%08x SS=%04x\n", r->useresp, r->ss);
 
     kprintf("INT=%u ERR=%08x CR2=%08x CR3=%08x\n",
-            r->int_no, r->err_code, (uint32_t)read_cr2(), (uint32_t)read_cr3());
+            r->int_no, r->err_code, read_cr2(), read_cr3());
 }
+
 #endif
 
 static void panic_header(void)
@@ -71,7 +89,6 @@ void panic(const char *fmt, ...)
     halt_forever();
 }
 
-#ifndef __x86_64__
 void panic_regs(registers_t *r, const char *fmt, ...)
 {
     panic_header();
@@ -86,4 +103,3 @@ void panic_regs(registers_t *r, const char *fmt, ...)
 
     halt_forever();
 }
-#endif

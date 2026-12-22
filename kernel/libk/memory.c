@@ -9,8 +9,15 @@
 /* Physical Memory Manager                                             */
 /* ------------------------------------------------------------------ */
 
-/* The PMM only hands out frames that P2V() can reach. */
-#define MAX_FRAMES (KERNEL_PHYS_MAP_SIZE / PAGE_SIZE)
+/*
+ * The PMM only hands out frames that P2V() can reach: below 128MB on i386,
+ * below 4GB on x86-64 (where the direct map is sized from the E820 map).
+ */
+#define MAX_FRAMES (PHYS_MEMORY_LIMIT / PAGE_SIZE)
+
+#ifdef __x86_64__
+phys_addr_t kernel_phys_map_size;
+#endif
 
 /* Low memory (BIOS data, boot code, E820, kernel image, VGA, EBDA). */
 #define LOW_RESERVED_END 0x100000
@@ -22,6 +29,16 @@ static uint32_t total_frames = 0;
 
 static struct e820_entry e820_map[E820_MAX_ENTRIES];
 static uint32_t e820_count = 0;
+
+static void *frame_addr(uint32_t frame)
+{
+    return (void *)((uintptr_t)frame * PAGE_SIZE);    /* frame 0x100000 is 4GB: not 32-bit */
+}
+
+static uint32_t frame_of(void *addr)
+{
+    return (uint32_t)((uintptr_t)addr / PAGE_SIZE);
+}
 
 static void bitmap_set(uint32_t frame) {
     pmm_bitmap[frame / 32] |= (1u << (frame % 32));
@@ -69,8 +86,8 @@ void pmm_init(void)
         uint64_t base = e820_map[i].base_addr;
         uint64_t end  = base + e820_map[i].length;
 
-        if (end > KERNEL_PHYS_MAP_SIZE)
-            end = KERNEL_PHYS_MAP_SIZE;
+        if (end > PHYS_MEMORY_LIMIT)
+            end = PHYS_MEMORY_LIMIT;
 
         if (base >= end)
             continue;
@@ -87,8 +104,13 @@ void pmm_init(void)
 
     total_frames = top_frame;
 
+#ifdef __x86_64__
+    /* paging_init maps physical memory up to the last usable frame (2MB aligned). */
+    kernel_phys_map_size = ((phys_addr_t)top_frame * PAGE_SIZE + 0x1FFFFF) & ~(phys_addr_t)0x1FFFFF;
+#endif
+
     /* Keep low memory and the kernel image (incl. BSS) reserved. */
-    uint32_t reserved_end = V2P(_kernel_end);
+    uint32_t reserved_end = (uint32_t)V2P(_kernel_end);
 
     if (reserved_end < LOW_RESERVED_END)
         reserved_end = LOW_RESERVED_END;
@@ -102,16 +124,21 @@ void pmm_init(void)
 
 static void *pmm_alloc_frame_unlocked(void) {
     for (uint32_t f = 0; f < total_frames; f++) {
+        /* a word of 32 used frames at once */
+        if (f % 32 == 0 && pmm_bitmap[f / 32] == 0xFFFFFFFF) {
+            f += 31;
+            continue;
+        }
         if (!bitmap_test(f)) {
             bitmap_set(f);
-            return (void*)(f * PAGE_SIZE);
+            return frame_addr(f);
         }
     }
     return 0;
 }
 
-static void pmm_free_frame_unlocked(void* frame_addr) {
-    uint32_t frame = (uint32_t)frame_addr / PAGE_SIZE;
+static void pmm_free_frame_unlocked(void* addr) {
+    uint32_t frame = frame_of(addr);
     if (frame < total_frames) {
         bitmap_clear(frame);
     }
@@ -163,7 +190,7 @@ void *pmm_alloc_contig(uint32_t count)
             bitmap_set(i);
 
         irq_restore(flags);
-        return (void *)(first * PAGE_SIZE);
+        return frame_addr(first);
     }
 
     irq_restore(flags);
@@ -183,7 +210,7 @@ void pmm_free_contig(void *first_frame, uint32_t count)
 void *dma_alloc(uint32_t size, uint32_t *phys)
 {
     uint32_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-    uint32_t first = (uint32_t)pmm_alloc_contig(pages);
+    phys_addr_t first = (phys_addr_t)pmm_alloc_contig(pages);
 
     if (!first)
         return 0;
@@ -192,7 +219,9 @@ void *dma_alloc(uint32_t size, uint32_t *phys)
     void *virt = (void *)P2V(first);
 
     memset(virt, 0, pages * PAGE_SIZE);
-    *phys = first;
+
+    /* Devices get 32-bit DMA addresses: every frame is below PHYS_MEMORY_LIMIT (<= 4GB). */
+    *phys = (uint32_t)first;
 
     return virt;
 }
@@ -243,9 +272,18 @@ static uint8_t *heap_ptr = (uint8_t *)KERNEL_HEAP_START;
 static uint8_t *heap_brk = (uint8_t *)KERNEL_HEAP_START;
 static int heap_ready = 0;
 
-static size_t align4(size_t size)
+/* Block sizes are rounded to this; with the header, blocks stay aligned to it. */
+#ifdef __x86_64__
+#define HEAP_ALIGN 16
+#else
+#define HEAP_ALIGN 4
+#endif
+
+_Static_assert(sizeof(block_header_t) % HEAP_ALIGN == 0, "heap header breaks alignment");
+
+static size_t heap_align(size_t size)
 {
-    return (size + 3) & ~3;
+    return (size + HEAP_ALIGN - 1) & ~(size_t)(HEAP_ALIGN - 1);
 }
 
 void heap_init(void)
@@ -319,7 +357,7 @@ static void split_block(block_header_t *header, size_t size)
 {
     size_t remaining = header->size - size;
 
-    if (remaining <= sizeof(block_header_t) + 4)
+    if (remaining <= sizeof(block_header_t) + HEAP_ALIGN)
         return;
 
     block_header_t *new_block =
@@ -365,7 +403,7 @@ static void *kmalloc_unlocked(size_t size)
     if (size == 0 || size > KERNEL_HEAP_MAX)
         return NULL;
 
-    size = align4(size);
+    size = heap_align(size);
 
     block_header_t *header = find_free_block(size);
 

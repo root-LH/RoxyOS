@@ -1,9 +1,9 @@
-#include "../../include/tss.h"
-#include "../../include/string.h"
+#include "../../../include/tss.h"
+#include "../../../include/string.h"
 
 tss_entry_t tss;
 
-void tss_set_kernel_stack(uint32_t stack)
+void tss_set_kernel_stack(uintptr_t stack)
 {
     tss.esp0 = stack;
 }

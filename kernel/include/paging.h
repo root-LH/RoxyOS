@@ -27,8 +27,8 @@ typedef uint64_t pte_t;
 #define PTE_ADDR(e)         ((phys_addr_t)(e) & 0x000FFFFFFFFFF000UL)
 
 /*
- * Two kernel mappings (set up by boot/stage2.asm for 64-0; the kernel
- * builds its own tables in 64-1):
+ * Two kernel mappings (paging_init; boot/stage2.asm maps the same two for
+ * the first 1GB until then):
  *   KERNEL_VIRTUAL_BASE  the kernel image, linked at -2GB (-mcmodel=kernel)
  *   PHYS_MAP_BASE        all physical memory, for P2V (frames, devices)
  * V2P accepts an address in either.
@@ -39,6 +39,16 @@ typedef uint64_t pte_t;
                    ? (uintptr_t)(virt) - KERNEL_VIRTUAL_BASE \
                    : (uintptr_t)(virt) - PHYS_MAP_BASE)
 #define P2V(phys) ((uintptr_t)(phys) + PHYS_MAP_BASE)
+
+/* The kernel half: root entries 256~511, shared by every address space. */
+#define KERNEL_SPACE_START  PHYS_MAP_BASE
+
+/* The PMM manages physical memory below this (ROADMAP 64-5 goes past 4GB). */
+#define PHYS_MEMORY_LIMIT   0x100000000UL
+
+/* How much the direct map covers: up to the end of RAM below the limit (pmm_init). */
+extern phys_addr_t kernel_phys_map_size;
+#define KERNEL_PHYS_MAP_SIZE kernel_phys_map_size
 
 #else
 
@@ -57,10 +67,13 @@ typedef uint32_t pte_t;
 /* Physical memory [0, KERNEL_PHYS_MAP_SIZE) is mapped at KERNEL_VIRTUAL_BASE. */
 #define KERNEL_PHYS_MAP_SIZE (128 * 1024 * 1024)
 
+#define KERNEL_SPACE_START  KERNEL_VIRTUAL_BASE
+#define PHYS_MEMORY_LIMIT   KERNEL_PHYS_MAP_SIZE
+
 #endif
 
-/* First root entry of the kernel half, which every address space shares. */
-#define KERNEL_ROOT_FIRST PT_INDEX(KERNEL_VIRTUAL_BASE, PT_LEVELS - 1)   /* 768 */
+/* First root entry of the kernel half, which every address space shares (768 / 256). */
+#define KERNEL_ROOT_FIRST PT_INDEX(KERNEL_SPACE_START, PT_LEVELS - 1)
 
 /*
  * User address space layout (per process):
@@ -74,7 +87,12 @@ typedef uint32_t pte_t;
  * page fault in user mode, or by the kernel copying to/from it.
  */
 #define USER_SPACE_START   0x00400000
+#ifdef __x86_64__
+/* The i386 layout for now; ROADMAP 64-2 gives ia32 processes the whole 4GB. */
+#define USER_SPACE_END     0xC0000000UL
+#else
 #define USER_SPACE_END     KERNEL_VIRTUAL_BASE
+#endif
 #define USER_STACK_MAX     (8 * 1024 * 1024)
 #define USER_STACK_PAGES   4
 #define USER_STACK_TOP     USER_SPACE_END

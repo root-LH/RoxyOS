@@ -8,11 +8,11 @@
 /* Disables interrupts and returns the previous EFLAGS (for irq_restore). */
 static inline uint32_t irq_save(void)
 {
-    uint32_t flags;
+    uintptr_t flags;    /* pushf pushes a whole stack slot: 32 or 64 bits */
 
     asm volatile("pushf; pop %0; cli" : "=r"(flags) : : "memory");
 
-    return flags;
+    return (uint32_t)flags;     /* IF and the other flags are in the low half */
 }
 
 /* Re-enables interrupts only if they were enabled when flags was saved. */

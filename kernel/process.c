@@ -141,7 +141,7 @@ static process_t *process_alloc(process_type_t type)
 
 /*
  * A kernel thread whose entry function returns lands here: the initial
- * trap frame puts this address where `ret` will pop it (see below).
+ * trap frame puts this address where `ret` will pop it (frame_start_kernel).
  */
 static void kernel_thread_return(void)
 {
@@ -155,20 +155,7 @@ process_t *process_create_kernel(void (*entry)(void))
     if (!proc)
         return 0;
 
-    registers_t *tf = proc->trapframe;
-
-    tf->gs = tf->fs = tf->es = tf->ds = 0x10;
-
-    tf->eip = (uint32_t)entry;
-    tf->cs = 0x08;
-    tf->eflags = 0x202;
-
-    /*
-     * A ring 0 -> ring 0 iret does not pop useresp/ss, so after the
-     * first iret ESP points at the useresp slot. Storing the exit
-     * trampoline there makes it the return address of entry().
-     */
-    tf->useresp = (uint32_t)kernel_thread_return;
+    frame_start_kernel(proc->trapframe, entry, kernel_thread_return);
 
     return proc;
 }
@@ -185,14 +172,10 @@ process_t *process_create_user(pte_t *page_directory,
 
     registers_t *tf = proc->trapframe;
 
-    tf->gs = tf->fs = tf->es = tf->ds = 0x23;
-
     /* First schedule irets straight into ring 3 with this frame. */
-    frame_set_ip(tf, entry);
-    tf->cs = 0x1B;
-    tf->eflags = 0x202;
-    frame_set_user_sp(tf, user_esp);
-    tf->ss = 0x23;
+    frame_start_user(tf, entry, user_esp);
+    tf->cs = USER32_CS;
+    tf->ss = USER_DS;
 
     return proc;
 }
@@ -1767,9 +1750,7 @@ void process_start(process_t *first)
     fpu_switch_to(first);
     gdt_load_tls(first->type == PROCESS_USER ? first->tls : 0);
 
-    tss_set_kernel_stack(
-        (uint32_t)(first->kernel_stack + PROCESS_STACK_SIZE)
-    );
+    tss_set_kernel_stack((uintptr_t)(first->kernel_stack + PROCESS_STACK_SIZE));
 
     process_start_asm(first->trapframe);
 }
@@ -1811,10 +1792,7 @@ registers_t *process_reschedule_from_trap(registers_t *frame)
     /* Before the pop %gs on the way out of this trap reads the descriptor. */
     gdt_load_tls(next->type == PROCESS_USER ? next->tls : 0);
 
-    tss_set_kernel_stack(
-        (uint32_t)(next->kernel_stack +
-                   PROCESS_STACK_SIZE)
-    );
+    tss_set_kernel_stack((uintptr_t)(next->kernel_stack + PROCESS_STACK_SIZE));
 
     return next->trapframe;
 }

@@ -426,7 +426,7 @@ static int e1000_probe(e1000_t *nic, const pci_device_t *pci)
     wr(nic, REG_IMS, ICR_LSC | ICR_RXT0 | ICR_RXDMT0 | ICR_RXO);
 
     klog("[e1000] %s: %02x:%02x.%u BAR0 %p IRQ %u, link %s %u Mb/s\n", dev->name,
-         pci->bus, pci->slot, pci->func, (void *)bar.base, pci->irq_line,
+         pci->bus, pci->slot, pci->func, (void *)(uintptr_t)bar.base, pci->irq_line,
          (dev->flags & NETDEV_RUNNING) ? "up" : "down", dev->speed);
 
     return 0;

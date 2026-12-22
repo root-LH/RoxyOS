@@ -39,6 +39,10 @@ void kernel_main(void)
     if (serial_init() == 0)
         klog("\n[boot] RoxyOS serial log on COM1\n");
 
+#ifdef __x86_64__
+    klog("[boot] x86-64 kernel (long mode)\n");
+#endif
+
     /* CPU */
     gdt_init();
     idt_init();
@@ -67,11 +71,13 @@ void kernel_main(void)
     file_init();
     vfs_init();
 
-    /* TSS */
+    /* TSS (x86-64: gdt_init loaded it already, so the IST stacks work from the first exception) */
+#ifndef __x86_64__
     tss_init();
-    tss_set_kernel_stack((uint32_t)&stack_top);
     gdt_install_tss();
     tss_flush();
+#endif
+    tss_set_kernel_stack((uintptr_t)&stack_top);
 
     scheduler_init();
 

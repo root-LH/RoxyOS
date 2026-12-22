@@ -359,9 +359,9 @@ int file_link_text(file_t *file, char *out, uint32_t size)
 
     /* Pipes and sockets are named by their kernel object, as Linux names them by inode. */
     if (file->type == FILE_PIPE)
-        n = ksnprintf(out, size, "pipe:[%u]", ((uintptr_t)file->pipe >> 4) & 0xFFFFFF);
+        n = ksnprintf(out, size, "pipe:[%u]", (uint32_t)(((uintptr_t)file->pipe >> 4) & 0xFFFFFF));
     else if (file->type == FILE_SOCKET)
-        n = ksnprintf(out, size, "socket:[%u]", ((uintptr_t)file->socket >> 4) & 0xFFFFFF);
+        n = ksnprintf(out, size, "socket:[%u]", (uint32_t)(((uintptr_t)file->socket >> 4) & 0xFFFFFF));
     else
         n = ksnprintf(out, size, "%s", file->path[0] ? file->path : "/");
 

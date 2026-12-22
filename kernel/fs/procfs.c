@@ -465,7 +465,7 @@ static void maps_text(process_t *proc, char *text, uint32_t *len)
         int user = (flags & PAGE_USER) != 0;
         uint32_t start = *len;
 
-        add(text, len, "%08x-%08x %c%c%cp 00000000 00:00 0", addr, end,
+        add(text, len, "%08lx-%08lx %c%c%cp 00000000 00:00 0", (unsigned long)addr, (unsigned long)end,
             user ? 'r' : '-', user && (flags & PAGE_WRITABLE) ? 'w' : '-', user ? 'x' : '-');
 
         if (name[0])
@@ -498,7 +498,7 @@ static int process_text(uint32_t pid, int kind, char *text, uint32_t *len)
     {
         case PID_STAT:
             /* The 52 fields of Linux's /proc/<pid>/stat; what is not kept is 0. */
-            add(text, len, "%u (%s) %c %u %u %u 0 -1 0 0 0 0 0 0 0 0 0 20 0 %d 0 0 %u %u "
+            add(text, len, "%u (%s) %c %u %u %u 0 -1 0 0 0 0 0 0 0 0 0 20 0 %d 0 0 %zu %zu "
                 "4294967295 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d\n",
                 pid, proc->name, state, ppid, proc->pgid, proc->pgid,
                 proc->nr_threads > 0 ? proc->nr_threads : 1, pages * PAGE_SIZE, pages,
@@ -507,7 +507,7 @@ static int process_text(uint32_t pid, int kind, char *text, uint32_t *len)
 
         case PID_STATUS:
             add(text, len, "Name:\t%s\nUmask:\t0%u%u%u\nState:\t%c (%s)\nTgid:\t%u\nPid:\t%u\n"
-                "PPid:\t%u\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t%u kB\nVmRSS:\t%u kB\n"
+                "PPid:\t%u\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t%zu kB\nVmRSS:\t%zu kB\n"
                 "Threads:\t%d\n",
                 proc->name, (proc->umask >> 6) & 7, (proc->umask >> 3) & 7, proc->umask & 7,
                 state, state_name(state), pid, pid, ppid, pages * 4, pages * 4,

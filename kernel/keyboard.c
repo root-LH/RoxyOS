@@ -133,7 +133,7 @@ void keyboard_reboot(void)
     outb(KEYBOARD_STATUS_PORT, 0xFE);
 
     /* Still here: load an empty IDT and fault (triple fault resets). */
-    static const struct { uint16_t limit; uint32_t base; } __attribute__((packed))
+    static const struct { uint16_t limit; uintptr_t base; } __attribute__((packed))
         no_idt = { 0, 0 };
 
     asm volatile("lidt %0; int $3" : : "m"(no_idt));

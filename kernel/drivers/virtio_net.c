@@ -113,7 +113,7 @@ static int vnet_count;
 /* Full barrier: ring updates must be visible before the index, the index before the notify. */
 static inline void barrier(void)
 {
-    asm volatile("lock; addl $0, (%%esp)" : : : "memory");
+    __sync_synchronize();      /* full barrier (lock or / mfence) */
 }
 
 static uint16_t avail_idx(vqueue_t *q)

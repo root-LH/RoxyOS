@@ -9,7 +9,11 @@
  * of the shared kernel half. Mappings are permanent: drivers map their
  * registers once at init.
  */
+#ifdef __x86_64__
+#define MMIO_WINDOW_START 0xFFFFC80000000000UL  /* root entry 400 */
+#else
 #define MMIO_WINDOW_START 0xF0000000
+#endif
 #define MMIO_WINDOW_SIZE  (64 * 1024 * 1024)
 
 /* Device registers: uncached, writable. Returns a kernel pointer to phys, or 0. */

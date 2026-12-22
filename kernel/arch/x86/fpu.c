@@ -31,14 +31,14 @@ static uint32_t mxcsr_mask = 0xFFBF;
 #define FX_MXCSR      24
 #define FX_MXCSR_MASK 28
 
-static uint32_t read_cr0(void)
+static uintptr_t read_cr0(void)
 {
-    uint32_t v;
+    uintptr_t v;
     asm volatile("mov %%cr0, %0" : "=r"(v));
     return v;
 }
 
-static void write_cr0(uint32_t v)
+static void write_cr0(uintptr_t v)
 {
     asm volatile("mov %0, %%cr0" : : "r"(v) : "memory");
 }
@@ -57,7 +57,12 @@ static void save(uint8_t *state)
 {
     if (has_fxsr)
     {
+#ifdef __x86_64__
+        /* 64-bit form: full FPU instruction/data pointers */
+        asm volatile("fxsave64 (%0)" : : "r"(state) : "memory");
+#else
         asm volatile("fxsave (%0)" : : "r"(state) : "memory");
+#endif
     }
     else
     {
@@ -69,7 +74,11 @@ static void save(uint8_t *state)
 static void restore(const uint8_t *state)
 {
     if (has_fxsr)
+#ifdef __x86_64__
+        asm volatile("fxrstor64 (%0)" : : "r"(state) : "memory");
+#else
         asm volatile("fxrstor (%0)" : : "r"(state) : "memory");
+#endif
     else
         asm volatile("frstor (%0)" : : "r"(state) : "memory");
 }
@@ -99,7 +108,7 @@ void fpu_init(void)
 
     if (has_fxsr)
     {
-        uint32_t cr4;
+        uintptr_t cr4;
 
         asm volatile("mov %%cr4, %0" : "=r"(cr4));
         cr4 |= CR4_OSFXSR | (has_sse ? CR4_OSXMMEXCPT : 0);

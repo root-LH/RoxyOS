@@ -8,20 +8,34 @@
  * The paging code below the PT_* macros (paging.h) does not care how many
  * levels there are: walk() goes from the root down to a page entry and
  * next_page() skips whole missing tables. Only paging_init knows the boot
- * layout (i386: one root of 1024 entries, the kernel half pre-filled).
+ * layout (i386: one root of 1024 entries; x86-64: a PML4 with a direct map
+ * of physical memory and the kernel image at -2GB). In both, every root
+ * entry of the kernel half has its table from the start, so a new address
+ * space shares the kernel half by copying those root entries.
  */
 
 /* One level up covers this many bytes per entry. */
 #define PT_SPAN(level) ((uintptr_t)1 << PT_SHIFT(level))
 
 static pte_t kernel_directory[PT_ENTRIES] __attribute__((aligned(4096)));
-/* Maps physical 0~4MB at KERNEL_VIRTUAL_BASE (the first higher-half table). */
-static pte_t low_table[PT_ENTRIES] __attribute__((aligned(4096)));
 
 static pte_t *current_directory = kernel_directory;
 
+#ifdef __x86_64__
+/*
+ * Until paging_init loads kernel_directory we run on boot/stage2.asm's
+ * tables, whose direct map covers only the first 1GB: new tables must
+ * come from there (the PMM hands out the lowest frames first).
+ */
+#define BOOT_MAP_SIZE (1024UL * 1024 * 1024)
+static int on_boot_tables = 1;
+#else
+/* Maps physical 0~4MB at KERNEL_VIRTUAL_BASE (the first higher-half table). */
+static pte_t low_table[PT_ENTRIES] __attribute__((aligned(4096)));
+
 extern void load_page_directory(pte_t *root_phys);
 extern void enable_paging(void);
+#endif
 
 static pte_t *alloc_zeroed_frame(phys_addr_t *phys_out)
 {
@@ -32,6 +46,11 @@ static pte_t *alloc_zeroed_frame(phys_addr_t *phys_out)
 
     if (phys >= KERNEL_PHYS_MAP_SIZE)
         panic("vmm: frame %p outside kernel physical map", (void *)phys);
+
+#ifdef __x86_64__
+    if (on_boot_tables && phys >= BOOT_MAP_SIZE)
+        panic("vmm: early page table at %p is not mapped yet", (void *)phys);
+#endif
 
     pte_t *virt = (pte_t *)P2V(phys);
     memset(virt, 0, PAGE_SIZE);
@@ -75,7 +94,8 @@ static void flush_if_live(pte_t *pd, uintptr_t virt)
  * The page entry for virt in pd, or 0 if a table on the way is missing.
  * create: missing tables are made (0 if memory runs out), with the user
  * bit when flags has it; tables keep the widest rights, the page entry
- * decides per page. The kernel half's tables all exist (paging_init).
+ * decides per page. The kernel half's root entries all exist (paging_init);
+ * tables below them may be added, as every address space shares them.
  */
 static pte_t *walk(pte_t *pd, uintptr_t virt, int create, uint32_t flags)
 {
@@ -90,8 +110,8 @@ static pte_t *walk(pte_t *pd, uintptr_t virt, int create, uint32_t flags)
             if (!create)
                 return 0;
 
-            if (is_kernel_half(virt))
-                panic("vmm: missing kernel page table for %p", (void *)virt);
+            if (level == PT_LEVELS - 1 && is_kernel_half(virt))
+                panic("vmm: missing kernel root entry for %p", (void *)virt);
 
             phys_addr_t phys;
 
@@ -148,6 +168,55 @@ static pte_t *next_page(pte_t *pd, uintptr_t *va, uintptr_t end)
 
     return 0;
 }
+
+#ifdef __x86_64__
+
+extern uint8_t _kernel_end[];
+
+static void map_kernel_range(uintptr_t virt, phys_addr_t phys, phys_addr_t end)
+{
+    for (; phys < end; phys += PAGE_SIZE, virt += PAGE_SIZE)
+        if (vmm_map(kernel_directory, virt, phys, PAGE_WRITABLE) != 0)
+            panic("paging_init: out of memory for kernel page tables");
+}
+
+void paging_init(void)
+{
+    /* No identity mapping: the user half (root entries 0~255) starts empty. */
+    memset(kernel_directory, 0, sizeof(kernel_directory));
+
+    for (uint32_t i = KERNEL_ROOT_FIRST; i < PT_ENTRIES; i++)
+    {
+        phys_addr_t table_phys;
+
+        if (!alloc_zeroed_frame(&table_phys))
+            panic("paging_init: out of memory for kernel page tables");
+
+        kernel_directory[i] = table_phys | PAGE_PRESENT | PAGE_WRITABLE;
+    }
+
+    /* Physical memory up to the end of RAM at PHYS_MAP_BASE (P2V), 4KB pages. */
+    map_kernel_range(PHYS_MAP_BASE, 0, KERNEL_PHYS_MAP_SIZE);
+
+    /* The kernel image (and the low memory below it) at -2GB, where it is linked. */
+    map_kernel_range(KERNEL_VIRTUAL_BASE, 0, PAGE_ALIGN_UP(V2P(_kernel_end)));
+
+    load_cr3(kernel_directory);
+    current_directory = kernel_directory;
+    on_boot_tables = 0;
+
+    /* WP: the kernel too faults on a read-only page (see enable_paging on i386). */
+    uintptr_t cr0;
+    asm volatile("mov %%cr0, %0" : "=r"(cr0));
+    asm volatile("mov %0, %%cr0" : : "r"(cr0 | 0x10000) : "memory");
+
+    printk("Paging enabled successfully!\n");
+    klog("[vmm] 4-level paging: %lu MB physical at %p, kernel at %p\n",
+         (unsigned long)(KERNEL_PHYS_MAP_SIZE >> 20), (void *)PHYS_MAP_BASE,
+         (void *)KERNEL_VIRTUAL_BASE);
+}
+
+#else
 
 void paging_init(void)
 {
@@ -216,6 +285,8 @@ void paging_init(void)
     klog("[vmm] kernel maps %u MB physical at %p\n",
          KERNEL_PHYS_MAP_SIZE / (1024 * 1024), (void *)KERNEL_VIRTUAL_BASE);
 }
+
+#endif
 
 pte_t *vmm_kernel_directory(void)
 {

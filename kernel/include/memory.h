@@ -5,7 +5,11 @@
 #include "types.h"
 
 /* Kernel heap: virtual, in the shared kernel half (see paging.h). */
+#ifdef __x86_64__
+#define KERNEL_HEAP_START   0xFFFFC00000000000UL    /* root entry 384 */
+#else
 #define KERNEL_HEAP_START   0xD0000000
+#endif
 #define KERNEL_HEAP_MAX     (256 * 1024 * 1024)
 #define KERNEL_HEAP_INITIAL (64 * 1024)
 

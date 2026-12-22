@@ -1,6 +1,6 @@
-#include "../../include/gdt.h"
-#include "../../include/tss.h"
-#include "../../include/string.h"
+#include "../../../include/gdt.h"
+#include "../../../include/tss.h"
+#include "../../../include/string.h"
 
 #define TSS_GDT_INDEX 5
 #define GDT_ENTRIES   (GDT_TLS_FIRST + GDT_TLS_COUNT)

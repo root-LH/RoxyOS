@@ -315,8 +315,8 @@ static long vector_io(syscall_args_t *a, int writing)
         if (iov.iov_len > 0x7FFFFFFFu - (uint32_t)total)
             return total ? total : -EINVAL;
 
-        int32_t n = writing ? do_write((int)a->a0, (uint32_t)iov.iov_base, iov.iov_len, 0)
-                            : do_read((int)a->a0, (uint32_t)iov.iov_base, iov.iov_len, 0);
+        int32_t n = writing ? do_write((int)a->a0, (uaddr_t)iov.iov_base, iov.iov_len, 0)
+                            : do_read((int)a->a0, (uaddr_t)iov.iov_base, iov.iov_len, 0);
 
         if (n < 0)
             return total ? total : n;
@@ -1977,16 +1977,19 @@ static long sys_sockinfo(syscall_args_t *a)
 
 /* ---- Linux compatibility (ROADMAP 10 L2): what static busybox / musl programs call ---- */
 
+/* i386 layouts; the x86-64 kernel gets ia32 compat versions in ROADMAP 64-2. */
+#ifndef __x86_64__
 _Static_assert(sizeof(struct stat64) == 96, "struct stat64 must match Linux i386");
 _Static_assert(__builtin_offsetof(struct stat64, st_size) == 44 &&
                __builtin_offsetof(struct stat64, st_ino) == 88,
                "struct stat64 must match Linux i386");
+_Static_assert(sizeof(struct linux_rusage) == 72, "struct rusage must match Linux i386");
+_Static_assert(sizeof(struct k_sigaction) == 20, "struct k_sigaction must match Linux i386");
+#endif
 _Static_assert(sizeof(struct statx) == 256 &&
                __builtin_offsetof(struct statx, stx_mtime) == 112 &&
                __builtin_offsetof(struct statx, stx_dev_minor) == 140,
                "struct statx must match Linux");
-_Static_assert(sizeof(struct linux_rusage) == 72, "struct rusage must match Linux i386");
-_Static_assert(sizeof(struct k_sigaction) == 20, "struct k_sigaction must match Linux i386");
 
 static void stat_to_stat64(const struct stat *st, struct stat64 *out)
 {

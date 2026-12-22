@@ -3,9 +3,10 @@
 #include "include/cpu.h"
 #include "include/printk.h"
 
-static uint32_t window_next = MMIO_WINDOW_START;
+static uintptr_t window_next = MMIO_WINDOW_START;
 
-static uint32_t map_range(uint32_t phys, uint32_t len, uint32_t flags)
+/* Device and firmware addresses are below 4GB (32-bit PCI BARs, ACPI tables). */
+static uintptr_t map_range(uint32_t phys, uint32_t len, uint32_t flags)
 {
     if (len == 0 || phys + len < phys)
         return 0;
@@ -19,11 +20,11 @@ static uint32_t map_range(uint32_t phys, uint32_t len, uint32_t flags)
     if (pages > (MMIO_WINDOW_START + MMIO_WINDOW_SIZE - window_next) / 4096)
     {
         irq_restore(irq_flags);
-        klog("[mmio] window full, cannot map %p (+%u)\n", (void *)phys, len);
+        klog("[mmio] window full, cannot map %p (+%u)\n", (void *)(uintptr_t)phys, len);
         return 0;
     }
 
-    uint32_t virt = window_next;
+    uintptr_t virt = window_next;
     window_next += pages * 4096;
 
     irq_restore(irq_flags);
@@ -47,5 +48,5 @@ const void *ioremap_ro(uint32_t phys, uint32_t len)
 
 uint32_t mmio_window_used(void)
 {
-    return window_next - MMIO_WINDOW_START;
+    return (uint32_t)(window_next - MMIO_WINDOW_START);
 }

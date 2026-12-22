@@ -540,6 +540,13 @@ static int elf_load(const char *name, const exec_args_t *args, elf_image_t *out)
     if (resolve_program(name, path) != 0)
         return -ENAMETOOLONG;
 
+#ifdef __x86_64__
+    /* Every program is i386 for now: it needs the ia32 compat mode (ROADMAP 64-2). */
+    (void)args; (void)out; (void)image; (void)size; (void)result;
+    klog("[elf] %s: user programs need the ia32 compat mode (not yet on x86-64)\n", path);
+    return -ENOEXEC;
+#endif
+
     if ((result = vfs_read_all(path, &image, &size)) != 0)
         return result;
 

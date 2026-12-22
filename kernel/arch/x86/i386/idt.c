@@ -1,5 +1,5 @@
-#include "../../include/idt.h"
-#include "../../include/vga.h"
+#include "../../../include/idt.h"
+#include "../../../include/vga.h"
 
 extern void isr0();
 extern void isr1();
@@ -44,7 +44,7 @@ static struct idt_ptr idtr;
 
 void idt_set_gate(
     uint8_t num,
-    uint32_t base,
+    uintptr_t base,
     uint16_t sel,
     uint8_t flags)
 {

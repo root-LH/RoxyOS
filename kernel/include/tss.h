@@ -3,6 +3,32 @@
 
 #include "types.h"
 
+#ifdef __x86_64__
+
+/*
+ * The 64-bit TSS holds no registers: the stack for entering ring 0 (rsp0)
+ * and the interrupt stacks (IST) that some exceptions always switch to.
+ */
+typedef struct
+{
+    uint32_t reserved0;
+    uint64_t rsp0;
+    uint64_t rsp1;
+    uint64_t rsp2;
+    uint64_t reserved1;
+    uint64_t ist[7];            /* IST1 ~ IST7 */
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;
+} __attribute__((packed)) tss_entry_t;
+
+/* IST slots (1-based, as in an IDT gate). */
+#define IST_DOUBLE_FAULT 1
+#define IST_NMI          2
+#define IST_MACHINE_CHECK 3
+
+#else
+
 typedef struct
 {
     uint32_t prev_tss;
@@ -42,10 +68,13 @@ typedef struct
 
 } __attribute__((packed)) tss_entry_t;
 
+#endif
+
 extern tss_entry_t tss;
 
 void tss_init(void);
-void tss_set_kernel_stack(uint32_t stack);
+/* The kernel stack the CPU switches to when an interrupt arrives in ring 3. */
+void tss_set_kernel_stack(uintptr_t stack);
 void tss_flush(void);
 
 #endif

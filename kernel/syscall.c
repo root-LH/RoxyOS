@@ -1977,15 +1977,13 @@ static long sys_sockinfo(syscall_args_t *a)
 
 /* ---- Linux compatibility (ROADMAP 10 L2): what static busybox / musl programs call ---- */
 
-/* i386 layouts; the x86-64 kernel gets ia32 compat versions in ROADMAP 64-2. */
-#ifndef __x86_64__
+/* Linux i386 layouts, in both kernels (the x86-64 one serves ia32 processes: uapi/abi.h). */
 _Static_assert(sizeof(struct stat64) == 96, "struct stat64 must match Linux i386");
 _Static_assert(__builtin_offsetof(struct stat64, st_size) == 44 &&
                __builtin_offsetof(struct stat64, st_ino) == 88,
                "struct stat64 must match Linux i386");
 _Static_assert(sizeof(struct linux_rusage) == 72, "struct rusage must match Linux i386");
 _Static_assert(sizeof(struct k_sigaction) == 20, "struct k_sigaction must match Linux i386");
-#endif
 _Static_assert(sizeof(struct statx) == 256 &&
                __builtin_offsetof(struct statx, stx_mtime) == 112 &&
                __builtin_offsetof(struct statx, stx_dev_minor) == 140,

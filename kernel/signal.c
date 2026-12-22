@@ -45,10 +45,7 @@ struct rt_sigframe
     uint8_t retcode[8];
 };
 
-/* i386 layouts; the x86-64 kernel gets ia32 compat versions in ROADMAP 64-2. */
-#ifndef __x86_64__
 _Static_assert(sizeof(siginfo_t) == 128, "siginfo_t must match Linux");
-#endif
 _Static_assert(sizeof(struct sigcontext) == 88, "struct sigcontext must match Linux i386");
 
 #define EFLAGS_TF 0x00100
@@ -72,7 +69,7 @@ static int on_altstack(const process_t *proc, uaddr_t sp)
 
 void signal_get_altstack(const process_t *proc, uaddr_t sp, stack_t *out)
 {
-    out->ss_sp = (void *)proc->ss_sp;
+    out->ss_sp = (__abi_uptr)proc->ss_sp;
     out->ss_size = proc->ss_size;
     out->ss_flags = !proc->ss_size ? SS_DISABLE
                   : (int)((on_altstack(proc, sp) ? SS_ONSTACK : 0) | proc->ss_flags);

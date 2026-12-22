@@ -28,7 +28,8 @@ COMMON_CFLAGS = -ffreestanding \
 
 # -g: kernel.elf에 디버그 정보 (디스크에는 --strip-all한 kernel-boot.elf가 들어가므로 크기 영향 없음)
 # -mgeneral-regs-only: 커널은 FPU/SSE를 쓰지 않음 (유저 FPU 레지스터는 지연 전환, kernel/include/fpu.h)
-CFLAGS  = $(BASE_CFLAGS) -g -mgeneral-regs-only
+# -D__KERNEL__: uapi/abi.h gives the x86-64 kernel the ia32 widths of the ABI structures
+CFLAGS  = $(BASE_CFLAGS) -g -mgeneral-regs-only -D__KERNEL__
 LDFLAGS = -m elf_i386 -T kernel/arch/x86/i386/linker.ld
 
 # ---- Kernel ----
@@ -51,7 +52,7 @@ KERNEL64_C    := $(sort $(shell find kernel -name '*.c' ! -path '$(KERNEL_ARCH32
 KERNEL64_ASM  := $(sort $(shell find kernel -name '*.asm' ! -path '$(KERNEL_ARCH32)/*' ! -path $(KERNEL_ARCH64)/entry.asm))
 KERNEL64_ENTRY = $(KERNEL64_BUILD)/$(KERNEL_ARCH64)/entry.asm.o
 KERNEL64_OBJS := $(KERNEL64_ENTRY) $(patsubst %,$(KERNEL64_BUILD)/%.o,$(KERNEL64_C) $(KERNEL64_ASM))
-CFLAGS64       = -m64 $(COMMON_CFLAGS) -g -mgeneral-regs-only -mcmodel=kernel -mno-red-zone
+CFLAGS64       = -m64 $(COMMON_CFLAGS) -g -mgeneral-regs-only -mcmodel=kernel -mno-red-zone -D__KERNEL__
 LDFLAGS64      = -m elf_x86_64 -z max-page-size=0x1000 -z noexecstack --no-warn-rwx-segments \
                  -T $(KERNEL_ARCH64)/linker.ld
 

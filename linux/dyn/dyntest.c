@@ -104,8 +104,10 @@ int main(int argc, char **argv)
     (void)argv;
 
     unsigned long base = getauxval(AT_BASE);
+    int on_stack;
 
-    check("AT_BASE: ld.so in the mmap area", base >= 0x40000000 && base < 0xC0000000);
+    /* The mmap area runs from 1GB up to below the stack (its top: 3GB on i386, near 4GB on x86-64). */
+    check("AT_BASE: ld.so in the mmap area", base >= 0x40000000 && base < (unsigned long)&on_stack);
     check("AT_ENTRY is the program's _start", getauxval(AT_ENTRY) == (unsigned long)_start);
 
     Elf32_Phdr *ph = (Elf32_Phdr *)getauxval(AT_PHDR);

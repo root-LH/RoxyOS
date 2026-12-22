@@ -918,7 +918,7 @@ void process_fill_siginfo(siginfo_t *info, int sig, const sig_source_t *src)
     }
     else if (is_fault_signal(sig) && src->code > 0)
     {
-        info->si_addr = (void *)src->addr;
+        info->si_addr = (__abi_uptr)src->addr;
     }
     else
     {

@@ -102,7 +102,7 @@ static int fault_code(uint32_t int_no)
 /* Whether proc has a handler for sig that it does not block (the fault is then not reported). */
 static int catches(process_t *proc, int sig)
 {
-    void (*handler)(int) = G(proc)->sig_actions[sig].handler;
+    __abi_sighandler handler = G(proc)->sig_actions[sig].handler;
 
     return handler != SIG_DFL && handler != SIG_IGN &&
            !(proc->sig_mask & SIGBIT(sig));

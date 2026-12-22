@@ -689,6 +689,26 @@ static int slurp(const char *path, char *buf, int size)
     return len;
 }
 
+/* Is addr inside the "start-end rwxp ... [stack]" line of a maps text? */
+static int stack_line_holds(const char *maps, unsigned long addr)
+{
+    for (const char *line = maps; *line; )
+    {
+        const char *end = strchr(line, '\n');
+        unsigned long lo, hi;
+
+        if (!end)
+            break;
+
+        if (end - line > 7 && !strncmp(end - 7, "[stack]", 7) && sscanf(line, "%lx-%lx", &lo, &hi) == 2)
+            return lo <= addr && addr < hi;
+
+        line = end + 1;
+    }
+
+    return 0;
+}
+
 static int link_is(const char *path, const char *want)
 {
     char buf[128];
@@ -757,7 +777,7 @@ static void proc_files(void)
     check("stat /proc/self/cwd: a directory", stat("/proc/self/cwd", &a) == 0 && S_ISDIR(a.st_mode));
     chdir("/");
 
-    /* maps: our image, the stack, an mmap at a known place, PROT_NONE. */
+    /* maps: our image, the stack (its top: 3GB on i386, near 4GB on x86-64), an mmap, PROT_NONE. */
     char *m = mmap((void *)0x50000000, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 
     mprotect(m + 4096, 4096, PROT_NONE);
@@ -765,7 +785,7 @@ static void proc_files(void)
 
     check("/proc/self/maps: the program", len > 0 && strstr(buf, "r-xp 00000000 00:00 0") &&
           strstr(buf, " /linux/l7test\n"));
-    check("  [stack] ends at 0xc0000000", strstr(buf, "-c0000000 rwxp") && strstr(buf, "[stack]\n"));
+    check("  [stack] holds this frame", stack_line_holds(buf, (unsigned long)&len));
     check("  the mmap, split by PROT_NONE", strstr(buf, "50000000-50001000 rwxp") &&
           strstr(buf, "50001000-50002000 ---p") && strstr(buf, "50002000-50003000 rwxp"));
     munmap(m, 3 * 4096);

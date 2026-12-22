@@ -15,6 +15,29 @@
 #include "sysnum.h"   /* SYS_* numbers (Linux i386 where Linux has the call) */
 
 /*
+ * Fields whose width is the ABI's, not the compiler's. User programs are
+ * i386: long and pointers are 32 bits, and they see these as plain long,
+ * unsigned long and pointer types. The x86-64 kernel (__KERNEL__) builds
+ * the same structures with those ia32 widths, because what an ia32
+ * process reads and writes is the only user ABI it serves so far (ROADMAP
+ * 64-2); a pointer is then a 32-bit user address. 64-3 adds the x86-64
+ * layouts beside these.
+ */
+#if defined(__KERNEL__) && defined(__x86_64__)
+typedef int             __abi_long;
+typedef unsigned int    __abi_ulong;
+typedef unsigned int    __abi_uptr;         /* any user pointer */
+typedef unsigned int    __abi_sighandler;
+typedef unsigned int    __abi_sigrestorer;
+#else
+typedef long            __abi_long;
+typedef unsigned long   __abi_ulong;
+typedef void           *__abi_uptr;
+typedef void          (*__abi_sighandler)(int);
+typedef void          (*__abi_sigrestorer)(void);
+#endif
+
+/*
  * Error codes (errno). Numbered as on Linux so ported code that prints
  * or compares them behaves the same. A system call fails with -E*.
  */
@@ -188,24 +211,24 @@ struct pollfd
 
 struct stat
 {
-    unsigned long  st_dev;          /* which mounted file system (0 = pipe, socket) */
-    unsigned long  st_ino;
+    __abi_ulong    st_dev;          /* which mounted file system (0 = pipe, socket) */
+    __abi_ulong    st_ino;
     unsigned short st_mode;         /* S_IF* | permission bits */
     unsigned short st_nlink;
     unsigned short st_uid;
     unsigned short st_gid;
-    unsigned long  st_rdev;
-    unsigned long  st_size;
-    unsigned long  st_blksize;      /* preferred I/O size */
-    unsigned long  st_blocks;       /* 512-byte units */
-    long           st_atime;        /* = st_mtime: access times are not kept */
-    unsigned long  st_atime_nsec;
-    long           st_mtime;        /* contents last changed */
-    unsigned long  st_mtime_nsec;
-    long           st_ctime;        /* contents or inode last changed */
-    unsigned long  st_ctime_nsec;
-    unsigned long  __unused4;
-    unsigned long  __unused5;
+    __abi_ulong    st_rdev;
+    __abi_ulong    st_size;
+    __abi_ulong    st_blksize;      /* preferred I/O size */
+    __abi_ulong    st_blocks;       /* 512-byte units */
+    __abi_long     st_atime;        /* = st_mtime: access times are not kept */
+    __abi_ulong    st_atime_nsec;
+    __abi_long     st_mtime;        /* contents last changed */
+    __abi_ulong    st_mtime_nsec;
+    __abi_long     st_ctime;        /* contents or inode last changed */
+    __abi_ulong    st_ctime_nsec;
+    __abi_ulong    __unused4;
+    __abi_ulong    __unused5;
 };
 
 /*
@@ -217,22 +240,22 @@ struct stat64
 {
     unsigned long long st_dev;
     unsigned char      __pad0[4];
-    unsigned long      __st_ino;    /* low 32 bits of st_ino */
+    __abi_ulong        __st_ino;    /* low 32 bits of st_ino */
     unsigned int       st_mode;
     unsigned int       st_nlink;
-    unsigned long      st_uid;
-    unsigned long      st_gid;
+    __abi_ulong        st_uid;
+    __abi_ulong        st_gid;
     unsigned long long st_rdev;
     unsigned char      __pad3[4];
     long long          st_size;
-    unsigned long      st_blksize;
+    __abi_ulong        st_blksize;
     unsigned long long st_blocks;
-    unsigned long      st_atime;
-    unsigned long      st_atime_nsec;
-    unsigned long      st_mtime;
-    unsigned long      st_mtime_nsec;
-    unsigned long      st_ctime;
-    unsigned long      st_ctime_nsec;
+    __abi_ulong        st_atime;
+    __abi_ulong        st_atime_nsec;
+    __abi_ulong        st_mtime;
+    __abi_ulong        st_mtime_nsec;
+    __abi_ulong        st_ctime;
+    __abi_ulong        st_ctime_nsec;
     unsigned long long st_ino;
 } __attribute__((packed, aligned(4)));
 
@@ -286,8 +309,8 @@ struct statx
 /* The time types of the system calls: 32-bit (old calls) and 64-bit (the *_time64 ones). */
 struct linux_timespec
 {
-    long tv_sec;
-    long tv_nsec;
+    __abi_long tv_sec;
+    __abi_long tv_nsec;
 };
 
 struct linux_timespec64
@@ -298,8 +321,8 @@ struct linux_timespec64
 
 struct linux_timeval
 {
-    long tv_sec;
-    long tv_usec;
+    __abi_long tv_sec;
+    __abi_long tv_usec;
 };
 
 /* prctl() options */
@@ -313,18 +336,18 @@ struct linux_timeval
 /* sysinfo(): Linux i386 layout (64 bytes). Sizes in mem_unit bytes. */
 struct linux_sysinfo
 {
-    long uptime;                /* seconds since boot */
-    unsigned long loads[3];     /* 1, 5, 15 minute load averages << 16 */
-    unsigned long totalram;
-    unsigned long freeram;
-    unsigned long sharedram;
-    unsigned long bufferram;
-    unsigned long totalswap;
-    unsigned long freeswap;
+    __abi_long uptime;                /* seconds since boot */
+    __abi_ulong loads[3];     /* 1, 5, 15 minute load averages << 16 */
+    __abi_ulong totalram;
+    __abi_ulong freeram;
+    __abi_ulong sharedram;
+    __abi_ulong bufferram;
+    __abi_ulong totalswap;
+    __abi_ulong freeswap;
     unsigned short procs;
     unsigned short pad;
-    unsigned long totalhigh;
-    unsigned long freehigh;
+    __abi_ulong totalhigh;
+    __abi_ulong freehigh;
     unsigned int mem_unit;
     char reserved[8];
 };
@@ -341,7 +364,7 @@ struct linux_rusage
 {
     struct linux_timeval ru_utime;
     struct linux_timeval ru_stime;
-    long ru_other[14];          /* ru_maxrss ... ru_nivcsw */
+    __abi_long ru_other[14];          /* ru_maxrss ... ru_nivcsw */
 };
 
 /* uname() */
@@ -413,7 +436,7 @@ struct linux_dirent64
 /* readv()/writev(): one buffer. At most IOV_MAX of them per call. */
 struct iovec
 {
-    void *iov_base;
+    __abi_uptr iov_base;
     unsigned int iov_len;
 };
 
@@ -628,14 +651,14 @@ struct user_desc
  */
 struct robust_list
 {
-    struct robust_list *next;   /* bit 0: a PI futex */
+    __abi_uptr next;            /* struct robust_list *; bit 0: a PI futex */
 };
 
 struct robust_list_head
 {
     struct robust_list list;
-    long futex_offset;
-    struct robust_list *list_op_pending;
+    __abi_long futex_offset;
+    __abi_uptr list_op_pending; /* struct robust_list * */
 };
 
 #define FUTEX_WAITERS    0x80000000
@@ -731,8 +754,8 @@ struct robust_list_head
  * fork copies handlers, mask and SIG_IGN; exec keeps the mask and SIG_IGN
  * and resets handlers to SIG_DFL. Pending signals survive exec, not fork.
  */
-#define SIG_DFL ((void (*)(int))0)
-#define SIG_IGN ((void (*)(int))1)
+#define SIG_DFL ((__abi_sighandler)0)
+#define SIG_IGN ((__abi_sighandler)1)
 
 #define SIG_BLOCK   0
 #define SIG_UNBLOCK 1
@@ -749,9 +772,9 @@ struct robust_list_head
 
 struct k_sigaction
 {
-    void (*handler)(int);
-    unsigned long flags;            /* SA_* */
-    void (*restorer)(void);
+    __abi_sighandler handler;
+    __abi_ulong flags;              /* SA_* */
+    __abi_sigrestorer restorer;
     unsigned int mask[2];
 };
 
@@ -782,9 +805,9 @@ typedef struct
     {
         int _pad[29];
         struct { int pid; unsigned int uid; } _kill;
-        struct { int pid; unsigned int uid; union { int sival_int; void *sival_ptr; } value; } _rt;
-        struct { int pid; unsigned int uid; int status; long utime, stime; } _chld;
-        struct { void *addr; } _fault;
+        struct { int pid; unsigned int uid; union { int sival_int; __abi_uptr sival_ptr; } value; } _rt;
+        struct { int pid; unsigned int uid; int status; __abi_long utime, stime; } _chld;
+        struct { __abi_uptr addr; } _fault;
     } _sifields;
 } siginfo_t;
 
@@ -819,7 +842,7 @@ struct sigcontext
  */
 typedef struct
 {
-    void *ss_sp;
+    __abi_uptr ss_sp;
     int ss_flags;           /* SS_ONSTACK (read only), SS_DISABLE */
     unsigned int ss_size;
 } stack_t;
@@ -833,8 +856,8 @@ typedef struct
 /* The third argument of a SA_SIGINFO handler (Linux i386 struct ucontext). */
 struct ucontext_k
 {
-    unsigned long uc_flags;
-    struct ucontext_k *uc_link;
+    __abi_ulong uc_flags;
+    __abi_uptr uc_link;     /* struct ucontext_k * */
     stack_t uc_stack;       /* the sigaltstack when the signal came; rt_sigreturn puts it back */
     struct sigcontext uc_mcontext;
     unsigned int uc_sigmask[2];     /* the mask before the handler (restored by rt_sigreturn) */

@@ -80,7 +80,7 @@ typedef uint32_t pte_t;
  *   [USER_SPACE_START, ...)                ELF segments, then the sbrk heap
  *   [USER_STACK_BOTTOM, USER_SPACE_END)    user stack area (USER_STACK_MAX)
  * 0~4MB is left unmapped so NULL pointer accesses fault.
- * Kernel half: 0xC0000000~ physical map, KERNEL_HEAP_START (memory.h) heap.
+ * Kernel half: KERNEL_SPACE_START~ physical map, KERNEL_HEAP_START (memory.h) heap.
  *
  * Only the top USER_STACK_PAGES of the stack are mapped by exec. The rest
  * of the area is mapped a zeroed page at a time when first touched: by a
@@ -88,8 +88,12 @@ typedef uint32_t pte_t;
  */
 #define USER_SPACE_START   0x00400000
 #ifdef __x86_64__
-/* The i386 layout for now; ROADMAP 64-2 gives ia32 processes the whole 4GB. */
-#define USER_SPACE_END     0xC0000000UL
+/*
+ * An ia32 process has (almost) all of 4GB: the kernel lives above it. It
+ * stops two pages short of 4GB as on Linux (TASK_SIZE of an ia32 task), so
+ * no user address is near the -4095..-1 range of system call errors.
+ */
+#define USER_SPACE_END     0xFFFFE000UL
 #else
 #define USER_SPACE_END     KERNEL_VIRTUAL_BASE
 #endif

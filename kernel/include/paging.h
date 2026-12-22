@@ -16,6 +16,32 @@
  * the root. Code outside paging.c sees only the root (pte_t *, "the
  * address space") and the PAGE_* bits of a page entry.
  */
+#ifdef __x86_64__
+
+typedef uint64_t pte_t;
+
+#define PT_LEVELS   4
+#define PT_ENTRIES  512
+#define PT_SHIFT(level)     (12 + 9 * (level))
+#define PT_INDEX(v, level)  (((uintptr_t)(v) >> PT_SHIFT(level)) & (PT_ENTRIES - 1))
+#define PTE_ADDR(e)         ((phys_addr_t)(e) & 0x000FFFFFFFFFF000UL)
+
+/*
+ * Two kernel mappings (set up by boot/stage2.asm for 64-0; the kernel
+ * builds its own tables in 64-1):
+ *   KERNEL_VIRTUAL_BASE  the kernel image, linked at -2GB (-mcmodel=kernel)
+ *   PHYS_MAP_BASE        all physical memory, for P2V (frames, devices)
+ * V2P accepts an address in either.
+ */
+#define KERNEL_VIRTUAL_BASE 0xFFFFFFFF80000000UL
+#define PHYS_MAP_BASE       0xFFFF800000000000UL
+#define V2P(virt) ((uintptr_t)(virt) >= KERNEL_VIRTUAL_BASE \
+                   ? (uintptr_t)(virt) - KERNEL_VIRTUAL_BASE \
+                   : (uintptr_t)(virt) - PHYS_MAP_BASE)
+#define P2V(phys) ((uintptr_t)(phys) + PHYS_MAP_BASE)
+
+#else
+
 typedef uint32_t pte_t;
 
 #define PT_LEVELS   2
@@ -30,6 +56,8 @@ typedef uint32_t pte_t;
 
 /* Physical memory [0, KERNEL_PHYS_MAP_SIZE) is mapped at KERNEL_VIRTUAL_BASE. */
 #define KERNEL_PHYS_MAP_SIZE (128 * 1024 * 1024)
+
+#endif
 
 /* First root entry of the kernel half, which every address space shares. */
 #define KERNEL_ROOT_FIRST PT_INDEX(KERNEL_VIRTUAL_BASE, PT_LEVELS - 1)   /* 768 */

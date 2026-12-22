@@ -14,8 +14,8 @@ BUILD = build
 IMG_SIZE = 64M
 
 # 커널/유저 공통. -MMD -MP: 헤더 의존성을 .d 파일로 생성
-BASE_CFLAGS = -m32 \
-              -ffreestanding \
+BASE_CFLAGS = -m32 $(COMMON_CFLAGS)
+COMMON_CFLAGS = -ffreestanding \
               -fno-pie \
               -fno-stack-protector \
               -fno-builtin \
@@ -26,18 +26,37 @@ BASE_CFLAGS = -m32 \
               -Wall -Wextra \
               -MMD -MP
 
-# -g: kernel.elf에 디버그 정보 (kernel.bin은 objcopy로 빠지므로 크기 영향 없음)
+# -g: kernel.elf에 디버그 정보 (디스크에는 --strip-all한 kernel-boot.elf가 들어가므로 크기 영향 없음)
 # -mgeneral-regs-only: 커널은 FPU/SSE를 쓰지 않음 (유저 FPU 레지스터는 지연 전환, kernel/include/fpu.h)
 CFLAGS  = $(BASE_CFLAGS) -g -mgeneral-regs-only
 LDFLAGS = -m elf_i386 -T kernel/linker.ld
 
 # ---- Kernel ----
-# kernel/ 아래 .c/.asm을 전부 빌드. entry.asm은 _start가 맨 앞에 와야 하므로 따로 처리.
+# kernel/ 아래 .c/.asm을 전부 빌드 (x86-64 전용인 kernel/arch/x86_64는 빼고).
+# entry.asm은 _start가 맨 앞에 와야 하므로 따로 처리.
 # 같은 이름의 .c/.asm(isr, idt, irq, tss)이 겹치지 않도록 오브젝트 이름에 확장자를 남김.
-KERNEL_C     := $(sort $(shell find kernel -name '*.c'))
-KERNEL_ASM   := $(sort $(shell find kernel -name '*.asm' ! -path kernel/entry.asm))
+KERNEL_C     := $(sort $(shell find kernel -name '*.c' ! -path 'kernel/arch/x86_64/*'))
+KERNEL_ASM   := $(sort $(shell find kernel -name '*.asm' ! -path kernel/entry.asm ! -path 'kernel/arch/x86_64/*'))
 KERNEL_ENTRY := $(BUILD)/kernel/entry.asm.o
 KERNEL_OBJS  := $(KERNEL_ENTRY) $(patsubst %,$(BUILD)/%.o,$(KERNEL_C) $(KERNEL_ASM))
+
+# ---- x86-64 kernel (ROADMAP 단계 12, 64-0: long mode 부팅 + 시리얼·kprintf·panic) ----
+# 아직 커널의 일부만 64비트로 빌드됨. make run64로 qemu-system-x86_64에서 실행 (build/os64.img)
+# -mcmodel=kernel: -2GB(0xFFFFFFFF80000000)에 링크. -mno-red-zone: 인터럽트가 스택 아래를 덮어쓰지 않도록
+KERNEL64_BUILD = $(BUILD)/x86_64
+KERNEL64_C    := kernel/libk/printk.c kernel/libk/panic.c kernel/libk/string.c \
+                 kernel/drivers/serial.c kernel/drivers/console.c kernel/drivers/vga.c \
+                 $(sort $(wildcard kernel/arch/x86_64/*.c))
+KERNEL64_ASM  := $(sort $(filter-out kernel/arch/x86_64/entry.asm,$(wildcard kernel/arch/x86_64/*.asm)))
+KERNEL64_ENTRY = $(KERNEL64_BUILD)/kernel/arch/x86_64/entry.asm.o
+KERNEL64_OBJS := $(KERNEL64_ENTRY) $(patsubst %,$(KERNEL64_BUILD)/%.o,$(KERNEL64_C) $(KERNEL64_ASM))
+CFLAGS64       = -m64 $(COMMON_CFLAGS) -g -mgeneral-regs-only -mcmodel=kernel -mno-red-zone
+LDFLAGS64      = -m elf_x86_64 -z max-page-size=0x1000 -z noexecstack --no-warn-rwx-segments \
+                 -T kernel/arch/x86_64/linker.ld
+
+# 디스크의 커널 자리 (boot/layout.inc의 KERNEL_LBA, KERNEL_MAX_SECTORS와 같게)
+KERNEL_LBA       = 16
+KERNEL_MAX_BYTES = $$(((2048 - $(KERNEL_LBA)) * 512))
 
 # ---- User programs (installed into SimpleFS inside os.img) ----
 # user/*.c 파일 하나가 프로그램 하나. user/lib/(*.c, *.S)는 libc.a로 묶어서 링크
@@ -90,9 +109,9 @@ else
 QEMU_FLAGS += -nic none
 endif
 
-.PHONY: all user tcc linux busybox run debug gdb clean
+.PHONY: all user tcc linux busybox run debug gdb run64 debug64 gdb64 clean
 
-all: $(BUILD)/os.img
+all: $(BUILD)/os.img $(BUILD)/os64.img
 
 # ---- Pattern rules ----
 
@@ -103,6 +122,15 @@ $(BUILD)/%.c.o: %.c
 $(BUILD)/%.asm.o: %.asm
 	@mkdir -p $(@D)
 	$(ASM) -f elf32 -g -MD $(@:.o=.d) -MP $< -o $@
+
+# x86-64 커널: 위 규칙보다 줄기(stem)가 짧아서 build/x86_64/ 아래에는 이쪽이 쓰임
+$(KERNEL64_BUILD)/%.c.o: %.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS64) -c $< -o $@
+
+$(KERNEL64_BUILD)/%.asm.o: %.asm
+	@mkdir -p $(@D)
+	$(ASM) -f elf64 -g -MD $(@:.o=.d) -MP $< -o $@
 
 $(USER_BUILD)/%.o: user/%.c
 	@mkdir -p $(@D)
@@ -333,20 +361,22 @@ busybox: $(BUSYBOX_BIN)
 $(BUILD)/kernel.elf: $(KERNEL_OBJS) kernel/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(KERNEL_OBJS)
 
-$(BUILD)/kernel.bin: $(BUILD)/kernel.elf
-	$(OBJCOPY) -O binary $< $@
+$(KERNEL64_BUILD)/kernel.elf: $(KERNEL64_OBJS) kernel/arch/x86_64/linker.ld
+	$(LD) $(LDFLAGS64) -o $@ $(KERNEL64_OBJS)
+
+# 디스크에 들어가는 커널: 디버그 정보와 심볼을 뺀 ELF (Stage2가 PT_LOAD 세그먼트를 올림)
+%/kernel-boot.elf: %/kernel.elf
+	$(OBJCOPY) --strip-all $< $@
+	@test $$(stat -c%s $@) -le $(KERNEL_MAX_BYTES) || \
+	    { echo "$@ is larger than the kernel area on disk ($(KERNEL_MAX_BYTES) bytes)"; rm -f $@; false; }
 
 # ---- Bootloader ----
 
-# Stage1이 읽을 커널 섹터 수 (빌드할 때마다 생성)
-$(BUILD)/stage1.inc: $(BUILD)/kernel.bin
-	@SIZE=$$(stat -c%s $<); \
-	echo "%assign KERNEL_SECTORS $$(((SIZE + 511) / 512))" > $@
+$(BUILD)/stage1.bin: boot/stage1.asm boot/layout.inc
+	@mkdir -p $(@D)
+	$(ASM) -f bin $< -o $@
 
-$(BUILD)/stage1.bin: boot/stage1.asm $(BUILD)/stage1.inc
-	$(ASM) -f bin -I$(BUILD)/ $< -o $@
-
-$(BUILD)/stage2.bin: boot/stage2.asm boot/gdt.inc
+$(BUILD)/stage2.bin: boot/stage2.asm boot/layout.inc boot/gdt.inc
 	@mkdir -p $(@D)
 	$(ASM) -f bin $< -o $@
 
@@ -396,15 +426,23 @@ IMG_FILES = $(foreach p,$(USER_PROGS),/bin/$(p) $(USER_BUILD)/$(p).elf) \
             $(foreach h,$(TCC_HEADERS),/usr/lib/tcc/include/$(h) $(TCC_SRC)/include/$(h)) \
             $(SRC_FILES)
 
-$(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel.bin \
+$(BUILD)/os.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(BUILD)/kernel-boot.elf \
                  $(USER_ELFS) $(LINUX_ELFS) $(DYN_ELFS) $(DYN_SOS) $(MUSL_SO) $(BUSYBOX_BIN) $(DEV_HEADERS) $(DEV_LIBS) $(TCC_FILES) $(SRC_DEPS) $(ETC_FILES) \
                  tools/fsadd.py
 	@# 기존 이미지는 파일 시스템을 보존하고, 작으면 IMG_SIZE까지만 늘림 (truncate '>' = 최소 크기)
 	truncate -s '>$(IMG_SIZE)' $@
 	dd if=$(BUILD)/stage1.bin of=$@ conv=notrunc
 	dd if=$(BUILD)/stage2.bin of=$@ bs=512 seek=1 conv=notrunc
-	dd if=$(BUILD)/kernel.bin of=$@ bs=512 seek=2 conv=notrunc
+	dd if=$(BUILD)/kernel-boot.elf of=$@ bs=512 seek=$(KERNEL_LBA) conv=notrunc
 	python3 tools/fsadd.py $@ $(IMG_FILES)
+
+# x86-64 커널만 든 작은 이미지 (아직 파일 시스템을 쓰지 않음). Stage2가 섹터 2047까지 읽으므로 1MB
+$(BUILD)/os64.img: $(BUILD)/stage1.bin $(BUILD)/stage2.bin $(KERNEL64_BUILD)/kernel-boot.elf
+	rm -f $@
+	truncate -s 1M $@
+	dd if=$(BUILD)/stage1.bin of=$@ conv=notrunc
+	dd if=$(BUILD)/stage2.bin of=$@ bs=512 seek=1 conv=notrunc
+	dd if=$(KERNEL64_BUILD)/kernel-boot.elf of=$@ bs=512 seek=$(KERNEL_LBA) conv=notrunc
 
 # ---- Run / debug ----
 
@@ -428,6 +466,23 @@ gdb:
 	$(GDB) $(BUILD)/kernel.elf \
 	-ex "target remote :$(GDB_PORT)" \
 	-ex "break kernel_main" \
+	-ex "continue"
+
+# x86-64 커널 (64-0). 패닉 메시지까지 나오고 멈춤. 트리플 폴트는 build/qemu64.log
+QEMU64 = qemu-system-x86_64
+QEMU64_FLAGS = -drive format=raw,file=$(BUILD)/os64.img -no-reboot -serial stdio -nic none
+
+run64: $(BUILD)/os64.img
+	$(QEMU64) $(QEMU64_FLAGS) -d $(QEMU_LOG) -D $(BUILD)/qemu64.log
+
+debug64: $(BUILD)/os64.img
+	$(QEMU64) $(QEMU64_FLAGS) -gdb tcp::$(GDB_PORT) -S
+
+gdb64:
+	$(GDB) $(KERNEL64_BUILD)/kernel.elf \
+	-ex "set architecture i386:x86-64" \
+	-ex "target remote :$(GDB_PORT)" \
+	-ex "break kernel_main64" \
 	-ex "continue"
 
 clean:

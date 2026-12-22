@@ -3,16 +3,17 @@
 #include "../include/printk.h"
 #include "../include/vga.h"
 
-static uint32_t read_cr2(void)
+#ifndef __x86_64__
+static uintptr_t read_cr2(void)
 {
-    uint32_t v;
+    uintptr_t v;
     asm volatile("mov %%cr2, %0" : "=r"(v));
     return v;
 }
 
-static uint32_t read_cr3(void)
+static uintptr_t read_cr3(void)
 {
-    uint32_t v;
+    uintptr_t v;
     asm volatile("mov %%cr3, %0" : "=r"(v));
     return v;
 }
@@ -33,8 +34,9 @@ void dump_registers(registers_t *r)
         kprintf("USER ESP=%08x SS=%04x\n", r->useresp, r->ss);
 
     kprintf("INT=%u ERR=%08x CR2=%08x CR3=%08x\n",
-            r->int_no, r->err_code, read_cr2(), read_cr3());
+            r->int_no, r->err_code, (uint32_t)read_cr2(), (uint32_t)read_cr3());
 }
+#endif
 
 static void panic_header(void)
 {
@@ -69,6 +71,7 @@ void panic(const char *fmt, ...)
     halt_forever();
 }
 
+#ifndef __x86_64__
 void panic_regs(registers_t *r, const char *fmt, ...)
 {
     panic_header();
@@ -83,3 +86,4 @@ void panic_regs(registers_t *r, const char *fmt, ...)
 
     halt_forever();
 }
+#endif

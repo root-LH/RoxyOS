@@ -60,16 +60,44 @@ void printk_dec(uint32_t value)
     kprintf("%u", value);
 }
 
+/*
+ * *value /= base, returns the remainder (base <= 16). Only 32-bit divisions,
+ * because the i386 kernel is not linked with libgcc (__udivdi3).
+ */
+static unsigned divmod_small(uint64_t *value, unsigned base)
+{
+    uint32_t hi = (uint32_t)(*value >> 32);
+    uint32_t lo = (uint32_t)*value;
+
+    if (hi == 0)
+    {
+        *value = lo / base;
+        return lo % base;
+    }
+
+    /* long division in 16-bit steps: each partial dividend fits in 32 bits */
+    uint32_t q_hi = hi / base;
+    uint32_t r = hi % base;
+    uint32_t part = (r << 16) | (lo >> 16);
+    uint32_t q_mid = part / base;
+    r = part % base;
+    part = (r << 16) | (lo & 0xFFFF);
+    uint32_t q_lo = part / base;
+    r = part % base;
+
+    *value = ((uint64_t)q_hi << 32) | (q_mid << 16) | q_lo;
+    return r;
+}
+
 /* Writes the digits of value into buf in reverse order and returns the count. */
-static int utoa_rev(uint32_t value, unsigned base, int upper, char *buf)
+static int utoa_rev(uint64_t value, unsigned base, int upper, char *buf)
 {
     const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
     int n = 0;
 
     do
     {
-        buf[n++] = digits[value % base];
-        value /= base;
+        buf[n++] = digits[divmod_small(&value, base)];
     } while (value);
 
     return n;
@@ -107,10 +135,20 @@ static int vformat(sink_t *sink, const char *fmt, va_list ap)
         while (*fmt >= '0' && *fmt <= '9')
             width = width * 10 + (*fmt++ - '0');
 
-        while (*fmt == 'l' || *fmt == 'h')
-            fmt++;
+        /* length: 0 int, 1 long, 2 long long, 3 size_t ('h' is promoted to int anyway) */
+        int length = 0;
 
-        char tmp[12];
+        for (;; fmt++)
+        {
+            if (*fmt == 'l')
+                length = length ? 2 : 1;
+            else if (*fmt == 'z')
+                length = 3;
+            else if (*fmt != 'h')
+                break;
+        }
+
+        char tmp[24];
         const char *s = tmp;
         int len = 0;
         int neg = 0;
@@ -136,12 +174,22 @@ static int vformat(sink_t *sink, const char *fmt, va_list ap)
             case 'd':
             case 'i':
             {
-                int32_t v = va_arg(ap, int32_t);
-                uint32_t u = (uint32_t)v;
+                int64_t v;
+
+                if (length == 2)
+                    v = va_arg(ap, long long);
+                else if (length == 1)
+                    v = va_arg(ap, long);
+                else if (length == 3)
+                    v = va_arg(ap, ssize_t);
+                else
+                    v = va_arg(ap, int);
+
+                uint64_t u = (uint64_t)v;
                 if (v < 0)
                 {
                     neg = 1;
-                    u = 0u - u;
+                    u = 0 - u;
                 }
                 len = utoa_rev(u, 10, 0, tmp);
                 reversed = 1;
@@ -149,23 +197,32 @@ static int vformat(sink_t *sink, const char *fmt, va_list ap)
             }
 
             case 'u':
-                len = utoa_rev(va_arg(ap, uint32_t), 10, 0, tmp);
-                reversed = 1;
-                break;
-
             case 'x':
             case 'X':
-                len = utoa_rev(va_arg(ap, uint32_t), 16, *fmt == 'X', tmp);
+            {
+                uint64_t u;
+
+                if (length == 2)
+                    u = va_arg(ap, unsigned long long);
+                else if (length == 1)
+                    u = va_arg(ap, unsigned long);
+                else if (length == 3)
+                    u = va_arg(ap, size_t);
+                else
+                    u = va_arg(ap, unsigned int);
+
+                len = utoa_rev(u, *fmt == 'u' ? 10 : 16, *fmt == 'X', tmp);
                 reversed = 1;
                 break;
+            }
 
             case 'p':
                 out_str(sink, "0x");
                 count += 2;
-                len = utoa_rev((uint32_t)va_arg(ap, void *), 16, 0, tmp);
+                len = utoa_rev((uintptr_t)va_arg(ap, void *), 16, 0, tmp);
                 reversed = 1;
-                if (width < 8)
-                    width = 8;
+                if (width < (int)sizeof(void *) * 2)
+                    width = (int)sizeof(void *) * 2;
                 pad = '0';
                 left = 0;
                 break;

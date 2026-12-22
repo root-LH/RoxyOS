@@ -2,7 +2,8 @@ ENTRY(_start)
 
 SECTIONS
 {
-    . = 0xC0010000;
+    /* 물리 1MB에 올라감 (Stage2가 ELF의 p_paddr = AT(...)대로 복사) */
+    . = 0xC0100000;
 
     .text : AT(ADDR(.text) - 0xC0000000)
     {
@@ -26,7 +27,9 @@ SECTIONS
     }
 
     _kernel_end = .;
+
+    /DISCARD/ : { *(.note*) *(.comment) *(.eh_frame*) }
 }
 
-/* Stage1은 물리 0x10000부터 로드. BSS까지 EBDA(0x9F000~) 아래에 있어야 함 */
-ASSERT(_kernel_end - 0xC0000000 <= 0x9F000, "kernel image (incl. BSS) overlaps EBDA")
+/* kernel/entry.asm의 첫 페이지 테이블이 물리 0~4MB만 매핑함. BSS까지 그 안에 있어야 함 */
+ASSERT(_kernel_end - 0xC0000000 <= 0x400000, "kernel image (incl. BSS) is larger than the 4MB boot mapping")

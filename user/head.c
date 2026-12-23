@@ -4,7 +4,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 
-/* head [-n lines] [file]: the first lines (default 10) of a file or stdin. */
+/* head [-n lines | -lines] [file]: the first lines (default 10) of a file or stdin. */
 int main(int argc, char **argv)
 {
     long lines = 10;
@@ -14,6 +14,8 @@ int main(int argc, char **argv)
     {
         if (strcmp(argv[i], "-n") == 0 && i + 1 < argc)
             lines = strtol(argv[++i], NULL, 10);
+        else if (argv[i][0] == '-' && argv[i][1] >= '0' && argv[i][1] <= '9')
+            lines = strtol(argv[i] + 1, NULL, 10);
         else
             path = argv[i];
     }

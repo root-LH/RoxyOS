@@ -39,7 +39,7 @@
  * it; jobs lists them, fg [%n] continues one in the foreground, bg [%n] in
  * the background.
  *
- * Builtins: cd pwd exit help history jobs fg bg wait export unset env
+ * Builtins: cd pwd exit help history jobs fg bg wait export unset
  * Everything else is a program; names without '/' are searched in $PATH
  * (set to /bin at startup if it is not in the environment).
  */
@@ -1637,17 +1637,6 @@ static int count_assignments(const command_t *cmd)
     return n;
 }
 
-static int builtin_env(int argc, char **argv)
-{
-    (void)argc;
-    (void)argv;
-
-    for (char **e = environ; *e; e++)
-        printf("%s\n", *e);
-
-    return 0;
-}
-
 /* export NAME=value... sets; export NAME is accepted (everything is exported); no args lists. */
 static int builtin_export(int argc, char **argv)
 {
@@ -1692,10 +1681,11 @@ static int builtin_help(int argc, char **argv)
 
     printf("RoxyOS shell. Builtins: cd [dir]  pwd  exit [code]  history  help\n"
            "  jobs [-l]  fg [%%n]  bg [%%n]  wait   (Ctrl+Z stops the foreground job)\n"
-           "  export NAME=value  unset NAME  env\n"
+           "  export NAME=value  unset NAME\n"
            "Programs (ls /bin): ls cat echo cp mv rm mkdir rmdir touch stat hexdump\n"
            "  wc grep head tail more cmp edit ps kill free df uptime date lspci clear\n"
-           "  sleep reboot shutdown sh ...\n"
+           "  sort uniq cut tr tee find xargs basename dirname seq env id uname du\n"
+           "  md5sum sha256sum sleep reboot shutdown sh ...\n"
            "Develop: edit x.c; tcc x.c -o x; make x; tcc x.c 2>&1 | more\n"
            "         cd /usr/src; make check   (rebuild libc and tcc itself)\n"
            "Syntax: 'quoted' \"quoted $?\" \\c   a | b   < in  > out  >> out  2> err  2>&1\n"
@@ -1727,7 +1717,6 @@ static const builtin_t builtins[] =
     { "help",    builtin_help    },
     { "export",  builtin_export  },
     { "unset",   builtin_unset   },
-    { "env",     builtin_env     },
 };
 
 static const builtin_t *find_builtin(const char *name)

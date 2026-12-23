@@ -100,6 +100,12 @@ SYSCALL_RAW(__brk,   NR(BRK))        /* addr -> break after the call (lib/malloc
 SYSCALL(lseek,       NR(LSEEK))      /* fd, offset, whence */
 SYSCALL(stat,        NR(STAT))       /* path, &st */
 SYSCALL(fstat,       NR(FSTAT))      /* fd, &st */
+SYSCALL(readlink,    NR(READLINK))   /* path, buf, size -> length, no NUL */
+SYSCALL(uname,       NR(UNAME))      /* &utsname */
+SYSCALL_RAW(getuid,  NR(GETUID))
+SYSCALL_RAW(geteuid, NR(GETEUID))
+SYSCALL_RAW(getgid,  NR(GETGID))
+SYSCALL_RAW(getegid, NR(GETEGID))
 SYSCALL(kill,        NR(KILL))       /* pid, sig */
 SYSCALL(sched_yield, NR(SCHED_YIELD))
 SYSCALL(mkdir,       NR(MKDIR))      /* path, mode */
@@ -122,6 +128,8 @@ SYSCALL(pause,       NR(PAUSE))      /* -> -1, errno EINTR after a handler */
 SYSCALL_RAW(alarm,   NR(ALARM))      /* seconds -> seconds left on the old alarm */
 
 #ifdef __x86_64__
+
+SYSCALL(lstat,       NR(LSTAT))      /* path, &st */
 
 /* waitpid(pid, &status, options) = wait4(pid, &status, options, NULL) */
     .globl waitpid
@@ -148,6 +156,7 @@ SYSCALL(getsockopt,  NR(GETSOCKOPT))
 
 #else
 
+SYSCALL(lstat,       NR(STAT))       /* path, &st (the kernel has no symbolic links) */
 SYSCALL(waitpid,     NR(WAITPID))    /* pid, &status, options */
 SYSCALL(socketcall,  NR(SOCKETCALL)) /* SOCKOP_*, args[] (lib/socket.c) */
 

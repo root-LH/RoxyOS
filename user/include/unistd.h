@@ -10,6 +10,8 @@ typedef int pid_t;
 typedef __PTRDIFF_TYPE__ ssize_t;    /* int on i386, long on x86-64 */
 #endif
 typedef __PTRDIFF_TYPE__ off_t;
+typedef unsigned int uid_t;
+typedef unsigned int gid_t;
 
 /* System calls (user/lib/syscall.S). -1 means failure. */
 ssize_t read(int fd, void *buf, size_t len);
@@ -101,6 +103,18 @@ int rmdir(const char *path);
 int rename(const char *old_path, const char *new_path);
 int chdir(const char *path);
 
+/*
+ * Where path leads, in buf without a NUL; returns the length. Only the
+ * entries of /proc (<pid>/exe, cwd, fd/N) are links here, EINVAL otherwise.
+ */
+ssize_t readlink(const char *path, char *buf, size_t size);
+
+/* All 0: everything runs as root. */
+uid_t getuid(void);
+uid_t geteuid(void);
+gid_t getgid(void);
+gid_t getegid(void);
+
 /* Copies the working directory into buf; returns buf, or NULL if it does not fit. */
 char *getcwd(char *buf, size_t size);
 
@@ -117,6 +131,17 @@ char *getcwd(char *buf, size_t size);
  */
 int getkey(void);
 void getkey_done(void);
+
+/*
+ * The next option letter of argv, one of those in options ("ab:c": b takes
+ * an argument, left in optarg), or -1 at the first operand, argv[optind]
+ * (options after operands are not looked for; "--" ends them). '?' for an
+ * unknown letter (in optopt) or a missing argument (':' if options starts
+ * with ':'), with a message unless opterr is 0 or options starts with ':'.
+ */
+int getopt(int argc, char *const argv[], const char *options);
+extern char *optarg;
+extern int optind, opterr, optopt;
 
 void _exit(int code) __attribute__((noreturn));
 

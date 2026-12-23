@@ -6,6 +6,9 @@
 typedef unsigned int mode_t;
 
 int stat(const char *path, struct stat *st);
+
+/* Does not follow a symbolic link. RoxyOS has none, so there it is stat. */
+int lstat(const char *path, struct stat *st);
 int fstat(int fd, struct stat *st);
 
 /* mode is accepted and ignored: the file system has no permissions. */

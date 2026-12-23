@@ -18,6 +18,7 @@
  * nothing is saved. -T: give up when nothing arrives for that long
  * (default 30 s). An https:// address, given or redirected to, is handed
  * to busybox's wget: encrypted, but the server's certificate is not checked.
+ * busybox is only in images made with make compat.
  */
 
 #define MAX_REDIRECTS 5
@@ -172,7 +173,12 @@ static int https_get(const char *address, const char *output)
     execv("/bin/busybox64", args);
 #endif
     execv("/bin/busybox", args);
-    fprintf(stderr, "wget: https needs /bin/busybox: %s\n", strerror(errno));
+
+    if (errno == ENOENT)
+        fprintf(stderr, "wget: https needs /bin/busybox, which this image lacks (make compat adds it)\n");
+    else
+        fprintf(stderr, "wget: /bin/busybox: %s\n", strerror(errno));
+
     return 1;
 }
 

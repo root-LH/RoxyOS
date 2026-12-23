@@ -290,7 +290,7 @@ FILE *fopen(const char *path, const char *mode)
         return NULL;
     }
 
-    int fd = open(path, oflags);
+    int fd = open(path, oflags, 0666);
 
     if (fd < 0)
         return NULL;
@@ -348,7 +348,7 @@ FILE *freopen(const char *path, const char *mode, FILE *f)
     }
 
     /* Reopening stdin/stdout/stderr gets the same, just freed, descriptor. */
-    int fd = path ? open(path, oflags) : f->fd;
+    int fd = path ? open(path, oflags, 0666) : f->fd;
 
     if (fd < 0)
         return NULL;

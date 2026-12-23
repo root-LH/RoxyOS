@@ -1683,7 +1683,7 @@ static int builtin_help(int argc, char **argv)
            "  jobs [-l]  fg [%%n]  bg [%%n]  wait   (Ctrl+Z stops the foreground job)\n"
            "  export NAME=value  unset NAME\n"
            "Programs (ls /bin): ls cat echo cp mv rm mkdir rmdir touch stat hexdump\n"
-           "  wc grep head tail more cmp edit ps kill free df uptime date lspci clear\n"
+           "  wc grep sed head tail more cmp edit ps kill free df uptime date lspci clear\n"
            "  sort uniq cut tr tee find xargs basename dirname seq env id uname du\n"
            "  md5sum sha256sum sleep reboot shutdown sh ...\n"
            "Develop: edit x.c; tcc x.c -o x; make x; tcc x.c 2>&1 | more\n"

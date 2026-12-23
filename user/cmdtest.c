@@ -2,11 +2,12 @@
 #include <string.h>
 #include <unistd.h>
 #include <fnmatch.h>
+#include <regex.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
 /*
- * The text and file commands (ROADMAP E1a): each case is a shell line with
+ * The text and file commands (ROADMAP E1a, E1b): each case is a shell line with
  * the output it must give. The host's GNU tools give the same.
  */
 static int failures;
@@ -105,6 +106,23 @@ static const case_t cases[] =
     { "echo abc | sha256sum", "edeaaff3f1774ad2888673770c6d64097e391bc362d7d6fb34982ddf0efd18cb  -\n", 0 },
     { "sha256sum d/a.c d/s/b.c > sums; sha256sum -c sums", "d/a.c: OK\nd/s/b.c: OK\n", 0 },
     { "md5sum /bin/sh > sums; md5sum -c sums", "/bin/sh: OK\n", 0 },
+    { "grep -n 'n\\{2\\}\\|^c' f3", "2:cherry\n3:sunny inn\n", 0 },
+    { "grep -E '^(ba|s)[a-z]+( |$)' f3", "banana split\nsunny inn\n", 0 },
+    { "grep -E '(.)\\1.*\\1' f3", "sunny inn\n", 0 },
+    { "grep -ow '[a-z]*n' f3", "inn\n", 0 },
+    { "grep -F . f3", "", 1 },
+    { "grep -vc an f3", "3\n", 0 },
+    { "grep -A1 -n cherry f3", "2:cherry\n3-sunny inn\n", 0 },
+    { "grep -r 'int [ab];' d | sort", "d/a.c:int a;\nd/s/b.c:int b;\n", 0 },
+    { "grep -rl int d/s; grep '[' f3", "d/s/b.c\ngrep: [: Unmatched [, [^, [:, [., or [=\n", 2 },
+    { "sed -n '2,3p;$=' f3", "cherry\nsunny inn\n4\n", 0 },
+    { "sed 's/\\(.\\)\\(.*\\)/\\2\\1/;3,$d' f3", "anana splitb\nherryc\n", 0 },
+    { "sed -E 's/(n+)/<\\1>/g;/^c/d;3q' f3", "ba<n>a<n>a split\nsu<nn>y i<nn>\n", 0 },
+    { "sed ':a;N;$!ba;s/\\n/,/g' f3", "banana split,cherry,sunny inn,date\n", 0 },
+    { "sed -n '1!G;h;$p' f3", "date\nsunny inn\ncherry\nbanana split\n", 0 },
+    { "sed 's/.*/\\u&/;y/ /_/;1i top' f3 | head -2", "top\nBanana_split\n", 0 },
+    { "sed -i.old 's/date/fig/' f3; tail -n 1 f3; tail -n 1 f3.old", "fig\ndate\n", 0 },
+    { "sed 's/a/b' f3", "sed: script line 1: s is not ended\n", 1 },
     { "echo more >> d/a.c; sha256sum -c -s sums2", "", 1 },
     { "find d -delete; find d", "find: d: No such file or directory\n", 1 },
 };
@@ -129,6 +147,28 @@ static void test_libc(void)
     check("fnmatch: FNM_PATHNAME, PERIOD, CASEFOLD",
           fnmatch("*/b", "a/x/b", FNM_PATHNAME) != 0 && fnmatch("a/*", "a/b", FNM_PATHNAME) == 0 &&
           fnmatch("*", ".x", FNM_PERIOD) != 0 && fnmatch("A[B-D]*", "abC", FNM_CASEFOLD) == 0);
+
+    regex_t re;
+    regmatch_t m[4];
+
+    int r = regcomp(&re, "(a|ab)(c|bcd)(d*)", REG_EXTENDED) == 0 && re.re_nsub == 3 &&
+            regexec(&re, "xabcd", 4, m, 0) == 0 && m[0].rm_so == 1 && m[0].rm_eo == 5 &&
+            m[1].rm_eo == 3 && m[2].rm_so == 3 && m[2].rm_eo == 4 && m[3].rm_eo == 5 &&
+            regexec(&re, "xab", 0, NULL, 0) == REG_NOMATCH;
+
+    check("regexec: leftmost, longest, groups", r);
+    regfree(&re);
+
+    r = regcomp(&re, "^b.*[^x]$", REG_ICASE | REG_NEWLINE) == 0 && regexec(&re, "a\nBcd\ne", 1, m, 0) == 0 &&
+        m[0].rm_so == 2 && m[0].rm_eo == 5;
+    check("regexec: REG_ICASE, REG_NEWLINE", r);
+    regfree(&re);
+
+    /* Exponential for a matcher that tries one way after the other. */
+    r = regcomp(&re, "^(a*)*(a|aa)*b$", REG_EXTENDED) == 0 &&
+        regexec(&re, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1, m, 0) == REG_NOMATCH;
+    check("regexec: nested repeats are not slow", r);
+    regfree(&re);
 
     char *argv[] = { "t", "-ab", "x", "-cy", "-z", "--", "-a", NULL };
 
@@ -163,6 +203,7 @@ int main(void)
     put("d/s/b.c", "int b;\n");
     put("d/s/n.h", "");
     put("f1", "banana 9\ncherry 2\napple 10\nfig 10\n");
+    put("f3", "banana split\ncherry\nsunny inn\ndate\n");
     put("f2", "a:1b\nb:2a\nc:9c\n");
     run("sha256sum d/a.c > sums2", out, sizeof(out));
 

@@ -128,12 +128,6 @@ static void format_number(out_t *o, unsigned long long value, int negative,
 /* Floating point                                                      */
 /* ------------------------------------------------------------------ */
 
-/*
- * Significant digits produced; the rest print as zeros. 17 identify any
- * double, and the long double arithmetic below is good to about 19.
- */
-#define MAX_DIGITS 17
-
 typedef union
 {
     long double f;
@@ -144,122 +138,192 @@ typedef union
     } bits;
 } ldbits_t;
 
-/* v > 0, finite: v = w * 10^e10 with 1 <= w < 10. */
-static long double normalize(long double v, int *e10)
+/*
+ * All the digits of a number, so that rounding is exact: every binary
+ * fraction has a finite decimal one. The smallest long double has 11514.
+ */
+#define DECIMAL_WORDS 1290
+#define WORD_BASE     1000000000u
+
+typedef struct
+{
+    unsigned int words[DECIMAL_WORDS];  /* 9 digits each, the last ones first */
+    int len;
+    int digits;                         /* 0: the number is 0 */
+    int e10;                            /* the first digit's place: 10^e10 */
+} decimal_t;
+
+static const unsigned int small_powers[] =
+    { 1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000 };
+
+static void multiply(decimal_t *d, unsigned int by)
+{
+    unsigned long long carry = 0;
+
+    for (int i = 0; i < d->len; i++)
+    {
+        carry += (unsigned long long)d->words[i] * by;
+        d->words[i] = (unsigned int)(carry % WORD_BASE);
+        carry /= WORD_BASE;
+    }
+
+    if (carry)
+        d->words[d->len++] = (unsigned int)carry;
+}
+
+static void count_digits(decimal_t *d)
+{
+    while (d->len > 0 && d->words[d->len - 1] == 0)
+        d->len--;
+
+    d->digits = 9 * d->len;
+
+    if (d->len > 0)
+    {
+        for (int k = 8; d->words[d->len - 1] < small_powers[k]; k--)
+            d->digits--;
+    }
+}
+
+/* v >= 0, finite */
+static void to_decimal(long double v, decimal_t *d)
 {
     ldbits_t u;
 
     u.f = v;
 
-    int e2 = (u.bits.sign_exp & 0x7FFF) - 16383;
-    /* floor(e2 * log10(2)), close enough to need a step or two below. */
-    int e = e2 >= 0 ? e2 * 30103 / 100000 : -((-e2 * 30103 + 99999) / 100000);
+    unsigned long long m = u.bits.mantissa;
+    int e2 = u.bits.sign_exp & 0x7FFF;
 
-    if (e > 0)
-        v /= __pow10l(e);
-    else if (e < -4000)
-        v = v * __pow10l(4000) * __pow10l(-e - 4000);
-    else if (e < 0)
-        v *= __pow10l(-e);
+    /* v = m * 2^e2; subnormal numbers have the exponent of the smallest normal ones. */
+    e2 = (e2 ? e2 : 1) - 16383 - 63;
+    d->len = 0;
+    d->e10 = 0;
 
-    while (v >= 10)
+    if (m)
     {
-        v /= 10;
-        e++;
+        while (!(m & 1))
+        {
+            m >>= 1;
+            e2++;
+        }
     }
 
-    while (v < 1)
+    for (; m; m /= WORD_BASE)
+        d->words[d->len++] = (unsigned int)(m % WORD_BASE);
+
+    /* m / 2^n = m * 5^n / 10^n */
+    int places = e2 < 0 ? -e2 : 0;
+
+    if (d->len == 0)
     {
-        v *= 10;
-        e--;
+        d->digits = 0;
+        return;
     }
 
-    *e10 = e;
+    for (; e2 >= 29; e2 -= 29)
+        multiply(d, 1u << 29);
 
-    return v;
+    if (e2 > 0)
+        multiply(d, 1u << e2);
+
+    for (; e2 <= -12; e2 += 12)
+        multiply(d, 244140625u);
+
+    for (; e2 < 0; e2++)
+        multiply(d, 5);
+
+    count_digits(d);
+    d->e10 = d->digits - 1 - places;
+}
+
+/* The digit with i others after it */
+static int digit_from_end(const decimal_t *d, int i)
+{
+    return i / 9 < d->len ? (int)(d->words[i / 9] / small_powers[i % 9] % 10) : 0;
+}
+
+/* The digit i, 0 being the first; zeros follow the last one. */
+static char digit(const decimal_t *d, int i)
+{
+    return i >= 0 && i < d->digits ? (char)('0' + digit_from_end(d, d->digits - 1 - i)) : '0';
 }
 
 /*
- * The first ndig significant digits of w * 10^*e10 (normalized), rounded
- * at the last one: an exact half goes to the even digit, as in glibc.
- * At most MAX_DIGITS are stored; the ones after print as zeros. Rounding
- * can carry into a new leading digit (*e10 + 1). Returns the digits stored.
+ * Keeps the first keep digits: an exact half goes to the even digit, as in
+ * glibc. Rounding can carry into a new leading digit (e10 + 1). keep < 0:
+ * the number is below half of the last place, 0.
  */
-static int gen_digits(long double w, int ndig, char *d, int *e10)
+static void round_decimal(decimal_t *d, int keep)
 {
-    if (ndig < 0)
-        return 0;       /* below half of the last place: rounds to zero */
+    if (keep >= d->digits)
+        return;
 
-    int n = ndig < MAX_DIGITS ? ndig : MAX_DIGITS;
-
-    for (int i = 0; i < n; i++)
+    if (keep < 0)
     {
-        int digit = (int)w;
-
-        if (digit > 9)
-            digit = 9;
-
-        d[i] = (char)('0' + digit);
-        w = (w - digit) * 10;
+        d->digits = d->len = 0;
+        return;
     }
 
-    int odd = n > 0 && (d[n - 1] - '0') % 2 == 1;
+    int drop = d->digits - keep, word = drop / 9, old = d->digits;
+    int half = digit_from_end(d, drop - 1);
+    int more = (drop - 1) % 9 ? d->words[(drop - 1) / 9] % small_powers[(drop - 1) % 9] != 0 : 0;
 
-    if (w > 5 || (w == 5 && (odd || n < ndig)))
+    for (int i = 0; i < (drop - 1) / 9 && !more; i++)
+        more = d->words[i] != 0;
+
+    int up = half > 5 || (half == 5 && (more || (keep > 0 && digit_from_end(d, drop) % 2 == 1)));
+
+    for (int i = 0; i < word; i++)
+        d->words[i] = 0;
+
+    if (word == d->len)
+        d->words[d->len++] = 0;
+
+    d->words[word] -= d->words[word] % small_powers[drop % 9];
+
+    for (unsigned int add = up ? small_powers[drop % 9] : 0; add; word++)
     {
-        int i = n - 1;
+        if (word == d->len)
+            d->words[d->len++] = 0;
 
-        while (i >= 0 && d[i] == '9')
-            d[i--] = '0';
+        d->words[word] += add;
+        add = d->words[word] >= WORD_BASE;
 
-        if (i >= 0)
-        {
-            d[i]++;
-        }
-        else
-        {
-            /* 99.9 -> 100: one more leading digit. */
-            d[0] = '1';
-
-            if (n == 0)
-                n = 1;
-
-            (*e10)++;
-        }
+        if (add)
+            d->words[word] -= WORD_BASE;
     }
 
-    return n;
-}
+    count_digits(d);
 
-/* Digit at decimal position p (10^p) of digits d[0..n) whose first one is at 10^e10. */
-static char digit_at(const char *d, int n, int e10, int p)
-{
-    int i = e10 - p;
-
-    return (i >= 0 && i < n) ? d[i] : '0';
+    if (d->digits)
+        d->e10 += d->digits - old;
 }
 
 /* Index of the last nonzero digit, or -1. */
-static int last_nonzero(const char *d, int n)
+static int last_nonzero(const decimal_t *d)
 {
-    while (n > 0 && d[n - 1] == '0')
-        n--;
+    for (int i = 0; i < d->digits; i++)
+    {
+        if (digit_from_end(d, i))
+            return d->digits - 1 - i;
+    }
 
-    return n - 1;
+    return -1;
 }
 
-static void print_fixed(out_t *o, const char *d, int n, int e10, int prec, int alt)
+static void print_fixed(out_t *o, const decimal_t *d, int prec, int alt)
 {
-    int top = e10 > 0 ? e10 : 0;
+    int top = d->e10 > 0 ? d->e10 : 0;
 
     for (int p = top; p >= 0; p--)
-        out(o, digit_at(d, n, e10, p));
+        out(o, digit(d, d->e10 - p));
 
     if (prec > 0 || alt)
         out(o, '.');
 
     for (int p = -1; p >= -prec; p--)
-        out(o, digit_at(d, n, e10, p));
+        out(o, digit(d, d->e10 - p));
 }
 
 static int exp_digits(int e)
@@ -270,15 +334,17 @@ static int exp_digits(int e)
     return e >= 1000 ? 4 : e >= 100 ? 3 : 2;
 }
 
-static void print_exp(out_t *o, const char *d, int n, int e10, int prec, int alt, int upper)
+static void print_exp(out_t *o, const decimal_t *d, int prec, int alt, int upper)
 {
-    out(o, n > 0 ? d[0] : '0');
+    int e10 = d->e10;
+
+    out(o, digit(d, 0));
 
     if (prec > 0 || alt)
         out(o, '.');
 
     for (int i = 1; i <= prec; i++)
-        out(o, i < n ? d[i] : '0');
+        out(o, digit(d, i));
 
     out(o, upper ? 'E' : 'e');
     out(o, e10 < 0 ? '-' : '+');
@@ -331,28 +397,22 @@ static void format_float(out_t *o, long double v, char conv, int flags,
     if (prec < 0)
         prec = 6;
 
-    char d[MAX_DIGITS + 1];
-    int e10 = 0;
-    long double w = 0;
-
-    if (v != 0)
-        w = normalize(v, &e10);
-
+    decimal_t d;
     int style = c;      /* 'f' or 'e' */
-    int n;
+
+    to_decimal(v, &d);
 
     if (c == 'g')
     {
         int p = prec == 0 ? 1 : prec;
-        int x = e10;
 
         /* The exponent after rounding to p digits decides the style. */
-        n = v != 0 ? gen_digits(w, p, d, &x) : 0;
+        round_decimal(&d, p);
 
-        if (x < p && x >= -4)
+        if (d.e10 < p && d.e10 >= -4)
         {
             style = 'f';
-            prec = p - 1 - x;
+            prec = p - 1 - d.e10;
         }
         else
         {
@@ -360,29 +420,17 @@ static void format_float(out_t *o, long double v, char conv, int flags,
             prec = p - 1;
         }
     }
-
-    if (v == 0)
-    {
-        n = 0;
-        e10 = 0;
-    }
-    else if (style == 'f')
-    {
-        n = gen_digits(w, e10 + 1 + prec, d, &e10);
-    }
-    else
-    {
-        n = gen_digits(w, prec + 1, d, &e10);
-    }
+    else if (d.digits)
+        round_decimal(&d, style == 'f' ? d.e10 + 1 + prec : prec + 1);
 
     /* %g drops trailing zeros (and a bare '.') unless '#'. */
     if (c == 'g' && !alt)
     {
-        int last = last_nonzero(d, n);
+        int last = last_nonzero(&d);
 
         if (style == 'f')
         {
-            int frac = last >= 0 ? -(e10 - last) : 0;   /* decimals used */
+            int frac = last >= 0 ? -(d.e10 - last) : 0;   /* decimals used */
 
             if (frac < 0)
                 frac = 0;
@@ -399,16 +447,16 @@ static void format_float(out_t *o, long double v, char conv, int flags,
     int body;
 
     if (style == 'f')
-        body = (e10 > 0 ? e10 + 1 : 1) + (prec > 0 || alt ? 1 + prec : 0);
+        body = (d.e10 > 0 ? d.e10 + 1 : 1) + (prec > 0 || alt ? 1 + prec : 0);
     else
-        body = 1 + (prec > 0 || alt ? 1 + prec : 0) + 2 + exp_digits(e10);
+        body = 1 + (prec > 0 || alt ? 1 + prec : 0) + 2 + exp_digits(d.e10);
 
     pad_before(o, sign, "", body, 0, flags, width, 1);
 
     if (style == 'f')
-        print_fixed(o, d, n, e10, prec, alt);
+        print_fixed(o, &d, prec, alt);
     else
-        print_exp(o, d, n, e10, prec, alt, upper);
+        print_exp(o, &d, prec, alt, upper);
 
     pad_after(o, o->count - start, flags, width);
 }

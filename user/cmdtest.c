@@ -7,7 +7,7 @@
 #include <sys/wait.h>
 
 /*
- * The text and file commands (ROADMAP E1a, E1b): each case is a shell line with
+ * The text and file commands and the shell (ROADMAP E1): each case is a shell line with
  * the output it must give. The host's GNU tools give the same.
  */
 static int failures;
@@ -144,6 +144,68 @@ static const case_t cases[] =
     { "echo top > q; cat f1 >> q; patch q p; tail -n +2 q | diff - p2", "patching file q\nHunk #1 succeeded at 2 (offset 1 line).\n", 0 },
     { "echo more >> d/a.c; sha256sum -c -s sums2", "", 1 },
     { "find d -delete; find d", "find: d: No such file or directory\n", 1 },
+
+    /* awk */
+    { "awk '{ s += $2 } END { print s, NR, s / NR }' f1", "31 4 7.75\n", 0 },
+    { "awk -F: '$1 ~ /^[ab]$/ { print $2, NF }' f2", "1b 2\n2a 2\n", 0 },
+    { "awk 'NR == 2 { $2 = \"x\"; print; print NF } /apple/, /fig/ { n++ } END { print n }' f1", "banana x\n2\n4\n", 0 },
+    { "awk 'BEGIN { x[\"a\"]; x[1, 2] = 3; print length(x), (\"a\" in x), ((1, 2) in x), (3 in x) }'", "2 1 1 0\n", 0 },
+    { "awk 'function f(n) { return n < 2 ? 1 : n * f(n - 1) } BEGIN { print f(10); printf \"%05.1f|%-4s|%c\\n\", 2.25, \"ab\", 65 }'",
+      "3628800\n002.2|ab  |A\n", 0 },
+    { "awk 'BEGIN { s = \"hello\"; gsub(/l+/, \"<&>\", s); print s, substr(s, 2, 3), index(s, \"o\"), toupper(s); print match(\"xaab\", /a+/), RLENGTH }'",
+      "he<ll>o e<l 7 HE<LL>O\n2 2\n", 0 },
+    { "awk 'BEGIN { while ((\"cat f1\" | getline l) > 0) n++; print n; print \"b\\na\" | \"sort\"; close(\"sort\"); exit 3 }'",
+      "4\na\nb\n", 3 },
+    { "awk '{ print > \"o_\" NR % 2 } END { close(\"o_0\"); while ((getline l < \"o_0\") > 0) print l }' f1; rm o_0 o_1",
+      "banana 9\nfig 10\n", 0 },
+    { "awk 'BEGIN { RS = \"\" } { print NR \":\" $1 \",\" NF }' v=1 - < f1", "1:apple,8\n", 0 },
+    { "awk 'BEGIN { print 156001.5, 1e30, 0.1 + 0.2, 2^53, 1e6, -7 % 3, 2^3^2; print length() + sin(0) + atan2(0, 1) }'",
+      "156002 1000000000000000019884624838656 0.3 9007199254740992 1000000 -1 512\n0\n", 0 },
+    { "awk 'BEGIN { print 1 ) }'", "awk: line 1: syntax error near ')'\n", 2 },
+
+    /* The shell's language */
+    { "echo $(echo a; echo b) \"$(echo 'c  d')\" `echo e` $((2 + 3 * 4)) $((x = 5)) $x", "a b c  d e 14 5 5\n", 0 },
+    { "if false; then echo a; elif [ 1 -lt 2 ]; then echo b; else echo c; fi", "b\n", 0 },
+    { "for i in 1 2 3 4; do [ $i = 2 ] && continue; [ $i = 4 ] && break; echo $i; done; echo $i", "1\n3\n4\n", 0 },
+    { "i=3; while [ $i -gt 0 ]; do echo $i; i=$((i - 1)); done; until [ $i = 2 ]; do i=$((i + 1)); done; echo $i",
+      "3\n2\n1\n2\n", 0 },
+    { "f() { local v=in; echo \"$1 $# $v\"; return 3; }; v=out; f 'a b' c; echo $? $v", "a b 2 in\n3 out\n", 0 },
+    { "fact() { [ $1 -le 1 ] && echo 1 || echo $(($1 * $(fact $(($1 - 1))))); }; fact 6", "720\n", 0 },
+    { "case f1.c in *.h) echo h ;; f?.[ch]|x) echo c ;; *) echo no ;; esac", "c\n", 0 },
+    { "cat <<E | tr a-z A-Z\nsum $((1 + 2))\n\\$x $(echo y)\nE\ncat <<'E'\n$x\nE", "SUM 3\n$X Y\n$x\n", 0 },
+    { "while read a b; do echo \"$b,$a\"; done < f1 | tail -n 1", "10,fig\n", 0 },
+    { "set -- 'a b' c; for x in \"$@\"; do echo \"<$x>\"; done; for x in $*; do echo $x; done; shift; echo $1 $#",
+      "<a b>\n<c>\na\nb\nc\nc 1\n", 0 },
+    { "p=/a/b.tar.gz; echo ${p##*/} ${p%.*} ${p%%.*} ${#p} ${q:-none} ${p:+set}", "b.tar.gz /a/b.tar /a/b 11 none set\n", 0 },
+    { "(cd /; v=1; pwd); { echo a; echo b >&2; } 2>/dev/null; echo \"[$v]\"", "/\na\n[]\n", 0 },
+    { "set -e; false || echo go on; false; echo not here", "go on\n", 1 },
+    { "IFS=:; v=1:2::3; set -- $v; echo $# $4; unset IFS; printf '%s-%03d\\n' a 7 b 8", "4 3\na-007\nb-008\n", 0 },
+    { "v=1; v=2 env | grep ^v=; echo $v; export v; env | grep ^v=", "v=2\n1\nv=1\n", 0 },
+    { "sleep 0 & wait $!; echo $?; (exit 7) & wait $!; echo $?", "0\n7\n", 0 },
+    { "exec 3> o1; echo hi >&3; exec 3>&-; cat o1; rm o1", "hi\n", 0 },
+    { "echo 'echo \"$0 $1 $#\"; exit 4' > s1; sh s1 x y; echo $?; echo '#!/bin/sh\necho run $1' > s1; ./s1 z; rm s1",
+      "s1 x 2\n4\nrun z\n", 0 },
+    { "x=$(seq 5000); echo ${#x}; cat <<E | md5sum | cut -c1-8\n$x\nE\nseq 5000 | md5sum | cut -c1-8", "23892\na5a208cd\na5a208cd\n", 0 },
+    { "if true; then echo a", "sh: syntax error: unexpected end of input\n", 2 },
+    { "i=0; while [ $i -lt 20 ]; do { { echo $i; } > o1; } 2>&1; i=$((i + 1)); done; cat o1; rm o1", "19\n", 0 },
+
+    /* What linux/l6test.c does with busybox, with our own commands */
+    { "x=$(seq 4 | sort -r | head -1); echo $((x * 10))", "40\n", 0 },
+    { "echo a-b-c | awk -F- '{print $2}' | sed s/b/B/ | tr B b", "b\n", 0 },
+    { "mkdir -p l6b/a/b && touch -d '2020-01-02 03:04' l6b/a/f && ls -l l6b/a/f | awk '{print $6, $7, $8}' && "
+      "rm -r l6b && echo gone", "Jan 2 2020\ngone\n", 0 },
+    { "cp -p /etc/hosts l6h && diff /etc/hosts l6h && [ ! l6h -nt /etc/hosts ] && rm l6h && echo same", "same\n", 0 },
+    { "tar cf - /etc/hosts 2>/dev/null | gzip > l6.tgz && zcat l6.tgz | tar xOf - etc/hosts | md5sum > m1; md5sum < /etc/hosts | diff - m1 && rm l6.tgz m1 && echo ok", "ok\n", 0 },
+    { "ps | awk '$NF ~ /cmdtest$/ { print \"seen\"; exit }'", "seen\n", 0 },
+    { "free > /dev/null && df / > /dev/null && uptime > /dev/null && echo ok", "ok\n", 0 },
+    { "sleep 7 & ps | grep -c 'sleep 7$'; kill $!", "1\n", 0 },
+
+    { "mkdir -p d1/e; echo 1 > d1/a; cp -r d1 d2; diff -r d1 d2 && ls -1 d2 | sort; cp f1 f2 d2; ls -1 d2 | wc | awk '{ print $1 }'; "
+      "cp -r d2 d2/x; ls -1 d2/x | wc | awk '{ print $1 }'; rm -r d2; ls -d d2",
+      "a\ne\n4\n4\nls: d2: not found\n", 1 },
+    { "touch -d @1000000000 t1; touch -r t1 t2; [ t1 -nt t2 ] || [ t1 -ot t2 ] || echo same; touch t1; [ t1 -nt t2 ] && echo new; "
+      "touch -c t3; [ -e t3 ] || echo none; rm t1 t2; rm -r . ; rm d1; rm -r d1",
+      "same\nnew\nnone\nrm: .: not removed\nrm: d1: Is a directory\n", 0 },
 };
 
 static void put(const char *path, const char *text)

@@ -58,6 +58,13 @@ double exp(double x);
 double log(double x);
 double log10(double x);
 
+double sin(double x);
+double cos(double x);
+double tan(double x);
+double atan(double x);
+/* The angle of the point (x, y), -pi to pi */
+double atan2(double y, double x);
+
 float fabsf(float x);
 long double ldexpl(long double x, int exp);
 

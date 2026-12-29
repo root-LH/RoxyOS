@@ -3,8 +3,18 @@
 #include <dirent.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
-/* ls [-a] [path...]: type, size, modification time and name of each entry (dirs end in '/'). */
+/*
+ * ls [-al1d] [path...]: type, size, modification time and name of each entry
+ * (dirs end in '/').
+ *   -a  also names that begin with a dot
+ *   -l  the columns of other systems' ls -l
+ *   -1  only the names, for scripts
+ *   -d  a directory itself, not what is in it
+ */
+static int all, long_format, names_only, directories;
+
 static char type_char(unsigned int mode)
 {
     switch (mode & S_IFMT)
@@ -42,7 +52,21 @@ static const char *when(long mtime)
     return buf;
 }
 
-static int list(const char *path, int all, int header)
+/* "Jan  2 14:05", or "Jan  2  2020" if that is half a year away. There are no owners or modes. */
+static void show_long(const char *name, const struct stat *st)
+{
+    char month[8] = "", rest[8] = "";
+    time_t t = st->st_mtime, now = time(NULL);
+    const struct tm *tm = gmtime(&t);
+    char type = type_char(st->st_mode);
+
+    strftime(month, sizeof(month), "%b", tm);
+    strftime(rest, sizeof(rest), t > now || now - t > 182L * 86400 ? " %Y" : "%H:%M", tm);
+    printf("%c%s 1 root root %8lu %s %2d %s %s\n", type, type == 'd' ? "rwxr-xr-x" : "rw-r--r--",
+           (unsigned long)st->st_size, month, tm->tm_mday, rest, name);
+}
+
+static int list(const char *path, int header)
 {
     struct stat st;
 
@@ -52,9 +76,14 @@ static int list(const char *path, int all, int header)
         return 1;
     }
 
-    if (!S_ISDIR(st.st_mode))
+    if (!S_ISDIR(st.st_mode) || directories)
     {
-        printf("%c %8lu  %s  %s\n", type_char(st.st_mode), st.st_size, when(st.st_mtime), path);
+        if (long_format)
+            show_long(path, &st);
+        else if (names_only)
+            printf("%s\n", path);
+        else
+            printf("%c %8lu  %s  %s\n", type_char(st.st_mode), st.st_size, when(st.st_mtime), path);
         return 0;
     }
 
@@ -78,6 +107,12 @@ static int list(const char *path, int all, int header)
         if (!all && e->d_name[0] == '.')
             continue;
 
+        if (names_only)
+        {
+            printf("%s\n", e->d_name);
+            continue;
+        }
+
         unsigned int size = 0;
         long mtime = 0;
 
@@ -87,6 +122,12 @@ static int list(const char *path, int all, int header)
         {
             size = st.st_size;
             mtime = st.st_mtime;
+
+            if (long_format)
+            {
+                show_long(e->d_name, &st);
+                continue;
+            }
         }
 
         printf("%c %8u  %s  %s%s\n", dtype_char(e->d_type), size, when(mtime), e->d_name,
@@ -100,21 +141,32 @@ static int list(const char *path, int all, int header)
 
 int main(int argc, char **argv)
 {
-    int all = 0, first = 1, status = 0;
+    int c, status = 0;
 
-    if (argc > 1 && strcmp(argv[1], "-a") == 0)
-        all = 1, first = 2;
+    while ((c = getopt(argc, argv, "al1d")) != -1)
+    {
+        switch (c)
+        {
+            case 'a': all = 1; break;
+            case 'l': long_format = 1; break;
+            case '1': names_only = 1; break;
+            case 'd': directories = 1; break;
+            default:  return 1;
+        }
+    }
+
+    int first = optind;
 
     if (first >= argc)
-        return list(".", all, 0);
+        return list(".", 0);
 
     int many = argc - first > 1;
 
     for (int i = first; i < argc; i++)
     {
-        status |= list(argv[i], all, many);
+        status |= list(argv[i], many && !directories);
 
-        if (many && i + 1 < argc)
+        if (many && !directories && i + 1 < argc)
             putchar('\n');
     }
 

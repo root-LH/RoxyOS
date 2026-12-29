@@ -327,3 +327,77 @@ double pow(double x, double y)
 
     return (double)exp2l_(fyl2x(x, y));
 }
+
+/*
+ * The processor's fsin and fcos take |x| < 2^63 and know pi to 66 bits, so
+ * large angles lose precision: the whole turns come off here first, with
+ * 2 pi as the sum of a double and what is missing from it.
+ */
+static long double reduce(double x)
+{
+    long double turns = frndint((long double)x / 6.283185307179586476925287L);
+
+    if (fabs(x) < 3)
+        return x;
+
+    /* The first part has 33 bits: its product with turns below 2^31 is exact. */
+    return ((x - turns * 6.2831853069365024566650390625L) - turns * 2.43084020260247704059e-10L);
+}
+
+double sin(double x)
+{
+    long double r, lx;
+
+    if (!isfinite(x))
+        return NAN;
+
+    lx = reduce(x);
+
+    __asm__("fldt %1\n\t"
+            "fsin\n\t"
+            "fstpt %0"
+            : "=m"(r) : "m"(lx));
+
+    return (double)r;
+}
+
+double cos(double x)
+{
+    long double r, lx;
+
+    if (!isfinite(x))
+        return NAN;
+
+    lx = reduce(x);
+
+    __asm__("fldt %1\n\t"
+            "fcos\n\t"
+            "fstpt %0"
+            : "=m"(r) : "m"(lx));
+
+    return (double)r;
+}
+
+double tan(double x)
+{
+    return sin(x) / cos(x);
+}
+
+double atan2(double y, double x)
+{
+    long double r, ly = y, lx = x;
+
+    /* st0 = x, st1 = y -> the angle, popped once */
+    __asm__("fldt %1\n\t"
+            "fldt %2\n\t"
+            "fpatan\n\t"
+            "fstpt %0"
+            : "=m"(r) : "m"(ly), "m"(lx));
+
+    return (double)r;
+}
+
+double atan(double x)
+{
+    return atan2(x, 1);
+}

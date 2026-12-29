@@ -1,35 +1,107 @@
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
+#include "walk.h"
 
-/* rm [-f] file...: removes files (not directories, not files still open).
-   -f: missing files are not an error. */
-int main(int argc, char **argv)
+/*
+ * rm [-rf] file...: removes files. -r also directories with all that is in
+ * them. -f: missing files are not an error.
+ */
+
+static int force, recursive;
+
+static int removed(int result, const char *path)
 {
-    int status = 0, force = 0, first = 1;
+    if (result == 0 || (force && errno == ENOENT))
+        return 0;
 
-    if (argc > 1 && strcmp(argv[1], "-f") == 0)
+    complain(path);
+    return 1;
+}
+
+static int remove_path(const char *path)
+{
+    struct stat st;
+    int status = 0;
+
+    if (lstat(path, &st) != 0)
+        return removed(-1, path);
+
+    if (!S_ISDIR(st.st_mode))
+        return removed(unlink(path), path);
+
+    if (!recursive)
     {
-        force = 1;
-        first = 2;
+        errno = EISDIR;
+        return removed(-1, path);
     }
 
-    if (argc <= first && !force)
+    if (is_real_dir(path, &st))
     {
-        fprintf(stderr, "Usage: rm [-f] <file>...\n");
+        char **names = read_names(path);
+
+        if (!names)
+            return 1;
+
+        for (char **n = names; *n; n++)
+        {
+            char *full = join_path(path, *n);
+
+            status |= remove_path(full);
+            free(full);
+            free(*n);
+        }
+
+        free(names);
+    }
+
+    return status ? status : removed(rmdir(path), path);
+}
+
+/* "/", ".", "..", "a/..": surely a mistake */
+static int is_unsafe(const char *path)
+{
+    size_t len = strlen(path);
+
+    while (len > 0 && path[len - 1] == '/')
+        len--;
+
+    size_t start = len;
+
+    while (start > 0 && path[start - 1] != '/')
+        start--;
+
+    return (*path && len == 0) || (len - start == 1 && path[start] == '.') ||
+           (len - start == 2 && path[start] == '.' && path[start + 1] == '.');
+}
+
+int main(int argc, char **argv)
+{
+    int c, status = 0;
+
+    start("rm");
+
+    while ((c = getopt(argc, argv, "rRf")) != -1)
+    {
+        force |= c == 'f';
+        recursive |= c == 'r' || c == 'R';
+
+        if (c == '?')
+            return 1;
+    }
+
+    if (optind >= argc && !force)
+    {
+        fprintf(stderr, "usage: rm [-rf] file...\n");
         return 1;
     }
 
-    for (int i = first; i < argc; i++)
+    for (int i = optind; i < argc; i++)
     {
-        if (unlink(argv[i]) != 0)
+        if (recursive && is_unsafe(argv[i]))
         {
-            if (force && access(argv[i], F_OK) != 0)
-                continue;
-
-            fprintf(stderr, "rm: cannot remove %s (missing, a directory, or open)\n", argv[i]);
+            fprintf(stderr, "rm: %s: not removed\n", argv[i]);
             status = 1;
         }
+        else
+            status |= remove_path(argv[i]);
     }
 
     return status;

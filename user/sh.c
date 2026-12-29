@@ -1685,7 +1685,7 @@ static int builtin_help(int argc, char **argv)
            "Programs (ls /bin): ls cat echo cp mv rm mkdir rmdir touch stat hexdump\n"
            "  wc grep sed head tail more cmp edit ps kill free df uptime date lspci clear\n"
            "  sort uniq cut tr tee find xargs basename dirname seq env id uname du\n"
-           "  md5sum sha256sum sleep reboot shutdown sh ...\n"
+           "  diff patch tar gzip gunzip zcat md5sum sha256sum sleep reboot shutdown sh ...\n"
            "Develop: edit x.c; tcc x.c -o x; make x; tcc x.c 2>&1 | more\n"
            "         cd /usr/src; make check   (rebuild libc and tcc itself)\n"
            "Syntax: 'quoted' \"quoted $?\" \\c   a | b   < in  > out  >> out  2> err  2>&1\n"

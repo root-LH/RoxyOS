@@ -22,4 +22,10 @@ struct timezone
  */
 int gettimeofday(struct timeval *tv, void *tz);
 
+/*
+ * Sets when path was last read (tv[0]: ignored, that time is not kept) and
+ * changed (tv[1], whole seconds are kept); NULL: now.
+ */
+int utimes(const char *path, const struct timeval tv[2]);
+
 #endif

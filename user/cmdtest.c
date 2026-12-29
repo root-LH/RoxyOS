@@ -123,6 +123,25 @@ static const case_t cases[] =
     { "sed 's/.*/\\u&/;y/ /_/;1i top' f3 | head -2", "top\nBanana_split\n", 0 },
     { "sed -i.old 's/date/fig/' f3; tail -n 1 f3; tail -n 1 f3.old", "fig\ndate\n", 0 },
     { "sed 's/a/b' f3", "sed: script line 1: s is not ended\n", 1 },
+    { "gzip -k g1; gunzip -c g1.gz | diff - g1; gzip -l g1.gz | grep -c g1; gzip -t g1.gz", "1\n", 0 },
+    { "gzip g1; gzip -d g1.gz; md5sum -c g1.sum", "gzip: g1.gz: already exists; not overwritten\ngzip: g1: already exists; not overwritten\ng1: OK\n", 0 },
+    { "rm g1.gz; gzip -9 g1; cat g1.gz g1.gz | zcat | grep -c .; gunzip g1; md5sum -c g1.sum", "4000\ng1: OK\n", 0 },
+    { "gzip -c /bin/sh | gzip -dc | diff - /bin/sh", "", 0 },
+    { "echo x | gzip -dc", "gzip: -: not in gzip format\n", 1 },
+    { "gzip -c g1 > q; tail -c +300 q | gunzip; echo x >> q; gunzip < q | tail -n 1", "gunzip: -: not in gzip format\ngunzip: -: decompression OK, trailing garbage ignored\n2000\n", 0 },
+    { "tar cf t.tar d f1; tar tf t.tar | sort", "d/\nd/a.c\nd/e/\nd/s/\nd/s/b.c\nd/s/n.h\nf1\n", 0 },
+    { "tar xOf t.tar d/s/b.c; tar tf t.tar --exclude=s | sort", "int b;\nd/\nd/a.c\nd/e/\nf1\n", 0 },
+    { "mkdir x; tar czf t.tgz -C d . ; tar xzf t.tgz -C x; diff -r d x; find x -type f | sort", "x/a.c\nx/s/b.c\nx/s/n.h\n", 0 },
+    { "tar tvf t.tar d/s > l1; tar xf t.tar; tar cf - d | tar tvf - d/s > l2; diff l1 l2", "", 0 },
+    { "tar cf - d | tar xf - -C x --strip-components=2 d/s; cat x/b.c", "int b;\n", 0 },
+    { "tar xf t.tar nope; tar tf f1", "tar: nope: not found in the archive\ntar: f1: this does not look like a tar archive\n", 2 },
+    { "diff f1 f1; diff f1 p2", "2c2,3\n< banana 9\n---\n> banana 10\n> blueberry 1\n4d4\n< fig 10\n", 1 },
+    { "diff -u -L a -L b f1 p2", "--- a\n+++ b\n@@ -1,4 +1,4 @@\n apple 10\n-banana 9\n+banana 10\n+blueberry 1\n cherry 2\n-fig 10\n", 1 },
+    { "echo int c > x/a.c; rm x/b.c x/n.h x/s/b.c; diff -r d x", "diff -r d/a.c x/a.c\n1c1\n< int a;\n---\n> int c\nOnly in d/s: b.c\n", 1 },
+    { "diff -ruN d x > p; patch -p1 -d d -i ../p; diff -r d x", "patching file a.c\npatching file s/b.c\n", 0 },
+    { "patch -R -p0 -s < p; cat d/a.c d/s/b.c", "int a;\nint b;\n", 0 },
+    { "diff -c f1 p2 > p; cp f1 q; patch q p; cmp q p2; patch q p", "patching file q\npatching file q\nReversed (or previously applied) patch detected!  Skipping patch.\n1 out of 1 hunk ignored -- saving rejects to file q.rej\n", 1 },
+    { "echo top > q; cat f1 >> q; patch q p; tail -n +2 q | diff - p2", "patching file q\nHunk #1 succeeded at 2 (offset 1 line).\n", 0 },
     { "echo more >> d/a.c; sha256sum -c -s sums2", "", 1 },
     { "find d -delete; find d", "find: d: No such file or directory\n", 1 },
 };
@@ -204,6 +223,8 @@ int main(void)
     put("d/s/n.h", "");
     put("f1", "banana 9\ncherry 2\napple 10\nfig 10\n");
     put("f3", "banana split\ncherry\nsunny inn\ndate\n");
+    put("p2", "apple 10\nbanana 10\nblueberry 1\ncherry 2\n");
+    run("seq 2000 > g1; md5sum g1 > g1.sum", out, sizeof(out));
     put("f2", "a:1b\nb:2a\nc:9c\n");
     run("sha256sum d/a.c > sums2", out, sizeof(out));
 

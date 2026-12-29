@@ -112,6 +112,7 @@ SYSCALL(mkdir,       NR(MKDIR))      /* path, mode */
 SYSCALL(unlink,      NR(UNLINK))     /* path */
 SYSCALL(rmdir,       NR(RMDIR))      /* path */
 SYSCALL(rename,      NR(RENAME))     /* old, new */
+SYSCALL(utimes,      NR(UTIMES))     /* path, struct timeval[2] or NULL */
 SYSCALL(chdir,       NR(CHDIR))      /* path */
 SYSCALL(__getcwd,    NR(GETCWD))     /* buf, size -> length with the NUL */
 SYSCALL(getdents64,  NR(GETDENTS64)) /* fd, buf, size -> bytes, 0 at the end */
